@@ -1551,7 +1551,7 @@ void qsa_select(const float* q, const uint16_t* pooled, const KvPages& g, float*
 static int qsa_fdot2_mode() {
     static const int mode = [] {
         const long long v = env_int("FNX_QSA_FDOT2", 0);
-        if (v < 0 || v > 2) throw std::runtime_error("FNX_QSA_FDOT2: expected 0, 1 or 2");
+        if (v < 0 || v > 4) throw std::runtime_error("FNX_QSA_FDOT2: expected 0..4");
 #if !FNX_HIP
         if (v != 0) throw std::runtime_error("FNX_QSA_FDOT2 requires HIP");
 #endif
@@ -1576,6 +1576,19 @@ static void qsa_launch_decode_score(const float* q, const __half* pl, const KvPa
     if (mode == 2) {
         if (score_budget) k_idx_score_fdot2<true, true><<<grid, 256, 0, s>>>(q, pl, g, scores, max_pools, pos0, lr);
         else k_idx_score_fdot2<false, true><<<grid, 256, 0, s>>>(q, pl, g, scores, max_pools, pos0, lr);
+        return;
+    }
+    if (mode == 3 || mode == 4) {
+        const int cfull = (max_pools + 15) / 16;
+        const int cblocks = score_budget ? std::min(cfull, std::max(1, (score_budget + T - 1) / T)) : cfull;
+        const dim3 cgrid(cblocks, T);
+        if (mode == 3) {
+            if (score_budget) k_idx_score_fdot2_coalesced<true, false><<<cgrid, 256, 0, s>>>(q, pl, g, scores, max_pools, pos0, lr);
+            else k_idx_score_fdot2_coalesced<false, false><<<cgrid, 256, 0, s>>>(q, pl, g, scores, max_pools, pos0, lr);
+        } else {
+            if (score_budget) k_idx_score_fdot2_coalesced<true, true><<<cgrid, 256, 0, s>>>(q, pl, g, scores, max_pools, pos0, lr);
+            else k_idx_score_fdot2_coalesced<false, true><<<cgrid, 256, 0, s>>>(q, pl, g, scores, max_pools, pos0, lr);
+        }
         return;
     }
 #endif

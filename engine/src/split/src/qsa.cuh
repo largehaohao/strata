@@ -282,6 +282,79 @@ __global__ void __launch_bounds__(256) k_idx_score_fdot2(
         if constexpr (!Persistent) break;
     }
 }
+
+// Coalesced Wave32 half2 v_dot2_f32_f16 decode QSA scorer (FNX_QSA_FDOT2=3|4).
+// 16 lanes collaboratively read one contiguous 256 B pooled key (16 x uint4 = 2 cache lines),
+// keep their 8 query elements per head in registers (0 LDS, 0 __syncthreads()), and reduce
+// within each 16-lane sub-warp via RDNA3 DPP row_xmask.
+template <bool Persistent, bool SplitFp16>
+__global__ void __launch_bounds__(256) k_idx_score_fdot2_coalesced(
+    const float* __restrict__ q, const __half* __restrict__ pooled, KvPages g,
+    float* __restrict__ scores, int max_pools, const int* pos0p, LaneRows lr) {
+    static_assert(QSA_DIM == 128, "coalesced fdot2 QSA requires QSA_DIM == 128");
+    const int t = blockIdx.y, p = row_pos(lr, pos0p, t), nv = (p + 1) / QSA_POOL;
+    if (nv <= QSA_TOP || blockIdx.x * 16u >= (unsigned) nv) return;
+    g = row_pages(g, lr, t);
+
+    const int sub = threadIdx.x >> 4, lane16 = threadIdx.x & 15;
+    const float* qt = q + (size_t) t * QSA_HEADS * QSA_DIM;
+
+    uint4 qh[QSA_HEADS];
+    uint4 ql[SplitFp16 ? QSA_HEADS : 1];
+#pragma unroll
+    for (int h = 0; h < QSA_HEADS; ++h) {
+        const float* qh_row = qt + h * QSA_DIM + lane16 * 8;
+        uint32_t hw[4], lw[4];
+#pragma unroll
+        for (int k = 0; k < 4; ++k) {
+            const float x0 = qh_row[k * 2 + 0], x1 = qh_row[k * 2 + 1];
+            const __half h0 = __float2half_rn(x0), h1 = __float2half_rn(x1);
+            hw[k] = qsa_pack_h2(h0, h1);
+            if constexpr (SplitFp16) {
+                const float hf0 = __half2float(h0), hf1 = __half2float(h1);
+                const __half l0 = isfinite(hf0) ? __float2half_rn(x0 - hf0) : __float2half_rn(0.f);
+                const __half l1 = isfinite(hf1) ? __float2half_rn(x1 - hf1) : __float2half_rn(0.f);
+                lw[k] = qsa_pack_h2(l0, l1);
+            }
+        }
+        qh[h] = make_uint4(hw[0], hw[1], hw[2], hw[3]);
+        if constexpr (SplitFp16) ql[h] = make_uint4(lw[0], lw[1], lw[2], lw[3]);
+    }
+
+    const float w = rsqrtf((float) QSA_DIM);
+    const int j_step = Persistent ? (int) (gridDim.x * 16) : nv;
+    for (int j_base = (int) blockIdx.x * 16; j_base < nv; j_base += j_step) {
+        const int j = j_base + sub;
+        const bool live = j < nv;
+        const uint4 u = live ? reinterpret_cast<const uint4*>(pooled + kvp_block(g, j))[lane16]
+                             : make_uint4(0u, 0u, 0u, 0u);
+        float s = 0.f;
+#pragma unroll
+        for (int h = 0; h < QSA_HEADS; ++h) {
+            float dh = 0.f;
+            dh = qsa_fdot2(qh[h].x, u.x, dh);
+            dh = qsa_fdot2(qh[h].y, u.y, dh);
+            dh = qsa_fdot2(qh[h].z, u.z, dh);
+            dh = qsa_fdot2(qh[h].w, u.w, dh);
+#pragma unroll
+            for (int off = 8; off; off >>= 1) dh += __shfl_xor_sync(0xffffffffu, dh, off, 16);
+            float d = dh;
+            if constexpr (SplitFp16) {
+                float dl = 0.f;
+                dl = qsa_fdot2(ql[h].x, u.x, dl);
+                dl = qsa_fdot2(ql[h].y, u.y, dl);
+                dl = qsa_fdot2(ql[h].z, u.z, dl);
+                dl = qsa_fdot2(ql[h].w, u.w, dl);
+#pragma unroll
+                for (int off = 8; off; off >>= 1) dl += __shfl_xor_sync(0xffffffffu, dl, off, 16);
+                d += dl;
+            }
+            s += fmaxf(d, 0.f) * w;
+        }
+        if (live && lane16 == 0) scores[(size_t) t * max_pools + j] = s;
+        if constexpr (!Persistent) break;
+    }
+}
 #endif
 
 // the same for a prompt's rows on the tensor cores: a block takes 16 rows (their 4 heads: 64 rows of q, in f16 high and
