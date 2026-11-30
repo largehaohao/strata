@@ -113,7 +113,7 @@ __device__ __forceinline__ void grid_sync(unsigned* bar, unsigned* err, unsigned
         const unsigned old = atomicInc(bar, mod - 1u), base = old - old % g;
         const auto t0 = hc_clock();
         for (;;) {
-            const unsigned cur = *(volatile unsigned*) bar;
+            const unsigned cur = ring_load_agent(bar);
             if ((cur >= base ? cur - base : cur + (mod - base)) >= g) break;
             if (hc_clock() - t0 > timeout_ticks) {
                 atomicOr(err, 4u);

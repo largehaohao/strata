@@ -55,7 +55,7 @@ __global__ void k_qsx_push(const int* cells, const int* counts, int T, int strid
     __syncthreads();
     if (threadIdx.x == 0) {
         // Publish even on failure so a waiting peer receives the original error.
-        const unsigned error = *reinterpret_cast<volatile const unsigned*>(own.errors);
+        const unsigned error = ring_load_sys(own.errors);
         if (error) {
             // The wire format reserves the upper half for the sentinel. Flag unrepresentable errors as malformed.
             const unsigned code = (error & 0xffffu) | ((error >> 16) ? 64u : 0u);
@@ -76,8 +76,8 @@ __global__ void k_qsx_pull(int* cells, int* counts, int T, int stride,
     if (threadIdx.x == 0) {
         failed = 0;
         const auto begin = wall_clock64();
-        while (reinterpret_cast<volatile const unsigned*>(own.ready)[slot] != generation) {
-            if (*reinterpret_cast<volatile const unsigned*>(own.errors)) { failed = 1; break; }
+        while (ring_load_sys(own.ready + slot) != generation) {
+            if (ring_load_sys(own.errors)) { failed = 1; break; }
             if (wall_clock64() - begin > own.timeout_ticks) {
                 atomicOr(own.errors, 128u); failed = 1; break;
             }

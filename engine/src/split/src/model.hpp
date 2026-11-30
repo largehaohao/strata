@@ -266,7 +266,11 @@ struct Model {
     // engine's arena and lent to the K/V pool coldest first as it grows (score: the profile's, per byte; higher is hotter)
     bool arena = false;
     std::vector<double> score;           // [NL * NEXP]
+    std::vector<std::vector<void*>> static_host_mem;   // page-locked host banks allocated by place_static (freed by ~Model)
     explicit Model(const std::string& gguf_first_shard, Load how = Load::PLAIN, Store* store = nullptr, const std::string* image = nullptr);
+    ~Model();
+    Model(const Model&) = delete;
+    Model& operator=(const Model&) = delete;
     // the residency and arena settings (FNX_EXPERT_RAM_GIB, FNX_ARENA, FNX_EXPERT_PROFILE) read again
     void choose_residency();
     // a worker's routed experts from their host copies: every one in VRAM, or an ExpertCache (with the arena: its

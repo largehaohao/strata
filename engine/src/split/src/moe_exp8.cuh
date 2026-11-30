@@ -345,7 +345,7 @@ __device__ __forceinline__ void exp8_swiglu_epilogue(const float (&res)[NT_MAX][
     const float d = amax / 127.0f;
     const int pair = jb.out[c0 + warp];
     block_q8_1& h = hq_dst[(size_t) pair * DN_MAXB + bx];
-    h.qs[lane] = amax == 0.0f ? 0 : (int8_t) roundf(xi / d);
+    h.qs[lane] = (d == 0.0f || !isfinite(d)) ? 0 : (int8_t) roundf(xi / d);
     if (lane == 0) h.ds = make_half2(__float2half(d), __float2half(sm));
 }
 
@@ -521,12 +521,10 @@ __global__ void __launch_bounds__(256) k_moe_gu_exp8(
         }
         __syncthreads();
         exp8_swiglu_epilogue<NT_MAX>(res, warp, lane, cn, bx, jb, c0, hq_dst);
-        if (c0 + NT_MAX < jb.n) {
-            if constexpr (GU_COPY) {
-                if (c0 == 0 && missing) __threadfence();
-            }
-            __syncthreads();
+        if constexpr (GU_COPY) {
+            if (c0 == 0 && missing) __threadfence();
         }
+        if (c0 + NT_MAX < jb.n) __syncthreads();
     }
 }
 

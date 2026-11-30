@@ -186,7 +186,7 @@ static __global__ void k_pfa_sum(float* __restrict__ x, int C, const float4* __r
                                  size_t slot4, unsigned* err, unsigned long long limit) {
     if (threadIdx.x < NCARD && (int) threadIdx.x != g) {
         const auto t0 = ring_clock();
-        while ((int) (*(volatile const unsigned*) (flag + threadIdx.x) - seq) < 0) {
+        while ((int) (ring_load_sys(flag + threadIdx.x) - seq) < 0) {
             if (ring_expired(t0, limit)) { atomicOr(err, 1u); break; }
         }
     }

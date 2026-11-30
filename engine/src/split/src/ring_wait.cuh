@@ -26,4 +26,20 @@ __device__ __forceinline__ bool ring_expired(unsigned long long start, unsigned 
 #endif
     return ring_clock() - start > limit;
 }
+template <typename T>
+__device__ __forceinline__ T ring_load_agent(const T* p) {
+#if FNX_HIP
+    return __hip_atomic_load(p, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_AGENT);
+#else
+    return *reinterpret_cast<const volatile T*>(p);
+#endif
+}
+template <typename T>
+__device__ __forceinline__ T ring_load_sys(const T* p) {
+#if FNX_HIP
+    return __hip_atomic_load(p, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM);
+#else
+    return *reinterpret_cast<const volatile T*>(p);
+#endif
+}
 }

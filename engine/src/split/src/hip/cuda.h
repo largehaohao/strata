@@ -28,9 +28,9 @@ static __global__ void fnx_memop_write(volatile unsigned* p, unsigned v) {
     *p = v;
     __threadfence_system();
 }
-static __global__ void fnx_memop_wait(volatile unsigned* p, unsigned v, unsigned* err, unsigned long long limit) {
+static __global__ void fnx_memop_wait(const unsigned* p, unsigned v, unsigned* err, unsigned long long limit) {
     const auto t0 = fnx::ring_clock();
-    while ((int) (*p - v) < 0) {   // wrapping >=
+    while ((int) (fnx::ring_load_sys(p) - v) < 0) {   // wrapping >=
         if (fnx::ring_expired(t0, limit)) { atomicOr(err, 1u); break; }
     }
     __threadfence_system();
@@ -48,7 +48,7 @@ inline CUresult cuStreamWriteValue32(CUstream s, CUdeviceptr p, uint32_t v, unsi
 }
 inline CUresult fnx_stream_wait(CUstream s, CUdeviceptr p, uint32_t v, unsigned* err, unsigned long long limit) {
     if (fnx_native_memops()) return hipStreamWaitValue32(s, reinterpret_cast<void*>(p), static_cast<int32_t>(v), CU_STREAM_WAIT_VALUE_GEQ, 0xffffffffu);
-    fnx_memop_wait<<<1, 1, 0, s>>>(reinterpret_cast<volatile unsigned*>(p), v, err, limit);
+    fnx_memop_wait<<<1, 1, 0, s>>>(reinterpret_cast<const unsigned*>(p), v, err, limit);
     return hipGetLastError();
 }
 inline CUresult cuInit(unsigned) { return hipInit(0); }

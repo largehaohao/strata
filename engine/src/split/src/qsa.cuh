@@ -235,8 +235,9 @@ __global__ void __launch_bounds__(256) k_idx_score_fdot2(
         const __half h0 = __float2half_rn(x0), h1 = __float2half_rn(x1);
         qh32[dst] = qsa_pack_h2(h0, h1);
         if constexpr (SplitFp16) {
-            const __half l0 = __float2half_rn(x0 - __half2float(h0));
-            const __half l1 = __float2half_rn(x1 - __half2float(h1));
+            const float hf0 = __half2float(h0), hf1 = __half2float(h1);
+            const __half l0 = isfinite(hf0) ? __float2half_rn(x0 - hf0) : __float2half_rn(0.f);
+            const __half l1 = isfinite(hf1) ? __float2half_rn(x1 - hf1) : __float2half_rn(0.f);
             ql32[dst] = qsa_pack_h2(l0, l1);
         }
     }

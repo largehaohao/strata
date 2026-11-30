@@ -684,7 +684,7 @@ __global__ void __launch_bounds__(HD) k_att_merge(AttRing r, const float* qg, co
         const auto t0 = ring_clock();
         unsigned long long w;
         for (;;) {
-            w = *(const volatile unsigned long long*) p;
+            w = ring_load_sys(p);
             if ((unsigned) (w >> 32) == tag) break;
             if (ring_expired(t0, r.timeout_ticks)) { atomicOr(r.err, 1u); break; }
         }
@@ -739,7 +739,7 @@ __global__ void __launch_bounds__(HD) k_att_merge_a2a(AttRing r, const float* qg
         const auto t0 = ring_clock();
         unsigned long long w;
         for (;;) {
-            w = *(const volatile unsigned long long*) p;
+            w = ring_load_sys(p);
             if ((unsigned) (w >> 32) == tag) break;
             if (ring_expired(t0, r.timeout_ticks)) { atomicOr(r.err, 1u); break; }
         }
@@ -875,7 +875,7 @@ __device__ __forceinline__ float rtake1(const unsigned long long* p, unsigned ta
     const auto t0 = ring_clock();
     unsigned long long w;
     for (;;) {
-        w = *(const volatile unsigned long long*) p;
+        w = ring_load_sys(p);
         if ((unsigned) (w >> 32) == tag) break;
         if (ring_expired(t0, limit)) { atomicOr(err, 1u); break; }
     }
@@ -890,7 +890,7 @@ __device__ __forceinline__ float2 rtake(const unsigned long long* p, unsigned ta
     const auto t0 = ring_clock();
     unsigned long long w;
     for (;;) {
-        w = *(const volatile unsigned long long*) p;
+        w = ring_load_sys(p);
         if ((unsigned) (w >> 32) == tag) break;
         if (ring_expired(t0, limit)) { atomicOr(err, 1u); break; }
     }

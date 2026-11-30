@@ -50,8 +50,8 @@ __global__ void hcs_pull(__half* lo, int words, HcsMail own) {
     if (!threadIdx.x) {
         failed = 0;
         const auto begin = wall_clock64();
-        while (reinterpret_cast<volatile const unsigned*>(own.ready)[bank * own.capacity_blocks + blockIdx.x] != generation) {
-            if (*reinterpret_cast<volatile const unsigned*>(own.errors)) { failed = 1; break; }
+        while (ring_load_sys(own.ready + bank * own.capacity_blocks + blockIdx.x) != generation) {
+            if (ring_load_sys(own.errors)) { failed = 1; break; }
             if (wall_clock64() - begin > own.timeout_ticks) {
                 atomicOr(own.errors, 256u); failed = 1; break;
             }

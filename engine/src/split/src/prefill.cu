@@ -1849,11 +1849,24 @@ void Engine::prefill(const std::vector<int>& tokens, int after) {
             }
             ch = std::move(next);
         }
-    } catch (...) {
+    } catch (const std::exception& ex) {
         // STOP/YIELD runs at a completed pass boundary and can return its loans. A failed pass can
-        // leave a peer waiting indefinitely. Propagate to the worker fatal handler without a device drain.
-        if (!pass_in_flight) release();
-        throw;
+        // leave a peer waiting indefinitely. Propagate as FATAL so the server restarts the worker
+        // instead of leaving prefill_arena_end_ wedged for subsequent requests.
+        if (!pass_in_flight) {
+            release();
+            throw;
+        }
+        const std::string msg = ex.what();
+        if (msg.rfind("FATAL: ", 0) == 0 || msg.rfind("prefill: ", 0) == 0 || msg.rfind("prefill sync: ", 0) == 0)
+            throw;
+        throw std::runtime_error("FATAL: prefill pass aborted: " + msg);
+    } catch (...) {
+        if (!pass_in_flight) {
+            release();
+            throw;
+        }
+        throw std::runtime_error("FATAL: prefill pass aborted with unknown exception");
     }
     release();
 }

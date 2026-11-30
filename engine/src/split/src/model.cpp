@@ -283,6 +283,7 @@ struct Up {
     Store* store = nullptr;               // the lab's holder: the shared memory instead of cudaMalloc / cudaHostAlloc
     std::vector<void*>* track = nullptr;  // a worker placing its experts: what it allocates (Model::free_experts)
     const std::vector<char>* static_res = nullptr;
+    std::vector<void*>* static_host = nullptr;
     template <typename T> T* put(const void* host, size_t bytes) {
         void* d = nullptr;
         if (store) d = store->dev(c.dev, bytes);
@@ -337,7 +338,13 @@ struct Up {
             if (env_flag("FNX_STATIC_HOST_CACHE")) throw std::runtime_error("FNX_STATIC_HOST_CACHE requires HIP");
 #endif
             ck(cudaHostAlloc(&cold, plan.cold * stride, flags), "static experts: cold host allocation");
-            ck(cudaHostGetDevicePointer(&cold_device, cold, 0), "static experts: cold mapped pointer");
+            if (static_host) static_host->push_back(cold);
+            const cudaError_t pe = cudaHostGetDevicePointer(&cold_device, cold, 0);
+            if (pe != cudaSuccess) {
+                if (static_host && !static_host->empty() && static_host->back() == cold) static_host->pop_back();
+                (void) cudaFreeHost(cold);
+                ck(pe, "static experts: cold mapped pointer");
+            }
             c.host_bytes += plan.cold * stride;
         }
         for (size_t e = 0; e < count; ++e) {
@@ -839,9 +846,10 @@ void load_layers_27b(Stager& st, CardW& c, Up& up, const std::vector<int>& conv_
 // once this card is through with it.
 // host_experts: every routed expert to a host copy (an ExpertCache, or the lab's holder); store: the holder's shared memory
 void load_card(Stager& st, CardW& c, const std::vector<std::vector<char>>& resident, const std::vector<double>* arena_score,
-               Store* store, bool host_experts, bool static_experts = false) {
+               Store* store, bool host_experts, bool static_experts = false, std::vector<void*>* static_host = nullptr) {
     ck(cudaSetDevice(c.dev), "cudaSetDevice");
     Up up{c, store};
+    up.static_host = static_host;
     auto L = [&](int l, const char* s) -> const Tensor& { return st.t(l, "blk." + std::to_string(l) + "." + s); };
     // recurrent channel lists: q, k for this card's key heads; v for its value heads (s * NKH + k)
     std::vector<int> qch, kch, vch, vblocks;
@@ -1565,11 +1573,12 @@ Model::Model(const std::string& path, Load how, Store* store, const std::string*
         Stager st(g, stage_groups(g), NCARD);
         std::vector<std::thread> th;
         std::vector<std::string> errs(NCARD);
+        static_host_mem.resize(NCARD);
         for (int c = 0; c < NCARD; ++c)
             th.emplace_back([&, c] {
                 try {
                     load_card(st, cards[c], resident, arena ? &score : nullptr, how == Load::HOLD ? store : nullptr,
-                              how == Load::HOLD || (!resident.empty() && !static_experts), static_experts);
+                              how == Load::HOLD || (!resident.empty() && !static_experts), static_experts, &static_host_mem[(size_t) c]);
                 } catch (const std::exception& e) {
                     errs[c] = e.what();
                     st.abort("card " + std::to_string(c) + " failed");   // the other cards wait on groups no one gives back
@@ -1577,7 +1586,13 @@ Model::Model(const std::string& path, Load how, Store* store, const std::string*
             });
         for (auto& t : th) t.join();
         for (int c = 0; c < NCARD; ++c)
-            if (!errs[c].empty()) throw std::runtime_error("card " + std::to_string(c) + ": " + errs[c]);
+            if (!errs[c].empty()) {
+                for (auto& vec : static_host_mem) {
+                    for (void* p : vec) (void) cudaFreeHost(p);
+                    vec.clear();
+                }
+                throw std::runtime_error("card " + std::to_string(c) + ": " + errs[c]);
+            }
         if (static_experts) {
             size_t host = 0;
             for (const CardW& card : cards) host += card.host_bytes;
@@ -1622,6 +1637,13 @@ Model::Model(const std::string& path, Load how, Store* store, const std::string*
                          t->name.c_str(), before >> 20, after >> 20, t->nbytes >> 20,
                          std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count());
         }
+    }
+}
+
+Model::~Model() {
+    for (auto& vec : static_host_mem) {
+        for (void* p : vec) (void) cudaFreeHost(p);
+        vec.clear();
     }
 }
 
