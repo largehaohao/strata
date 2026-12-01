@@ -29,13 +29,13 @@ __global__ void k_cmp(const unsigned* p, size_t n, unsigned seed, unsigned* bad)
     if (b) atomicAdd(bad, b);
 }
 // flag ping-pong over fine-grained peer memory: both sides run `trips` round trips, a bounded wait (1 s at 100 MHz); ok[0] = 1 if this side completed
-__global__ void k_ping(volatile unsigned* mine, volatile unsigned* theirs, int trips, int first, unsigned* ok) {
+__global__ void k_ping(const unsigned* mine, volatile unsigned* theirs, int trips, int first, unsigned* ok) {
     if (threadIdx.x != 0) return;
     const long long limit = 100000000LL;
     for (int i = 1; i <= trips; ++i) {
         if (first) { *theirs = (unsigned) i; __threadfence_system(); }
         const long long t0 = wall_clock64();
-        while (*mine < (unsigned) i)
+        while (__hip_atomic_load(mine, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM) < (unsigned) i)
             if (wall_clock64() - t0 > limit) return;
         if (!first) { *theirs = (unsigned) i; __threadfence_system(); }
     }

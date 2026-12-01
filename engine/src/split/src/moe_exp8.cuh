@@ -345,7 +345,7 @@ __device__ __forceinline__ void exp8_swiglu_epilogue(const float (&res)[NT_MAX][
     const float d = amax / 127.0f;
     const int pair = jb.out[c0 + warp];
     block_q8_1& h = hq_dst[(size_t) pair * DN_MAXB + bx];
-    h.qs[lane] = (d == 0.0f || !isfinite(d)) ? 0 : (int8_t) roundf(xi / d);
+    h.qs[lane] = (d == 0.0f || !isfinite(d) || !isfinite(xi)) ? 0 : (int8_t) roundf(xi / d);
     if (lane == 0) h.ds = make_half2(__float2half(d), __float2half(sm));
 }
 

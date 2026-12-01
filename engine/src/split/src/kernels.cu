@@ -987,7 +987,7 @@ __global__ void k_ring_a2a(Ring r, float* x, int T, const unsigned* tagp, int ca
     const size_t set_sz = (size_t) MAXT * NP;
     unsigned long long* mine = (unsigned long long*) r.in + (tag & 1) * set_sz;
     for (int e = tid; e < T * NP; e += n) {
-        if (*(volatile const unsigned*) r.err & 1u) return;   // a peer never came: do not wait out every element's timeout
+        if (ring_load_agent(r.err) & 1u) return;   // a peer never came: do not wait out every element's timeout
         const int t = e / NP, p = e % NP;
         const float2 v = ring_x2(x, m, T, t, p);
         if (!(fabsf(v.x) <= RING_MAX && fabsf(v.y) <= RING_MAX)) atomicOr(r.err, 2u);   // out of range (or NaN)
@@ -1015,7 +1015,7 @@ __global__ void k_ring_a2a_push(Ring r, float* x, int T, const unsigned* tagp, i
     const size_t off = (size_t) (tag & 1) * set_sz;
     unsigned long long* mine = (unsigned long long*) r.pk + off;
     for (int e = tid; e < T * NP; e += n) {
-        if (*(volatile const unsigned*) r.err & 1u) return;   // a peer never came: do not wait out every element's timeout
+        if (ring_load_agent(r.err) & 1u) return;   // a peer never came: do not wait out every element's timeout
         const int t = e / NP, p = e % NP;
         const float2 v = ring_x2(x, m, T, t, p);
         if (!(fabsf(v.x) <= RING_MAX && fabsf(v.y) <= RING_MAX)) atomicOr(r.err, 2u);   // out of range (or NaN)
@@ -1045,7 +1045,7 @@ __global__ void k_ring_a2a_push_pair(Ring r, float* x, int T, const unsigned* ta
     const size_t slot = (size_t) MAXT * NP, offset = (size_t) (tag & 1) * NCARD * slot;
     auto* mine = (unsigned long long*) r.pk + offset;
     for (int base = tid; base < T * NP; base += 2 * step) {
-        if (*(volatile const unsigned*) r.err & 1u) return;
+        if (ring_load_agent(r.err) & 1u) return;
         __half2 sent[2];
 #pragma unroll
         for (int j = 0; j < 2; ++j) {
@@ -1842,7 +1842,7 @@ __device__ __forceinline__ void rb_signal(unsigned* flag, unsigned tag) {
 __device__ __forceinline__ void rb_wait(const unsigned* flag, unsigned tag, unsigned* err, unsigned long long limit) {
     if (threadIdx.x == 0) {
         const auto t0 = ring_clock();
-        while (*(const volatile unsigned*) flag != tag)
+        while (ring_load_sys(flag) != tag)
             if (ring_expired(t0, limit)) { atomicOr(err, 1u); break; }
         __threadfence_system();
     }

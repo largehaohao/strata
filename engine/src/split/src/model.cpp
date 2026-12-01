@@ -1573,12 +1573,12 @@ Model::Model(const std::string& path, Load how, Store* store, const std::string*
         Stager st(g, stage_groups(g), NCARD);
         std::vector<std::thread> th;
         std::vector<std::string> errs(NCARD);
-        static_host_mem.resize(NCARD);
+        static_host_mem.banks.resize(NCARD);
         for (int c = 0; c < NCARD; ++c)
             th.emplace_back([&, c] {
                 try {
                     load_card(st, cards[c], resident, arena ? &score : nullptr, how == Load::HOLD ? store : nullptr,
-                              how == Load::HOLD || (!resident.empty() && !static_experts), static_experts, &static_host_mem[(size_t) c]);
+                              how == Load::HOLD || (!resident.empty() && !static_experts), static_experts, &static_host_mem.banks[(size_t) c]);
                 } catch (const std::exception& e) {
                     errs[c] = e.what();
                     st.abort("card " + std::to_string(c) + " failed");   // the other cards wait on groups no one gives back
@@ -1586,13 +1586,7 @@ Model::Model(const std::string& path, Load how, Store* store, const std::string*
             });
         for (auto& t : th) t.join();
         for (int c = 0; c < NCARD; ++c)
-            if (!errs[c].empty()) {
-                for (auto& vec : static_host_mem) {
-                    for (void* p : vec) (void) cudaFreeHost(p);
-                    vec.clear();
-                }
-                throw std::runtime_error("card " + std::to_string(c) + ": " + errs[c]);
-            }
+            if (!errs[c].empty()) throw std::runtime_error("card " + std::to_string(c) + ": " + errs[c]);
         if (static_experts) {
             size_t host = 0;
             for (const CardW& card : cards) host += card.host_bytes;
@@ -1640,12 +1634,14 @@ Model::Model(const std::string& path, Load how, Store* store, const std::string*
     }
 }
 
-Model::~Model() {
-    for (auto& vec : static_host_mem) {
+Model::StaticHostMem::~StaticHostMem() {
+    for (auto& vec : banks) {
         for (void* p : vec) (void) cudaFreeHost(p);
         vec.clear();
     }
 }
+
+Model::~Model() = default;
 
 void Model::choose_residency() {
     resident.clear();

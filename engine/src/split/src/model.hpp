@@ -266,7 +266,13 @@ struct Model {
     // engine's arena and lent to the K/V pool coldest first as it grows (score: the profile's, per byte; higher is hotter)
     bool arena = false;
     std::vector<double> score;           // [NL * NEXP]
-    std::vector<std::vector<void*>> static_host_mem;   // page-locked host banks allocated by place_static (freed by ~Model)
+    struct StaticHostMem {
+        std::vector<std::vector<void*>> banks;   // page-locked host banks allocated by place_static
+        StaticHostMem() = default;
+        ~StaticHostMem();
+        StaticHostMem(const StaticHostMem&) = delete;
+        StaticHostMem& operator=(const StaticHostMem&) = delete;
+    } static_host_mem;
     explicit Model(const std::string& gguf_first_shard, Load how = Load::PLAIN, Store* store = nullptr, const std::string* image = nullptr);
     ~Model();
     Model(const Model&) = delete;

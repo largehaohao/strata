@@ -138,8 +138,9 @@ __global__ void __launch_bounds__(TOPK_THREADS) k_topk_rows(float* __restrict__ 
     if (tid < TOPK_N) {
         const unsigned long long c = cand[tid];
         const int j = (int) (0xffffffffu - (unsigned) (c & 0xffffffffu));
-        out_i[row * TOPK_N + tid] = v0 + j;
-        out_v[row * TOPK_N + tid] = L[j];
+        const bool ok = j >= 0 && j < n;
+        out_i[row * TOPK_N + tid] = ok ? v0 + j : -1;
+        out_v[row * TOPK_N + tid] = ok ? L[j] : -INFINITY;
     }
 }
 

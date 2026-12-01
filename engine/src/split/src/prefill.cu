@@ -1849,6 +1849,12 @@ void Engine::prefill(const std::vector<int>& tokens, int after) {
             }
             ch = std::move(next);
         }
+    } catch (const Refused& ex) {
+        if (!pass_in_flight) {
+            release();
+            throw;
+        }
+        throw std::runtime_error(std::string("FATAL: prefill pass aborted: ") + ex.what());
     } catch (const std::exception& ex) {
         // STOP/YIELD runs at a completed pass boundary and can return its loans. A failed pass can
         // leave a peer waiting indefinitely. Propagate as FATAL so the server restarts the worker
@@ -1858,7 +1864,12 @@ void Engine::prefill(const std::vector<int>& tokens, int after) {
             throw;
         }
         const std::string msg = ex.what();
-        if (msg.rfind("FATAL: ", 0) == 0 || msg.rfind("prefill: ", 0) == 0 || msg.rfind("prefill sync: ", 0) == 0)
+        if (msg.rfind("FATAL: ", 0) == 0 ||
+            msg.rfind("prefill: ring error ", 0) == 0 ||
+            msg.rfind("prefill: a pass did not finish in ", 0) == 0 ||
+            msg.rfind("prefill sync: ", 0) == 0 ||
+            msg.rfind("prefill: ncclGroupStart: ", 0) == 0 ||
+            msg.rfind("prefill: ncclGroupEnd: ", 0) == 0)
             throw;
         throw std::runtime_error("FATAL: prefill pass aborted: " + msg);
     } catch (...) {

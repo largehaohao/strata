@@ -113,6 +113,18 @@ __global__ void check_accuracy(const float* ref, const float* got, int T, const 
     atomicMax(&stats[2], __float_as_uint(rd));
 }
 
+__global__ void check_overflow_guard(const float* got, int T, const int* pos0p, unsigned* bad) {
+    const int j = blockIdx.x * blockDim.x + threadIdx.x, t = blockIdx.y;
+    if (j >= pools || t >= T) return;
+    const int p = row_pos({}, pos0p, t), nv = (p + 1) / QSA_POOL;
+    const unsigned gb = __float_as_uint(got[(size_t) t * pools + j]);
+    if (nv <= QSA_TOP || j >= nv) {
+        if (gb != sentinel_bits) atomicAdd(bad, 1u);
+        return;
+    }
+    if (isnan(got[(size_t) t * pools + j]) || (gb & 0x80000000u) != 0u) atomicAdd(bad, 1u);
+}
+
 struct State {
     int dev;
     Memory mem;
@@ -473,6 +485,33 @@ void run_parity() {
                 std::fprintf(stderr, "FDOT2_LR_FAIL card=%d pat=%d m1_bad=%u (rel=%.3e) m2_bad=%u (rel=%.3e)\n",
                              c, pattern, st[0], bits_to_f32(st[2]), st[3], bits_to_f32(st[5]));
                 throw std::runtime_error("fdot2 LaneRows parity failure");
+            }
+            ++checks;
+        }
+    }
+
+    // FP16 overflow NaN-guard check for SplitFp16 modes (M2, M2_PERS): |q| > 65504 with +1 keys must not produce NaN.
+    {
+        State& s = *states[0];
+        ck(cudaSetDevice(0), "overflow guard device");
+        const size_t n_keys = ((size_t) (pools + KVP_BLOCKS - 1) / KVP_BLOCKS) * kvp_page(0, true);
+        std::vector<__half> hk(n_keys, __float2half_rn(1.0f));
+        std::vector<float> hq(512, 70000.f);
+        ck(cudaMemcpy(s.keys, hk.data(), hk.size() * sizeof(__half), cudaMemcpyHostToDevice), "overflow keys");
+        ck(cudaMemcpy(s.query, hq.data(), hq.size() * sizeof(float), cudaMemcpyHostToDevice), "overflow query");
+        const int ovf_pos = 4095;
+        ck(cudaMemcpy(s.pos, &ovf_pos, sizeof(int), cudaMemcpyHostToDevice), "overflow pos");
+        for (ScoreKind kind : {ScoreKind::FDOT2_M2, ScoreKind::FDOT2_M2_PERS}) {
+            ck(cudaMemsetAsync(s.m2_score, 0x5a, (size_t) pools * sizeof(float), s.st), "overflow score memset");
+            ck(cudaMemsetAsync(s.stats, 0, sizeof(unsigned), s.st), "overflow zero bad");
+            launch_score(s, kind, s.m2_score, 1, 256, s.pos, {});
+            check_overflow_guard<<<(pools + 255) / 256, 256, 0, s.st>>>(s.m2_score, 1, s.pos, s.stats);
+            ck(cudaStreamSynchronize(s.st), "sync overflow guard");
+            unsigned bad = 0;
+            ck(cudaMemcpy(&bad, s.stats, sizeof(unsigned), cudaMemcpyDeviceToHost), "copy overflow bad");
+            if (bad) {
+                std::fprintf(stderr, "FDOT2_OVERFLOW_GUARD_FAIL kind=%d bad=%u\n", (int) kind, bad);
+                throw std::runtime_error("fdot2 SplitFp16 overflow NaN guard failed");
             }
             ++checks;
         }

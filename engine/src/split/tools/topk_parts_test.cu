@@ -149,6 +149,54 @@ int exact(int device) {
         }
         check(cudaStreamDestroy(st), "destroy stream");
     }
+    {   // Guard n < TOPK_N on k_topk_rows, k_topk_parts (mode 0), and k_topk_parts_exact_fast (modes 1, 2).
+        Memory sm;
+        constexpr int full_n = 100, parts = 4, part_n = 25, v0 = 1000, pad = 64;
+        auto* sl = sm.make<float>(full_n + 2 * pad);
+        auto* sv = sm.make<float>(parts * TOPK_N + 2 * pad);
+        auto* si = sm.make<int>(parts * TOPK_N + 2 * pad);
+        auto* se = sm.make<unsigned>(1);
+        std::vector<float> hl(full_n + 2 * pad, 0.f), hv(parts * TOPK_N + 2 * pad);
+        std::vector<int> hi(parts * TOPK_N + 2 * pad);
+        std::memset(hl.data(), 0xA5, hl.size() * 4);
+        for (int j = 0; j < full_n; ++j) hl[pad + j] = (float) (j - 50) * 0.1f;
+        check(cudaMemcpy(sl, hl.data(), hl.size() * 4, cudaMemcpyHostToDevice), "small logits");
+        cudaStream_t sst;
+        check(cudaStreamCreateWithFlags(&sst, cudaStreamNonBlocking), "small stream");
+        auto check_range = [&](int pcount) {
+            check(cudaMemcpy(hv.data(), sv, hv.size() * 4, cudaMemcpyDeviceToHost), "small vals");
+            check(cudaMemcpy(hi.data(), si, hi.size() * 4, cudaMemcpyDeviceToHost), "small ids");
+            for (int p = 0; p < pcount; ++p) {
+                for (int k = 0; k < part_n; ++k)
+                    if (hi[pad + p * TOPK_N + k] < v0 + p * part_n || hi[pad + p * TOPK_N + k] >= v0 + (p + 1) * part_n)
+                        throw std::runtime_error("small-n valid top-k id out of range");
+                for (int k = part_n; k < TOPK_N; ++k)
+                    if (hi[pad + p * TOPK_N + k] != -1 || !std::isinf(hv[pad + p * TOPK_N + k]) || hv[pad + p * TOPK_N + k] > 0.f)
+                        throw std::runtime_error("small-n unused top-k slot corrupted");
+            }
+            for (int j = 0; j < pad; ++j)
+                if (hi[j] != (int) 0xA5A5A5A5u || hi[pad + pcount * TOPK_N + j] != (int) 0xA5A5A5A5u)
+                    throw std::runtime_error("small-n guard overwritten");
+            ++checks;
+        };
+        for (int mode : {0, 1, 2}) {
+            check(cudaMemsetAsync(sv, 0xA5, hv.size() * 4, sst), "small val guard");
+            check(cudaMemsetAsync(si, 0xA5, hi.size() * 4, sst), "small id guard");
+            check(cudaMemsetAsync(se, 0, 4, sst), "small err zero");
+            topk_partition_launch(sl + pad, full_n, 1, v0, parts, nullptr, nullptr, nullptr, 0, nullptr, sv + pad, si + pad, se, sst, mode);
+            check(cudaGetLastError(), "small topk_parts launch");
+            check(cudaStreamSynchronize(sst), "small topk_parts wait");
+            check_range(parts);
+        }
+        check(cudaMemsetAsync(sv, 0xA5, hv.size() * 4, sst), "small rows val guard");
+        check(cudaMemsetAsync(si, 0xA5, hi.size() * 4, sst), "small rows id guard");
+        check(cudaMemsetAsync(se, 0, 4, sst), "small rows err zero");
+        k_topk_rows<<<1, TOPK_THREADS, 0, sst>>>(sl + pad, part_n, v0, nullptr, nullptr, nullptr, 0, nullptr, sv + pad, si + pad, se);
+        check(cudaGetLastError(), "small k_topk_rows launch");
+        check(cudaStreamSynchronize(sst), "small k_topk_rows wait");
+        check_range(1);
+        check(cudaStreamDestroy(sst), "small stream destroy");
+    }
     std::printf("{\"kind\":\"exact\",\"device\":%d,\"checks\":%d}\n", device, checks); std::fflush(stdout);
     return checks;
 }
