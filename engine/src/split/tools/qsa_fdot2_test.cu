@@ -184,13 +184,11 @@ struct State {
     }
 };
 
-enum class ScoreKind { FP32, FP32_PERS, FDOT2_M1, FDOT2_M1_PERS, FDOT2_M2, FDOT2_M2_PERS, FDOT2_M3, FDOT2_M3_PERS, FDOT2_M4, FDOT2_M4_PERS };
+enum class ScoreKind { FP32, FP32_PERS, FDOT2_M1, FDOT2_M1_PERS, FDOT2_M2, FDOT2_M2_PERS };
 
 void launch_score(State& s, ScoreKind kind, float* score, int T, int budget, const int* pos0p, LaneRows lr) {
     const int full_blocks = (pools + 255) / 256;
     const int pers_blocks = std::min(full_blocks, std::max(1, (budget + T - 1) / T));
-    const int coal_full = (pools + 15) / 16;
-    const int coal_pers = std::min(coal_full, std::max(1, (budget + T - 1) / T));
     switch (kind) {
         case ScoreKind::FP32:
             k_idx_score<<<dim3(full_blocks, T), 256, 0, s.st>>>(s.query, s.keys, s.pages, score, pools, pos0p, lr);
@@ -209,18 +207,6 @@ void launch_score(State& s, ScoreKind kind, float* score, int T, int budget, con
             break;
         case ScoreKind::FDOT2_M2_PERS:
             k_idx_score_fdot2<true, true><<<dim3(pers_blocks, T), 256, 0, s.st>>>(s.query, s.keys, s.pages, score, pools, pos0p, lr);
-            break;
-        case ScoreKind::FDOT2_M3:
-            k_idx_score_fdot2_coalesced<false, false><<<dim3(coal_full, T), 256, 0, s.st>>>(s.query, s.keys, s.pages, score, pools, pos0p, lr);
-            break;
-        case ScoreKind::FDOT2_M3_PERS:
-            k_idx_score_fdot2_coalesced<true, false><<<dim3(coal_pers, T), 256, 0, s.st>>>(s.query, s.keys, s.pages, score, pools, pos0p, lr);
-            break;
-        case ScoreKind::FDOT2_M4:
-            k_idx_score_fdot2_coalesced<false, true><<<dim3(coal_full, T), 256, 0, s.st>>>(s.query, s.keys, s.pages, score, pools, pos0p, lr);
-            break;
-        case ScoreKind::FDOT2_M4_PERS:
-            k_idx_score_fdot2_coalesced<true, true><<<dim3(coal_pers, T), 256, 0, s.st>>>(s.query, s.keys, s.pages, score, pools, pos0p, lr);
             break;
     }
     ck(cudaGetLastError(), "qsa fdot2 score launch");
@@ -472,27 +458,23 @@ void run_parity() {
             ck(cudaMemsetAsync(s.m2_score, 0x5a, (size_t) T * pools * sizeof(float), s.st), "lr m2 memset");
             ck(cudaMemsetAsync(s.stats, 0, 6 * sizeof(unsigned), s.st), "lr stats zero");
             launch_score(s, ScoreKind::FP32, s.ref_score, T, 0, nullptr, lr);
+            launch_score(s, ScoreKind::FDOT2_M1, s.m1_score, T, 0, nullptr, lr);
+            launch_score(s, ScoreKind::FDOT2_M2, s.m2_score, T, 0, nullptr, lr);
             const float lr_r1 = pattern == 1 ? 0.f : 1e-2f, lr_a1 = pattern == 1 ? 1e-6f : 2e-2f;
             const float lr_r2 = pattern == 1 ? 0.f : 1e-5f, lr_a2 = pattern == 1 ? 1e-6f : 5e-5f;
-            for (const auto& pair : {std::pair{ScoreKind::FDOT2_M1, ScoreKind::FDOT2_M2},
-                                     std::pair{ScoreKind::FDOT2_M3, ScoreKind::FDOT2_M4}}) {
-                ck(cudaMemsetAsync(s.stats, 0, 6 * sizeof(unsigned), s.st), "zero lr stats");
-                launch_score(s, pair.first, s.m1_score, T, 0, nullptr, lr);
-                launch_score(s, pair.second, s.m2_score, T, 0, nullptr, lr);
-                check_accuracy<<<dim3((pools + 255) / 256, T), 256, 0, s.st>>>(
-                    s.ref_score, s.m1_score, T, nullptr, lr, pattern == 0, lr_r1, lr_a1, s.stats);
-                check_accuracy<<<dim3((pools + 255) / 256, T), 256, 0, s.st>>>(
-                    s.ref_score, s.m2_score, T, nullptr, lr, pattern == 0, lr_r2, lr_a2, s.stats + 3);
-                ck(cudaStreamSynchronize(s.st), "sync lr");
-                unsigned st[6]{};
-                ck(cudaMemcpy(st, s.stats, 6 * sizeof(unsigned), cudaMemcpyDeviceToHost), "copy lr stats");
-                if (st[0] || st[3]) {
-                    std::fprintf(stderr, "FDOT2_LR_FAIL card=%d pat=%d m1_bad=%u (rel=%.3e) m2_bad=%u (rel=%.3e)\n",
-                                 c, pattern, st[0], bits_to_f32(st[2]), st[3], bits_to_f32(st[5]));
-                    throw std::runtime_error("fdot2 LaneRows parity failure");
-                }
-                ++checks;
+            check_accuracy<<<dim3((pools + 255) / 256, T), 256, 0, s.st>>>(
+                s.ref_score, s.m1_score, T, nullptr, lr, pattern == 0, lr_r1, lr_a1, s.stats);
+            check_accuracy<<<dim3((pools + 255) / 256, T), 256, 0, s.st>>>(
+                s.ref_score, s.m2_score, T, nullptr, lr, pattern == 0, lr_r2, lr_a2, s.stats + 3);
+            ck(cudaStreamSynchronize(s.st), "sync lr");
+            unsigned st[6]{};
+            ck(cudaMemcpy(st, s.stats, 6 * sizeof(unsigned), cudaMemcpyDeviceToHost), "copy lr stats");
+            if (st[0] || st[3]) {
+                std::fprintf(stderr, "FDOT2_LR_FAIL card=%d pat=%d m1_bad=%u (rel=%.3e) m2_bad=%u (rel=%.3e)\n",
+                             c, pattern, st[0], bits_to_f32(st[2]), st[3], bits_to_f32(st[5]));
+                throw std::runtime_error("fdot2 LaneRows parity failure");
             }
+            ++checks;
         }
     }
 
@@ -510,12 +492,10 @@ void run_bench() {
     for (float& v : q) v = (int(rng() % 65537) - 32768) * 0x1p-13f;
     ck(cudaMemcpy(s.query, q.data(), q.size() * sizeof(float), cudaMemcpyHostToDevice), "bench query");
 
-    const std::array<ScoreKind, 10> modes = {
+    const std::array<ScoreKind, 6> modes = {
         ScoreKind::FP32,      ScoreKind::FP32_PERS,
         ScoreKind::FDOT2_M1,  ScoreKind::FDOT2_M1_PERS,
         ScoreKind::FDOT2_M2,  ScoreKind::FDOT2_M2_PERS,
-        ScoreKind::FDOT2_M3,  ScoreKind::FDOT2_M3_PERS,
-        ScoreKind::FDOT2_M4,  ScoreKind::FDOT2_M4_PERS,
     };
 
     for (int cold : {0, 1}) {
@@ -523,12 +503,12 @@ void run_bench() {
         for (int pos : {32767, 65535, 131071, 204799}) {
             ck(cudaMemcpy(s.pos, &pos, sizeof(int), cudaMemcpyHostToDevice), "bench pos");
             for (int T : {1, 4, 6, 8, 16}) {
-                std::array<std::array<float, 5>, 10> times{};
+                std::array<std::array<float, 5>, 6> times{};
                 constexpr int budget = 256;
                 const int iters = cold ? 1 : 20;
                 for (int repeat = -1; repeat < 5; ++repeat) {
-                    for (int p = 0; p < 10; ++p) {
-                        const int m = (p + std::max(repeat, 0)) % 10;
+                    for (int p = 0; p < 6; ++p) {
+                        const int m = (p + std::max(repeat, 0)) % 6;
                         if (cold) flush_cache<<<1024, 256, 0, s.st>>>(s.flush, 32 * 1024 * 1024);
                         ck(cudaEventRecord(s.begin, s.st), "bench begin");
                         for (int it = 0; it < iters; ++it)
@@ -544,14 +524,11 @@ void run_bench() {
                 const float b0 = times[0][2], b1 = times[1][2];
                 const float m1 = times[2][2], m1p = times[3][2];
                 const float m2 = times[4][2], m2p = times[5][2];
-                const float m3 = times[6][2], m3p = times[7][2];
-                const float m4 = times[8][2], m4p = times[9][2];
                 std::printf(
-                    "pos=%6d T=%2d | fp32=%.2fus (pers=%.2fus) | m1=%.2fus (%+.1f%%) m2=%.2fus (%+.1f%%) | m3=%.2fus (%+.1f%%) m3p=%.2fus (%+.1f%%) | m4=%.2fus (%+.1f%%) m4p=%.2fus (%+.1f%%)\n",
+                    "pos=%6d T=%2d | fp32=%.2fus (pers=%.2fus) | m1=%.2fus (%+.1f%%) m1p=%.2fus (%+.1f%%) | m2=%.2fus (%+.1f%%) m2p=%.2fus (%+.1f%%)\n",
                     pos, T, b0, b1,
-                    m1, (m1 - b0) / b0 * 100.0f, m2, (m2 - b0) / b0 * 100.0f,
-                    m3, (m3 - b0) / b0 * 100.0f, m3p, (m3p - b1) / b1 * 100.0f,
-                    m4, (m4 - b0) / b0 * 100.0f, m4p, (m4p - b1) / b1 * 100.0f);
+                    m1, (m1 - b0) / b0 * 100.0f, m1p, (m1p - b1) / b1 * 100.0f,
+                    m2, (m2 - b0) / b0 * 100.0f, m2p, (m2p - b1) / b1 * 100.0f);
                 std::fflush(stdout);
             }
         }
