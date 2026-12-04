@@ -1,0 +1,759 @@
+diff --git a/engine/src/split/CMakeLists.txt b/engine/src/split/CMakeLists.txt
+index 832c519..b9353fa 100644
+--- a/engine/src/split/CMakeLists.txt
++++ b/engine/src/split/CMakeLists.txt
+@@ -18,2 +18,3 @@ set(STRATA_SPLIT_ARCH "" CACHE STRING "compute capability strata-split is built
+ set(STRATA_SPLIT_PF_JOB "64" CACHE STRING "rows of one expert per prompt-path job: 64 (default) or 128")
++option(STRATA_BUILD_SPLIT_QWEN4_35B "Build strata-split-qwen4-35b-N for Qwen4-35B-A3B (2 or 4 cards)" ON)
+ 
+@@ -191,2 +192,43 @@ endforeach()
+ 
++if(STRATA_BUILD_SPLIT_QWEN4_35B)
++  foreach(_n ${STRATA_SPLIT_CARDS})
++    if(NOT _n MATCHES "^[24]$")
++      continue()
++    endif()
++    set(_t strata-split-qwen4-35b-${_n})
++    add_executable(${_t} ${_sp_engine} ${_sp_kparts})
++    target_include_directories(${_t} PRIVATE ${PROJECT_SOURCE_DIR}/include)
++    if(_fnx_hip)
++      target_include_directories(${_t} PRIVATE ${_sp}/src/hip ${_sp}/src ${_sp}/tools ${_sp_quant})
++      target_compile_definitions(${_t} PRIVATE FNX_NCARD=${_n} FNX_ARCH=${STRATA_SPLIT_ARCH} FNX_27B=0 FNX_QWEN4_35B=1 FNX_HOSTRING=1 FNX_HIP=1 FNX_PF_JOB=${STRATA_SPLIT_PF_JOB}
++                                 FNX_DIR="${_sp}")
++      target_compile_options(${_t} PRIVATE "$<$<COMPILE_LANGUAGE:HIP>:SHELL:-include ${_sp}/src/hip/fnx_hip.h>")
++      target_link_libraries(${_t} PRIVATE strata_hip_runtime ${STRATA_HIP_BLAS_TARGETS} strata_split_prefill_gemm)
++      target_include_directories(${_t} PRIVATE ${PROJECT_SOURCE_DIR}/src/prefill)
++      set_target_properties(${_t} PROPERTIES CXX_STANDARD 17 HIP_STANDARD 17 HIP_STANDARD_REQUIRED ON HIP_ARCHITECTURES "${_fnx_hip_archs}")
++      find_package(Threads REQUIRED)
++      target_link_libraries(${_t} PRIVATE Threads::Threads)
++      if(_sp_df2)
++        target_compile_definitions(${_t} PRIVATE FNX_DF2=1)
++        target_link_libraries(${_t} PRIVATE strata_split_df2)
++      endif()
++      continue()
++    endif()
++    target_include_directories(${_t} PRIVATE ${_sp}/src ${_sp}/tools ${_sp_quant})
++    target_compile_definitions(${_t} PRIVATE FNX_NCARD=${_n} FNX_ARCH=${STRATA_SPLIT_ARCH} FNX_27B=0 FNX_QWEN4_35B=1 FNX_HOSTRING=1 FNX_PF_JOB=${STRATA_SPLIT_PF_JOB}
++                               FNX_DIR="${_sp}")
++    target_compile_options(${_t} PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:--use_fast_math --expt-relaxed-constexpr -Wno-deprecated-gpu-targets>)
++    set_target_properties(${_t} PROPERTIES CUDA_ARCHITECTURES "${STRATA_SPLIT_ARCH}-real" CUDA_STANDARD 17 CUDA_STANDARD_REQUIRED ON
++                          CXX_STANDARD 17)
++    find_package(Threads REQUIRED)
++    find_package(CUDAToolkit REQUIRED)
++    target_link_libraries(${_t} PRIVATE CUDA::cublas CUDA::cublasLt CUDA::cuda_driver Threads::Threads)
++    if(_sp_df2)
++      target_compile_definitions(${_t} PRIVATE FNX_DF2=1)
++      target_link_libraries(${_t} PRIVATE strata_split_df2)
++    endif()
++    set_target_properties(${_t} PROPERTIES CUDA_RUNTIME_LIBRARY Shared)
++  endforeach()
++endif()
++
+ # Standalone byte/graph check, built explicitly; it does not load model weights.
+@@ -300,2 +342,10 @@ if(STRATA_BUILD_TESTS)
+   endforeach()
++  add_executable(split_qwen4_35b_test ${_sp}/tools/qwen4_35b_test.cpp ${_sp}/src/gguf.cpp)
++  target_include_directories(split_qwen4_35b_test PRIVATE ${_sp}/src ${_sp}/tools)
++  target_compile_definitions(split_qwen4_35b_test PRIVATE FNX_NCARD=2 FNX_27B=0 FNX_QWEN4_35B=1)
++  target_compile_features(split_qwen4_35b_test PRIVATE cxx_std_17)
++  set_target_properties(split_qwen4_35b_test PROPERTIES CUDA_ARCHITECTURES OFF)
++  find_package(Threads REQUIRED)
++  target_link_libraries(split_qwen4_35b_test PRIVATE Threads::Threads)
++  add_test(NAME split_qwen4_35b_test COMMAND split_qwen4_35b_test)
+   # the load-time conversion's oracle tool (tests/split/convert_check.py compares its output with gguf-py on a real file; not a ctest)
+diff --git a/engine/src/split/src/card_split.hpp b/engine/src/split/src/card_split.hpp
+index 8b76e1b..a489155 100644
+--- a/engine/src/split/src/card_split.hpp
++++ b/engine/src/split/src/card_split.hpp
+@@ -28,2 +28,9 @@ constexpr int ff_hi(int n, int c) { return ff_lo(n, c + 1); }
+ namespace split_check {
++#if FNX_QWEN4_35B
++// Qwen4-35B-A3B two-card split (NKH=16, NVH=32, VPK=2, FF=512 -> 256 per card, exact 256-value K-quant alignment)
++constexpr int K2[2][2] = {{0, 8}, {8, 8}};
++constexpr int V2[2][16] = {{0, 1, 2, 3, 4, 5, 6, 7, 16, 17, 18, 19, 20, 21, 22, 23},
++                           {8, 9, 10, 11, 12, 13, 14, 15, 24, 25, 26, 27, 28, 29, 30, 31}};
++constexpr int F2[2][2] = {{0, 256}, {256, 512}};
++#else
+ // the two- and three-card splits the lab's bases (and prod's logits) are made with, written out: the rule above must
+@@ -39,2 +46,3 @@ constexpr int V2[2][24] = {{0, 1, 2, 3, 4, 5, 6, 7, 16, 17, 18, 19, 20, 21, 22,
+ constexpr int F2[2][2] = {{0, 320}, {320, 640}};
++#endif
+ 
+@@ -82,2 +90,8 @@ constexpr bool all_sound() {
+ }  // namespace split_check
++#if FNX_QWEN4_35B
++static_assert(split_check::matches(split_check::K2, split_check::V2, split_check::F2), "the split rule moves two cards' split");
++static_assert(split_check::all_sound(), "the split rule breaks for a supported count");
++static_assert(ncard_ok(2) && ncard_ok(4) && ncard_ok(8) && !ncard_ok(3) && !ncard_ok(5) && !ncard_ok(6) && !ncard_ok(7) && !ncard_ok(9),
++              "Qwen4-35B-A3B supported counts are 2, 4 and 8");
++#else
+ static_assert(split_check::matches(split_check::K3, split_check::V3, split_check::F3), "the split rule moves three cards' split");
+@@ -87,2 +101,3 @@ static_assert(ncard_ok(2) && ncard_ok(3) && ncard_ok(4) && ncard_ok(6) && ncard_
+               "the supported counts are 2, 3, 4, 6 and 8 (the Makefile's list)");
++#endif
+ 
+diff --git a/engine/src/split/src/df2_bridge.hpp b/engine/src/split/src/df2_bridge.hpp
+index 3f1fc8a..c8d93b2 100644
+--- a/engine/src/split/src/df2_bridge.hpp
++++ b/engine/src/split/src/df2_bridge.hpp
+@@ -19,3 +19,7 @@ constexpr int kDrafts = 7;
+ constexpr int kTaps = 5;      // tapped layers
++#if defined(FNX_QWEN4_35B) && FNX_QWEN4_35B
++constexpr int kNEmbd = 2048;
++#else
+ constexpr int kNEmbd = 2560;
++#endif
+ constexpr int kRing = 2048;   // positions of taps the drafter looks back over
+diff --git a/engine/src/split/src/gguf.cpp b/engine/src/split/src/gguf.cpp
+index a4dc48e..b32f7e8 100644
+--- a/engine/src/split/src/gguf.cpp
++++ b/engine/src/split/src/gguf.cpp
+@@ -144,3 +144,2 @@ void Gguf::convert_small_tensors(bool packed_q2_down) {
+     iq_experts_ = mixed;
+-    if (!mixed) return;
+     // #5800: every tensor is converted on its own (its own input, its own output vector), so the conversions run on several threads: one thread took 62 s of
+@@ -171,2 +170,3 @@ void Gguf::convert_small_tensors(bool packed_q2_down) {
+     }
++    if (jobs.empty()) return;
+     const int n_threads = convert_threads((int) jobs.size());
+@@ -610,3 +610,3 @@ void Stager::read_group(G& gr) {
+ 
+-const Tensor& Stager::t(int group, const std::string& name) {
++const Tensor* Stager::find(int group, const std::string& name) {
+     G& gr = groups_.at((size_t) group);
+@@ -616,4 +616,8 @@ const Tensor& Stager::t(int group, const std::string& name) {
+     const auto it = gr.t.find(name);
+-    if (it == gr.t.end()) throw std::runtime_error("stager: " + name + " is not in group " + std::to_string(group));
+-    return it->second;
++    return it == gr.t.end() ? nullptr : &it->second;
++}
++
++const Tensor& Stager::t(int group, const std::string& name) {
++    if (const Tensor* p = find(group, name)) return *p;
++    throw std::runtime_error("stager: " + name + " is not in group " + std::to_string(group));
+ }
+diff --git a/engine/src/split/src/gguf.hpp b/engine/src/split/src/gguf.hpp
+index d1d5c5e..64d4de5 100644
+--- a/engine/src/split/src/gguf.hpp
++++ b/engine/src/split/src/gguf.hpp
+@@ -127,2 +127,3 @@ public:
+     const Tensor& t(int group, const std::string& name);   // waits until the group is read; throws after abort()
++    const Tensor* find(int group, const std::string& name); // waits until the group is read; null when absent
+     void done(int group);
+diff --git a/engine/src/split/src/hc.cuh b/engine/src/split/src/hc.cuh
+index cfd4e28..5e5cae8 100644
+--- a/engine/src/split/src/hc.cuh
++++ b/engine/src/split/src/hc.cuh
+@@ -19,4 +19,6 @@ namespace {
+ // Quantization blocks (32 rows) never straddle groups.
+-constexpr int H_SL = 512, H_NS = D / H_SL, H_SPS = N / H_SL, H_RPG = 96;
+-constexpr int H_ROWS = LR + HC, H_RG = (H_ROWS + H_RPG - 1) / H_RPG;
++constexpr int H_SL = 512, H_NS = D / H_SL, H_SPS = N / H_SL, H_RPG = FNX_QWEN4_35B ? 64 : 96;
++constexpr int H_ROWS = LR + HC;
++constexpr bool H_DEFAULT_FOLD_INJ = (FNX_QWEN4_35B != 0);
++constexpr int H_RG = H_DEFAULT_FOLD_INJ ? (LR / H_RPG) : ((H_ROWS + H_RPG - 1) / H_RPG);
+ static_assert(H_RPG % 32 == 0, "lo blocks inside a group");
+@@ -152,8 +154,9 @@ template <int T> struct HcUp {
+ // compact layouts' registers; host dispatch still checks actual residency.
+-template <int T, bool ONE, bool WALK, int ROW_GROUP = 96>
+-__global__ void __launch_bounds__(ROW_GROUP * H_TPRD, ROW_GROUP == 64 ? 9 : (ROW_GROUP == 80 ? 10 : 1)) k_hc(HcArgs a) {
++template <int T, bool ONE, bool WALK, int ROW_GROUP = H_RPG>
++__global__ void __launch_bounds__(ROW_GROUP * H_TPRD, ROW_GROUP == 64 ? (FNX_QWEN4_35B ? 1 : 9) : (ROW_GROUP == 80 ? 10 : 1)) k_hc(HcArgs a) {
+     static_assert(ROW_GROUP == 64 || ROW_GROUP == 80 || ROW_GROUP == 96, "supported HC row groups");
+-    static_assert(ROW_GROUP != 80 || (LR % 80 == 0 && HC * H_TPRD == 32), "80-row groups fold inject into warp 0");
++    constexpr bool FOLD_INJ = (ROW_GROUP == 80) || (FNX_QWEN4_35B && ROW_GROUP == 64);
++    static_assert(!FOLD_INJ || (LR % ROW_GROUP == 0 && HC * H_TPRD == 32), "folded row groups fold inject into warp 0");
+     constexpr int H_RPG = ROW_GROUP, H_DT = H_RPG * H_TPRD;
+-    constexpr int H_RG = ROW_GROUP == 80 ? (LR / 80) : ((H_ROWS + H_RPG - 1) / H_RPG), H_BLOCKS = H_NS * H_RG;
++    constexpr int H_RG = FOLD_INJ ? (LR / ROW_GROUP) : ((H_ROWS + H_RPG - 1) / H_RPG), H_BLOCKS = H_NS * H_RG;
+     static_assert(sizeof(HcUp<T>) <= sizeof(float) * T * H_SL && LR % 16 == 0, "the up part's arrays inside xs, aligned");
+@@ -211,3 +214,3 @@ __global__ void __launch_bounds__(ROW_GROUP * H_TPRD, ROW_GROUP == 64 ? 9 : (ROW
+         const int j = t % H_TPRD, row = grp * H_RPG + t / H_TPRD;
+-        const int nrows = ROW_GROUP == 80 ? LR : (a.w_inj ? H_ROWS : LR);
++        const int nrows = FOLD_INJ ? LR : (a.w_inj ? H_ROWS : LR);
+         const bool live = t / H_TPRD < H_RPG && row < nrows;
+@@ -216,3 +219,3 @@ __global__ void __launch_bounds__(ROW_GROUP * H_TPRD, ROW_GROUP == 64 ? 9 : (ROW
+         // of code, fetched cold at every launch)
+-        if (ROW_GROUP == 80 || rr < LR) {
++        if (FOLD_INJ || rr < LR) {
+             const uint2* w2 = reinterpret_cast<const uint2*>(a.w_down.q + (size_t) rr * D + col0);
+@@ -240,3 +243,3 @@ __global__ void __launch_bounds__(ROW_GROUP * H_TPRD, ROW_GROUP == 64 ? 9 : (ROW
+         }
+-        if constexpr (ROW_GROUP == 80) {
++        if constexpr (FOLD_INJ) {
+             if (a.w_inj && grp == H_RG - 1 && t < HC * H_TPRD) {
+@@ -413,4 +416,4 @@ __global__ void __launch_bounds__(ROW_GROUP * H_TPRD, ROW_GROUP == 64 ? 9 : (ROW
+ // one: k_hc's one-barrier form (built for windows of up to 8 rows); grid: the card's, from hc_prepare
+-template <int T> void hc_launch(const HcArgs& a, cudaStream_t st, bool one, int grid, int row_group = 96) {
+-#if FNX_HIP
++template <int T> void hc_launch(const HcArgs& a, cudaStream_t st, bool one, int grid, int row_group = H_RPG) {
++#if FNX_HIP && !FNX_QWEN4_35B
+     if constexpr (T <= 12) {
+@@ -426,14 +429,16 @@ template <int T> void hc_launch(const HcArgs& a, cudaStream_t st, bool one, int
+         }
+-        if (row_group == 80) {
+-            constexpr int nblocks = H_NS * (LR / 80);
+-            if constexpr (T <= 8) {
+-                if (one) {
+-                    if (grid < nblocks) k_hc<T, true, true, 80><<<grid, 80 * H_TPRD, 0, st>>>(a);
+-                    else k_hc<T, true, false, 80><<<grid, 80 * H_TPRD, 0, st>>>(a);
+-                    return;
++        if constexpr (LR % 80 == 0) {
++            if (row_group == 80) {
++                constexpr int nblocks = H_NS * (LR / 80);
++                if constexpr (T <= 8) {
++                    if (one) {
++                        if (grid < nblocks) k_hc<T, true, true, 80><<<grid, 80 * H_TPRD, 0, st>>>(a);
++                        else k_hc<T, true, false, 80><<<grid, 80 * H_TPRD, 0, st>>>(a);
++                        return;
++                    }
+                 }
++                if (grid < nblocks) k_hc<T, false, true, 80><<<grid, 80 * H_TPRD, 0, st>>>(a);
++                else k_hc<T, false, false, 80><<<grid, 80 * H_TPRD, 0, st>>>(a);
++                return;
+             }
+-            if (grid < nblocks) k_hc<T, false, true, 80><<<grid, 80 * H_TPRD, 0, st>>>(a);
+-            else k_hc<T, false, false, 80><<<grid, 80 * H_TPRD, 0, st>>>(a);
+-            return;
+         }
+diff --git a/engine/src/split/src/kernels.cu b/engine/src/split/src/kernels.cu
+index 5ac9323..3dae4ac 100644
+--- a/engine/src/split/src/kernels.cu
++++ b/engine/src/split/src/kernels.cu
+@@ -1265,3 +1265,6 @@ int hc_row_group() {
+     static const int rg = [] {
+-        const auto rows = env_int("FNX_HC_ROW_GROUP", 96);
++        const auto rows = env_int("FNX_HC_ROW_GROUP", H_RPG);
++#if FNX_QWEN4_35B
++        if (rows != 64) throw std::runtime_error("FNX_HC_ROW_GROUP: Qwen4-35B-A3B uses 64");
++#else
+         if (rows != 64 && rows != 80 && rows != 96) throw std::runtime_error("FNX_HC_ROW_GROUP: expected 64, 80 or 96");
+@@ -1269,2 +1272,3 @@ int hc_row_group() {
+         if (rows != 96) throw std::runtime_error("FNX_HC_ROW_GROUP=64/80 requires HIP gfx1100");
++#endif
+ #endif
+@@ -1314,3 +1318,3 @@ int hc_prepare(float* scratch, int cap) {
+     const int rg = hc_row_group();
+-    const bool compact = rg != 96;
++    const bool compact = rg != H_RPG;
+ #if FNX_HIP
+@@ -1320,2 +1324,3 @@ int hc_prepare(float* scratch, int cap) {
+     hc_timeout_[dev] = (unsigned long long) wall_khz * 1000;   // one second
++#if !FNX_QWEN4_35B
+     if (compact) {
+@@ -1355,2 +1360,3 @@ int hc_prepare(float* scratch, int cap) {
+     }
++#endif
+ #endif
+@@ -2608,2 +2614,3 @@ void moe_mm(bool down, const DW& A, size_t sa, const Job* jobs, const int* njobs
+         case T_Q5_K: moe_launch<T_Q5_K>(down, w, jobs, njobs, njobs_max, in, (float*) out, s, T, nullptr, nullptr, job_idx, wl1, wlm, n_wl, hq_ready); break;
++        case T_Q6_K: moe_launch<T_Q6_K>(down, w, jobs, njobs, njobs_max, in, (float*) out, s, T, nullptr, nullptr, job_idx, wl1, wlm, n_wl, hq_ready); break;
+         case T_Q5_1: moe_launch<T_Q5_1>(down, w, jobs, njobs, njobs_max, in, (float*) out, s, T, nullptr, nullptr, job_idx, wl1, wlm, n_wl, hq_ready); break;
+@@ -2675,2 +2682,3 @@ void moe_gate_up(const DW& A, size_t sa, const Job* jobs, const int* njobs, int
+         case T_Q5_K: gu_sd_launch<T_Q5_K>(T, w, jobs, njobs, njobs_max, y, gu, s, sd, job_idx); break;
++        case T_Q6_K: gu_sd_launch<T_Q6_K>(T, w, jobs, njobs, njobs_max, y, gu, s, sd, job_idx); break;
+         case T_Q5_1: gu_sd_launch<T_Q5_1>(T, w, jobs, njobs, njobs_max, y, gu, s, sd, job_idx); break;
+@@ -2704,2 +2712,3 @@ void moe_mm_big(bool down, const DW& A, size_t sa, const BigJob* jobs, const int
+         case T_Q5_K: moe_launch_big<T_Q5_K>(down, w, jobs, njobs, njobs_cap, in, (float*) out, s); break;
++        case T_Q6_K: moe_launch_big<T_Q6_K>(down, w, jobs, njobs, njobs_cap, in, (float*) out, s); break;
+         case T_Q5_1: moe_launch_big<T_Q5_1>(down, w, jobs, njobs, njobs_cap, in, (float*) out, s); break;
+diff --git a/engine/src/split/src/model.cpp b/engine/src/split/src/model.cpp
+index 7c13fa5..92c541f 100644
+--- a/engine/src/split/src/model.cpp
++++ b/engine/src/split/src/model.cpp
+@@ -472,2 +472,28 @@ struct Up {
+     }
++    // Q8_0/F32/BF16 rows [r0, r1) -> bf16
++    uint16_t* bf16_rows(const Tensor& t, int r0, int r1) {
++        if (r0 < 0 || r1 <= r0 || r1 > t.nrows())
++            throw std::runtime_error(t.name + ": bf16_rows [" + std::to_string(r0) + ", " + std::to_string(r1) + ") out of range");
++        const size_t cols = (size_t) t.ne[0], nrows = (size_t) (r1 - r0), n = cols * nrows;
++        const size_t rb = t.row_bytes();
++        const uint8_t* base = t.data + (size_t) r0 * rb;
++        std::vector<uint16_t> h(n);
++        if (t.type == T_F32) {
++            const float* f = (const float*) base;
++            for (size_t i = 0; i < n; ++i) h[i] = f32_to_bf16(f[i]);
++        } else if (t.type == T_Q8_0) {
++            for (size_t b = 0; b < n / 32; ++b) {
++                const uint8_t* blk = base + b * 34;
++                uint16_t dh;
++                std::memcpy(&dh, blk, 2);
++                const float d = f16_to_f32(dh);
++                for (int j = 0; j < 32; ++j) h[b * 32 + j] = f32_to_bf16(d * (float) (int8_t) blk[2 + j]);
++            }
++        } else if (t.type == T_BF16) {
++            std::memcpy(h.data(), base, n * 2);
++        } else {
++            throw std::runtime_error(t.name + ": bf16 conversion supports F32, Q8_0 and BF16");
++        }
++        return put<uint16_t>(h.data(), h.size() * 2);
++    }
+     // Q8_0 -> bf16, the whole tensor; F32 -> bf16 likewise
+@@ -535,2 +561,21 @@ struct Up {
+     }
++    // Q8_0 rows [r0, r1) as int8 values and f16 scales
++    Q8S q8split_rows(const Tensor& t, int r0, int r1) {
++        if (t.type != T_Q8_0) throw std::runtime_error(t.name + ": q8split_rows needs Q8_0");
++        if (r0 < 0 || r1 <= r0 || r1 > t.nrows())
++            throw std::runtime_error(t.name + ": q8split_rows [" + std::to_string(r0) + ", " + std::to_string(r1) + ") out of range");
++        const size_t n = (size_t) t.ne[0] * (size_t) (r1 - r0);
++        const uint8_t* base = t.data + (size_t) r0 * t.row_bytes();
++        std::vector<int8_t> q(n);
++        std::vector<uint16_t> d(n / 32);
++        for (size_t b = 0; b < n / 32; ++b) {
++            const uint8_t* blk = base + b * 34;
++            std::memcpy(&d[b], blk, 2);
++            std::memcpy(&q[b * 32], blk + 2, 32);
++        }
++        Q8S s;
++        s.q = put<int8_t>(q.data(), q.size());
++        s.d = put<uint16_t>(d.data(), d.size() * 2);
++        return s;
++    }
+     // a whole Q8_0 tensor as int8 values and f16 scales
+@@ -597,2 +642,28 @@ struct Up {
+ #endif
++    // rows `rows` of a single F32 or Q8_0 tensor as f32 (for merged ssm_beta_alpha.weight)
++    float* f32_rows_mixed(const Tensor& t, const std::vector<int>& rows, size_t row_floats) {
++        const size_t n = (size_t) t.ne[0];
++        if (n != row_floats)
++            throw std::runtime_error(t.name + " is " + std::to_string(n) + " floats a row, not the " + std::to_string(row_floats) +
++                                     " its reader takes");
++        std::vector<float> h;
++        h.reserve(rows.size() * n);
++        for (int r : rows) {
++            if (t.type == T_F32) {
++                const float* row = (const float*) row_of(t, r, n * 4);
++                h.insert(h.end(), row, row + n);
++            } else if (t.type == T_Q8_0 && n % 32 == 0) {
++                const uint8_t* row = row_of(t, r, t.row_bytes());
++                for (size_t b = 0; b < n / 32; ++b) {
++                    uint16_t dh;
++                    std::memcpy(&dh, row + b * 34, 2);
++                    const float d = f16_to_f32(dh);
++                    for (int j = 0; j < 32; ++j) h.push_back(d * (float) (int8_t) row[b * 34 + 2 + j]);
++                }
++            } else {
++                throw std::runtime_error(t.name + " is neither F32 nor Q8_0");
++            }
++        }
++        return put<float>(h.data(), h.size() * 4);
++    }
+     // rows `rows` of t1 then of t2 as f32 (F32 rows as they are, Q8_0 rows dequantized)
+@@ -713,9 +784,11 @@ struct Up {
+     DW expert_cols(const Tensor& t, int b0, int b1, size_t& stride, const char** host_of = nullptr) {
+-        const TypeInfo ti = t.type == T_Q2_0 ? type_info(t.type) : block32(t);
+-        if (t.type == T_Q2_0) {
+-            // Callers count 32-value blocks; Q2_0 stores pairs of those blocks
+-            // under one scale. Never split a packed block across cards.
+-            if (b0 % 2 || b1 % 2) throw std::runtime_error(t.name + ": Q2_0 column slices need 64-value alignment");
+-            b0 /= 2;
+-            b1 /= 2;
++        const TypeInfo ti = type_info(t.type);
++        if (ti.block < 32 || ti.block % 32 != 0)
++            throw std::runtime_error(t.name + ": column slicing needs a multiple-of-32 block size, not " + std::to_string(ti.block));
++        const int mult = ti.block / 32;
++        if (mult > 1) {
++            if (b0 % mult || b1 % mult)
++                throw std::runtime_error(t.name + ": column slices need " + std::to_string(ti.block) + "-value alignment");
++            b0 /= mult;
++            b1 /= mult;
+         }
+@@ -853,2 +926,3 @@ void load_card(Stager& st, CardW& c, const std::vector<std::vector<char>>& resid
+     auto L = [&](int l, const char* s) -> const Tensor& { return st.t(l, "blk." + std::to_string(l) + "." + s); };
++    auto Lopt = [&](int l, const char* s) -> const Tensor* { return st.find(l, "blk." + std::to_string(l) + "." + s); };
+     // recurrent channel lists: q, k for this card's key heads; v for its value heads (s * NKH + k)
+@@ -906,5 +980,12 @@ void load_card(Stager& st, CardW& c, const std::vector<std::vector<char>>& resid
+             w.hc_norm[h] = up.f32(L(l, (std::string(hp[h]) + "norm.weight").c_str()), D);
+-            w.hc_down[h] = up.q8split(L(l, (std::string(hp[h]) + "down.weight").c_str()));
++            if (const Tensor* di = Lopt(l, (std::string(hp[h]) + "down_inject.weight").c_str())) {
++                if (di->ne[0] != D || di->ne[1] != LR + HC)
++                    throw std::runtime_error("fnx: " + di->name + " shape mismatch");
++                w.hc_down[h] = up.q8split_rows(*di, 0, LR);
++                w.hc_inj[h] = up.bf16_rows(*di, LR, LR + HC);
++            } else {
++                w.hc_down[h] = up.q8split(L(l, (std::string(hp[h]) + "down.weight").c_str()));
++                w.hc_inj[h] = up.bf16(L(l, (std::string(hp[h]) + "inject.weight").c_str()));
++            }
+             w.hc_up[h] = up.q8split(L(l, (std::string(hp[h]) + "up.weight").c_str()));
+-            w.hc_inj[h] = up.bf16(L(l, (std::string(hp[h]) + "inject.weight").c_str()));
+         }
+@@ -918,4 +999,20 @@ void load_card(Stager& st, CardW& c, const std::vector<std::vector<char>>& resid
+         if (!is_attn(l)) {
+-            w.qkvz = up.dense(up.rows2(L(l, "attn_qkv.weight"), conv_rows, L(l, "attn_gate.weight"), zrows));
+-            w.ab = up.f32_rows2(L(l, "ssm_alpha.weight"), L(l, "ssm_beta.weight"), vheads, N);
++            if (const Tensor* qkvg = Lopt(l, "attn_qkv_gate.weight")) {
++                std::vector<int> qkvz_rows = conv_rows;
++                const int gate_off = (2 * NKH + NVH) * HS;
++                for (int r : zrows) qkvz_rows.push_back(gate_off + r);
++                w.qkvz = up.dense(up.rows(*qkvg, qkvz_rows));
++            } else {
++                w.qkvz = up.dense(up.rows2(L(l, "attn_qkv.weight"), conv_rows, L(l, "attn_gate.weight"), zrows));
++            }
++            if (const Tensor* ba = Lopt(l, "ssm_beta_alpha.weight")) {
++                // ssm_beta_alpha.weight stores [beta (0..NVH) | alpha (NVH..2*NVH)]; w.ab expects [alpha | beta]
++                std::vector<int> ab_rows;
++                ab_rows.reserve(2 * vheads.size());
++                for (int h : vheads) ab_rows.push_back(NVH + h);
++                for (int h : vheads) ab_rows.push_back(h);
++                w.ab = up.f32_rows_mixed(*ba, ab_rows, N);
++            } else {
++                w.ab = up.f32_rows2(L(l, "ssm_alpha.weight"), L(l, "ssm_beta.weight"), vheads, N);
++            }
+             w.ssm_out = up.dense(up.cols(L(l, "ssm_out.weight"), vblocks));
+@@ -1217,2 +1314,86 @@ void load_mtp_card(const Model& m, const MtpFiles& f, const CardW& c, const std:
+ 
++// Built-in GGUF nextn (MTP) layer loader (blk.NL.*), used when --mtp nextn is passed (e.g. Qwen4-35B-A3B GGUF).
++void load_mtp_card_gguf(const Model& m, const CardW& c, const std::vector<int>& vocab, MtpCard& mc) {
++    const long long q4_head = env_int("FNX_MTP_HEAD_Q4", 0);
++    if (q4_head != 0 && q4_head != 1) throw std::runtime_error("FNX_MTP_HEAD_Q4: expected 0 or 1");
++    ck(cudaSetDevice(c.dev), "cudaSetDevice");
++    CardW sink;
++    sink.dev = c.dev;
++    mc.dev = c.dev;
++    Up up{sink, nullptr, &mc.allocs};
++    const std::string pfx = "blk." + std::to_string(NL) + ".";
++    auto T = [&](const char* s) -> const Tensor& { return m.g.t(pfx + s); };
++    auto Topt = [&](const char* s) -> const Tensor* { return m.g.find(pfx + s); };
++    std::vector<int> qrows, kvrows, woblocks;
++    for (int h = c.q0; h < c.q0 + c.nq; ++h) {
++        for (int i = 0; i < 2 * HD; ++i) qrows.push_back(h * 2 * HD + i);
++        for (int b = 0; b < HD / 32; ++b) woblocks.push_back(h * HD / 32 + b);
++    }
++    for (int h = c.kv0; h < c.kv0 + c.nkv; ++h)
++        for (int i = 0; i < HD; ++i) kvrows.push_back(h * HD + i);
++    std::vector<int> qrows_all, kvrows_all;
++    for (int i = 0; i < NQH * 2 * HD; ++i) qrows_all.push_back(i);
++    for (int i = 0; i < NKVH * HD; ++i) kvrows_all.push_back(i);
++    if (attn_head_split()) qrows_all = qrows, kvrows_all = kvrows;
++    LayerW& w = mc.L;
++    const char* hp[2] = {"hc_attn_", "hc_ffn_"};
++    for (int h = 0; h < 2; ++h) {
++        w.hc_norm[h] = up.f32(T((std::string(hp[h]) + "norm.weight").c_str()), D);
++        if (const Tensor* di = Topt((std::string(hp[h]) + "down_inject.weight").c_str())) {
++            if (di->ne[0] != D || di->ne[1] != LR + HC)
++                throw std::runtime_error("mtp nextn: " + di->name + " shape mismatch");
++            w.hc_down[h] = up.q8split_rows(*di, 0, LR);
++            w.hc_inj[h] = up.bf16_rows(*di, LR, LR + HC);
++        } else {
++            w.hc_down[h] = up.q8split(T((std::string(hp[h]) + "down.weight").c_str()));
++            w.hc_inj[h] = up.bf16(T((std::string(hp[h]) + "inject.weight").c_str()));
++        }
++        w.hc_up[h] = up.q8split(T((std::string(hp[h]) + "up.weight").c_str()));
++    }
++    const Tensor& gi = T("ffn_gate_inp.weight");
++    const Tensor& gs = T("ffn_gate_inp_shexp.weight");
++    if (gi.ne[1] != NEXP || gs.ne[1] != 1)
++        throw std::runtime_error("mtp nextn: router shape mismatch");
++    w.router = up.f32_cat(gi, gs, N, &w.router_bf16);
++    w.wq = up.dense(up.rows(T("attn_q.weight"), qrows_all));
++    w.wk = up.dense(up.rows(T("attn_k.weight"), kvrows_all));
++    w.wv = up.dense(up.rows(T("attn_v.weight"), kvrows_all));
++    w.wo = up.dense(up.cols(T("attn_output.weight"), woblocks));
++    w.q_norm = up.f32(T("attn_q_norm.weight"), HD);
++    w.k_norm = up.f32(T("attn_k_norm.weight"), HD);
++    w.idx_wq = up.bf16(T("indexer.q_proj.weight"));
++    w.idx_wk = up.bf16(T("indexer.k_proj.weight"));
++    w.idx_qn = up.f32(T("indexer.q_norm.weight"), QSA_KEY);
++    w.idx_kn = up.f32(T("indexer.k_norm.weight"), QSA_KEY);
++    w.gu_e = up.expert_rows2(T("ffn_gate_exps.weight"), T("ffn_up_exps.weight"), c.ff0, c.ff1, w.gu_e_stride);
++    w.down_e = up.expert_cols(T("ffn_down_exps.weight"), c.ff0 / 32, c.ff1 / 32, w.down_e_stride);
++    w.sh_gu = up.dense(up.rows2(T("ffn_gate_shexp.weight"), range(c.ff0, c.ff1), T("ffn_up_shexp.weight"), range(c.ff0, c.ff1)));
++    w.sh_down = up.dense(up.cols(T("ffn_down_shexp.weight"), range(c.ff0 / 32, c.ff1 / 32)));
++    const Tensor& eh = T("nextn.eh_proj.weight");
++    if (eh.ne[0] != 2 * N || eh.ne[1] != N)
++        throw std::runtime_error("mtp nextn: eh_proj shape mismatch");
++    mc.fc_emb = up.dense(up.cols(eh, range(0, N / 32)));
++    mc.fc_hid = up.dense(up.cols(eh, range(N / 32, 2 * N / 32)));
++    mc.norm_emb = up.f32(T("nextn.enorm.weight"), N);
++    mc.norm_hid = up.f32(T("nextn.hnorm.weight"), D);
++    mc.mix_norm = up.f32(T("nextn.hc_head_norm.weight"), D);
++    mc.mix_down = up.q8split(T("nextn.hc_head_down.weight"));
++    mc.mix_up = up.q8split(T("nextn.hc_head_up.weight"));
++    std::vector<int> rows(vocab.begin() + mc.dv0, vocab.begin() + mc.dv1);
++    if (q4_head) {
++        const Tensor& source = *m.g.find("output.weight");
++        const std::vector<uint8_t> packed = mtp_head_q4_rows(source, rows);
++        mc.head.type = T_Q4_0;
++        mc.head.n_in = (int) source.ne[0];
++        mc.head.n_out = (int) rows.size();
++        mc.head.row_bytes = (size_t) mc.head.n_in / 32 * 18;
++        mc.head.p = up.put<uint8_t>(packed.data(), packed.size());
++    } else {
++        mc.head = up.dense(up.rows(*m.g.find("output.weight"), rows));
++        if (!mc.head.s.q) throw std::runtime_error("mtp nextn: output.weight is not Q8_0");
++    }
++    for (const DW* d : {&w.wq, &w.wk, &w.wv, &w.wo, &w.sh_gu, &w.sh_down, &mc.fc_emb, &mc.fc_hid})
++        if (!d->s.q) throw std::runtime_error("mtp nextn: a projection is not Q8_0");
++}
++
+ }  // namespace
+@@ -1279,4 +1460,6 @@ Mtp::Mtp(const Model& m, const std::string& dir, const std::string& vocab_file)
+ Mtp::Mtp(const Model& m, const std::string& dir, const std::string& vocab_file) {
++    const bool builtin_nextn = (dir == "nextn");
+     {
+-        const std::string vf = vocab_file.empty() ? dir + "/draft_vocab.bin" : vocab_file;
++        const std::string vf = !vocab_file.empty() ? vocab_file
++                                                   : (builtin_nextn ? std::string(FNX_DIR) + "/data/draft_vocab_en.bin" : dir + "/draft_vocab.bin");
+         std::FILE* f = std::fopen(vf.c_str(), "rb");
+@@ -1305,6 +1488,2 @@ Mtp::Mtp(const Model& m, const std::string& dir, const std::string& vocab_file)
+     }
+-    const MtpFiles files(dir);
+-    expert_gu_type = files.gu_type;
+-    expert_d_type = files.d_type;
+-    native_experts = files.native_experts;
+     cards.resize(NCARD);
+@@ -1317,6 +1496,23 @@ Mtp::Mtp(const Model& m, const std::string& dir, const std::string& vocab_file)
+     std::vector<std::string> errs(NCARD);
+-    for (int c = 0; c < NCARD; ++c)
+-        th.emplace_back([&, c] {
+-            try { load_mtp_card(m, files, m.cards[c], vocab, cards[c]); } catch (const std::exception& e) { errs[c] = e.what(); }
+-        });
++    if (builtin_nextn) {
++        const std::string pfx = "blk." + std::to_string(NL) + ".";
++        expert_gu_type = m.g.t(pfx + "ffn_gate_exps.weight").type;
++        expert_d_type = m.g.t(pfx + "ffn_down_exps.weight").type;
++        native_experts = true;
++        for (int c = 0; c < NCARD; ++c)
++            th.emplace_back([&, c] {
++                try { load_mtp_card_gguf(m, m.cards[c], vocab, cards[c]); } catch (const std::exception& e) { errs[c] = e.what(); }
++            });
++    } else {
++        const MtpFiles files(dir);
++        expert_gu_type = files.gu_type;
++        expert_d_type = files.d_type;
++        native_experts = files.native_experts;
++        for (int c = 0; c < NCARD; ++c)
++            th.emplace_back([&, c] {
++                try { load_mtp_card(m, files, m.cards[c], vocab, cards[c]); } catch (const std::exception& e) { errs[c] = e.what(); }
++            });
++        for (auto& t : th) t.join();
++        th.clear();
++    }
+     for (auto& t : th) t.join();
+@@ -1336,3 +1532,3 @@ Mtp::~Mtp() { free_mtp_cards(cards); }
+ static void check_supported(const Gguf& g) {
+-    const uint32_t ok[] = {T_IQ2_XXS, T_Q5_0, T_Q4_K, T_Q5_K, T_Q5_1, T_Q8_0, T_Q4_0, T_IQ4_NL, T_IQ4_XS, T_IQ3_S, T_IQ3_XXS, T_IQ2_S};
++    const uint32_t ok[] = {T_IQ2_XXS, T_Q5_0, T_Q4_K, T_Q5_K, T_Q6_K, T_Q5_1, T_Q8_0, T_Q4_0, T_IQ4_NL, T_IQ4_XS, T_IQ3_S, T_IQ3_XXS, T_IQ2_S};
+     for (const auto& kv : g.tensors()) {
+@@ -1402,3 +1598,5 @@ Model::Model(const std::string& path, Load how, Store* store, const std::string*
+     const std::string p = "qwen4exp.";
+-    if (g.i(p + "block_count") != NL || g.i(p + "embedding_length") != N || g.i(p + "expert_count") != NEXP ||
++    const int64_t nextn_layers = g.has(p + "nextn_predict_layers") ? g.i(p + "nextn_predict_layers") : 0;
++    const int64_t block_count = g.i(p + "block_count");
++    if ((block_count != NL && block_count != NL + nextn_layers) || g.i(p + "embedding_length") != N || g.i(p + "expert_count") != NEXP ||
+         g.i(p + "ssm.group_count") != NKH || g.i(p + "ssm.time_step_rank") != NVH || g.i(p + "attention.head_count") != NQH ||
+@@ -1655,3 +1853,12 @@ void Model::choose_residency() {
+         throw std::runtime_error(std::string("fnx: FNX_ARENA: 0 or 1, not '") + arena_s + "'");
++#if FNX_QWEN4_35B
++    // Qwen4-35B-A3B fits wholly in 2x 24 GB VRAM (e.g. dual RX 7900 XTX); default to all experts in VRAM.
++    arena = arena_s && !std::strcmp(arena_s, "1");
++    const bool cache = (ram_s && std::strcmp(ram_s, "off") != 0) || arena;
++    double ram_gib = 0.0;
++#else
+     arena = !arena_s || !std::strcmp(arena_s, "1");
++    const bool cache = !(ram_s && !std::strcmp(ram_s, "off"));
++    double ram_gib = 3.0;
++#endif
+     if (env_int("FNX_STATIC_EXPERTS", 0) == 1) {
+@@ -1661,4 +1868,2 @@ void Model::choose_residency() {
+     }
+-    const bool cache = !(ram_s && !std::strcmp(ram_s, "off"));
+-    double ram_gib = 3.0;
+     if (ram_s && cache) {
+@@ -1678,5 +1883,14 @@ void Model::choose_residency() {
+             std::FILE* f = std::fopen(prof, "rb");
+-            if (!f || std::fread(cnt.data(), sizeof(unsigned), cnt.size(), f) != cnt.size() || std::fgetc(f) != EOF)
++            const bool ok = f && std::fread(cnt.data(), sizeof(unsigned), cnt.size(), f) == cnt.size() && std::fgetc(f) == EOF;
++            if (f) std::fclose(f);
++            if (!ok) {
++#if FNX_QWEN4_35B
++                if (prof_s)
++                    throw std::runtime_error(std::string("fnx: FNX_EXPERT_PROFILE ") + prof + ": not " + std::to_string(cnt.size()) + " tallies");
++                std::fill(cnt.begin(), cnt.end(), 1u);
++                std::fprintf(stderr, "fnx: no Qwen4-35B expert route profile at %s; using uniform expert scores\n", prof);
++#else
+                 throw std::runtime_error(std::string("fnx: FNX_EXPERT_PROFILE ") + prof + ": not " + std::to_string(cnt.size()) + " tallies");
+-            std::fclose(f);
++#endif
++            }
+         }
+diff --git a/engine/src/split/src/model.hpp b/engine/src/split/src/model.hpp
+index 72aa7f8..3eb7b88 100644
+--- a/engine/src/split/src/model.hpp
++++ b/engine/src/split/src/model.hpp
+@@ -26,2 +26,8 @@ constexpr int NCARD = FNX_NCARD;
+ #endif
++#ifndef FNX_QWEN4_35B
++#define FNX_QWEN4_35B 0
++#endif
++#if FNX_27B && FNX_QWEN4_35B
++#error "FNX_27B and FNX_QWEN4_35B cannot both be enabled"
++#endif
+ #if FNX_27B
+@@ -36,2 +42,9 @@ constexpr int FFD_CARD_MAX = (FFD + 32 * NCARD - 1) / (32 * NCARD) * 32;
+ constexpr int S27_PP = 256;                            // K/V positions a page (s27_attn.cuh)
++#elif FNX_QWEN4_35B
++// Qwen4-35B-A3B (qwen4exp): 40 trunk layers (+1 optional built-in nextn MTP layer), 256 routed experts (top-8),
++// 16 recurrent key heads / 32 value heads, 16 QSA query heads / 2 KV heads, PLE dim 128 x 16 = 2048
++constexpr int N = 2048, HC = 4, D = N * HC, LR = 256;
++constexpr int NL = 40, NEXP = 256, TOPK = 8, FF = 512, FF_SH = 512;
++constexpr int NKH = 16, NVH = 32, HS = 128;            // recurrent: key heads, value heads, head size
++constexpr int NQH = 16, NKVH = 2, HD = 256, NROT = 64; // attention
+ #else
+@@ -52,3 +65,3 @@ constexpr int QSA_HEADS = 4;                             // indexer query heads:
+ constexpr int QSA_TOP_K = 2048;                          // indexer positions kept (metadata top_k): qsa.cuh's QSA_TOP is this over the pool
+-constexpr int PLE_LAYER = 1, PLE_ORDERS = 3, PLE_HEADS = 16, PLE_DIM = 160;
++constexpr int PLE_LAYER = 1, PLE_ORDERS = 3, PLE_HEADS = 16, PLE_DIM = FNX_QWEN4_35B ? 128 : 160;
+ 
+diff --git a/engine/src/split/src/moe_mma.cu b/engine/src/split/src/moe_mma.cu
+index 94d42b3..32782ff 100644
+--- a/engine/src/split/src/moe_mma.cu
++++ b/engine/src/split/src/moe_mma.cu
+@@ -87,2 +87,3 @@ void moe_mma(const DW& A, size_t sa, const BigJob* jobs, const int* njobs, int n
+         case T_Q5_K: mma_launch<T_Q5_K>(w, jobs, njobs, njobs_cap, x, out, s); break;
++        case T_Q6_K: mma_launch<T_Q6_K>(w, jobs, njobs, njobs_cap, x, out, s); break;
+         case T_Q5_1: mma_launch<T_Q5_1>(w, jobs, njobs, njobs_cap, x, out, s); break;
+diff --git a/engine/src/split/src/moe_mma.cuh b/engine/src/split/src/moe_mma.cuh
+index b0a9495..2542fb3 100644
+--- a/engine/src/split/src/moe_mma.cuh
++++ b/engine/src/split/src/moe_mma.cuh
+@@ -141,2 +141,61 @@ template <> struct MmTile<T_Q5_K> {
+ };
++template <> struct MmTile<T_Q6_K> {
++    uint32_t ql0[4], ql1[4], qh[4];
++    int8_t sc0, sc1;
++    uint16_t d_raw;
++    bool live;
++    __device__ __forceinline__ void fetch(const char* we, size_t row_a, int nrows, int row0, int k0, int) {
++        const int r = mm_kq_row(), i = mm_kq_part(), row = row0 + r;
++        const int half = (k0 % 256) / 128;
++        const int upper = (k0 % 128) != 0 ? 1 : 0;
++        const int l0 = 16 * i;
++        live = row < nrows;
++        if (live) {
++            const uint8_t* b = (const uint8_t*) we + (size_t) row * row_a + (size_t) (k0 / 256) * 210;
++            const uint8_t* ql_base = b + 64 * half;
++            const uint8_t* qh_base = b + 128 + 32 * half;
++            const uint8_t* sc_base = b + 192 + 8 * half;
++            // block_q6_K is 210 bytes (2-byte aligned), so use memcpy to avoid unaligned 16-byte loads.
++            std::memcpy(ql0, ql_base + l0, 16);
++            std::memcpy(ql1, ql_base + 32 + l0, 16);
++            std::memcpy(qh, qh_base + l0, 16);
++            sc0 = (int8_t) sc_base[4 * upper + i];
++            sc1 = (int8_t) sc_base[4 * upper + 2 + i];
++            std::memcpy(&d_raw, b + 208, 2);
++        }
++    }
++    __device__ __forceinline__ void put(int k0, int, __half* sw) const {
++        const int r = mm_kq_row(), i = mm_kq_part(), l0 = 16 * i;
++        const int upper = (k0 % 128) != 0 ? 1 : 0;
++        __half2 lo[8], hi[8];
++        if (live) {
++            const float d = __half2float(__ushort_as_half(d_raw));
++            const float s0 = d * (float) sc0, s1 = d * (float) sc1;
++            const __half2 d1 = __float2half2_rn(s0), nm1 = __float2half2_rn(-32.0f * s0);
++            const __half2 d2 = __float2half2_rn(s1), nm2 = __float2half2_rn(-32.0f * s1);
++            const __half2 k = mm_k1024();
++            const int nshift = upper ? 4 : 0;
++            const int hshift0 = upper ? 4 : 0;
++            const int hshift1 = upper ? 6 : 2;
++#pragma unroll
++            for (int w = 0; w < 4; ++w) {
++                const uint32_t a = ((ql0[w] >> nshift) & 0x0F0F0F0Fu) | (((qh[w] >> hshift0) & 0x03030303u) << 4);
++                const uint32_t b = ((ql1[w] >> nshift) & 0x0F0F0F0Fu) | (((qh[w] >> hshift1) & 0x03030303u) << 4);
++                __half2 x0, x1;
++                mm_bytes_h2(a, k, x0, x1);
++                lo[2 * w] = __hfma2(x0, d1, nm1);
++                lo[2 * w + 1] = __hfma2(x1, d1, nm1);
++                mm_bytes_h2(b, k, x0, x1);
++                hi[2 * w] = __hfma2(x0, d2, nm2);
++                hi[2 * w + 1] = __hfma2(x1, d2, nm2);
++            }
++        } else {
++#pragma unroll
++            for (int l = 0; l < 8; ++l) lo[l] = hi[l] = __float2half2_rn(0.f);
++        }
++        __half* dst = sw + r * MM_LD + l0;
++        mm_store8(dst, lo);
++        mm_store8(dst + 32, hi);
++    }
++};
+ template <> struct MmTile<T_Q5_1> {
+diff --git a/engine/src/split/src/tensor_convert.hpp b/engine/src/split/src/tensor_convert.hpp
+index 6693c7a..11ba803 100644
+--- a/engine/src/split/src/tensor_convert.hpp
++++ b/engine/src/split/src/tensor_convert.hpp
+@@ -244,6 +244,8 @@ inline uint32_t wanted_type(const std::string& name) {
+     auto ends = [&](const char* s) { const size_t l = std::strlen(s); return name.size() >= l && name.compare(name.size() - l, l, s) == 0; };
+-    static const char* q8[] = {".attn_gate.weight", ".attn_k.weight", ".attn_output.weight", ".attn_q.weight", ".attn_qkv.weight", ".attn_v.weight",
+-                               ".ffn_gate_shexp.weight", ".ffn_up_shexp.weight", ".ffn_down_shexp.weight", ".hc_attn_down.weight",
+-                               ".hc_attn_up.weight", ".hc_ffn_down.weight", ".hc_ffn_up.weight", ".ple_key.weight", ".ple_value.weight",
+-                               ".ssm_out.weight"};
++    static const char* q8[] = {".attn_gate.weight", ".attn_k.weight", ".attn_output.weight", ".attn_q.weight", ".attn_qkv.weight",
++                               ".attn_qkv_gate.weight", ".attn_v.weight", ".ffn_gate_shexp.weight", ".ffn_up_shexp.weight",
++                               ".ffn_down_shexp.weight", ".hc_attn_down.weight", ".hc_attn_down_inject.weight", ".hc_attn_up.weight",
++                               ".hc_ffn_down.weight", ".hc_ffn_down_inject.weight", ".hc_ffn_up.weight", ".nextn.eh_proj.weight",
++                               ".nextn.hc_head_down.weight", ".nextn.hc_head_up.weight", ".ple_key.weight", ".ple_value.weight",
++                               ".ssm_beta_alpha.weight", ".ssm_out.weight"};
+     static const char* f32[] = {".ffn_gate_inp.weight", ".ffn_gate_inp_shexp.weight", ".hc_attn_inject.weight", ".hc_ffn_inject.weight",
+diff --git a/terminal/strata_control/split_engine.py b/terminal/strata_control/split_engine.py
+index 3db4275..0203a21 100644
+--- a/terminal/strata_control/split_engine.py
++++ b/terminal/strata_control/split_engine.py
+@@ -58,3 +58,3 @@ AUTO_SPLIT_AMD_CARD_COUNTS: tuple = (4,)
+ #: (round 0212) the split beats the layer split on 4 x R9700 with the IQ3_S set: 1 user 187 against 104 tok/s, 8 users 365 against 321 (phaseA-tests/round0212/RESULTS-AMDSPLIT.md).
+-AUTO_SPLIT_AMD_EXPERT_TYPES: frozenset = frozenset({"Q4_K", "Q5_K", "Q5_1", "Q8_0", "Q2_0", "IQ2_S", "IQ3_XXS", "IQ3_S", "IQ4_XS", "IQ4_NL"})
++AUTO_SPLIT_AMD_EXPERT_TYPES: frozenset = frozenset({"Q4_K", "Q5_K", "Q6_K", "Q5_1", "Q8_0", "Q2_0", "IQ2_S", "IQ3_XXS", "IQ3_S", "IQ4_XS", "IQ4_NL"})
+ TESTED_CONTEXT = 131072
+@@ -62,3 +62,4 @@ MAX_CARDS = 4
+ LAYERS, EXPERTS = 48, 512          # Qwen3.8-Flash-Next
+-EXPERT_TYPES = {"Q4_K", "Q5_K", "Q5_1", "Q8_0", "Q4_0",           # the routed-expert kernels (decode and prompt)
++QWEN4_35B_SHAPES = {(40, 256), (41, 256)}   # Qwen4-35B-A3B (40 trunk layers, +1 optional built-in nextn MTP layer)
++EXPERT_TYPES = {"Q4_K", "Q5_K", "Q6_K", "Q5_1", "Q8_0", "Q4_0",   # the routed-expert kernels (decode and prompt)
+                 "IQ2_S", "IQ3_XXS", "IQ3_S", "IQ4_XS", "IQ4_NL",  # ggml's i-quant vec_dots; prompt tiles in src/moe_mma_iq.cuh
+@@ -240,3 +241,4 @@ def decide(*, enabled: bool, system: str, cards: list[Card], ram_total_gib: floa
+         why.append("the model's routed experts use " + "/".join(bad) + ", which it does not read")
+-    converts = bool(CONVERT_TRIGGERS & set(model.routed_types))       # the loader then converts the dense tensors it does not read
++    is_qwen4_35b = (model.layers, model.experts) in QWEN4_35B_SHAPES
++    converts = bool(CONVERT_TRIGGERS & set(model.routed_types)) or is_qwen4_35b  # the loader converts dense tensors to Q8_0/F32
+     readable = CONVERTED_FROM if converts else {"Q8_0"}
+@@ -251,4 +253,4 @@ def decide(*, enabled: bool, system: str, cards: list[Card], ram_total_gib: floa
+         why.append(f"the per-layer embedding table is {model.ple_type}, it needs IQ4_NL or Q8_0")
+-    if (model.layers, model.experts) != (LAYERS, EXPERTS):
+-        why.append("it only knows Qwen3.8-Flash-Next (48 layers, 512 experts)")
++    if (model.layers, model.experts) != (LAYERS, EXPERTS) and not is_qwen4_35b:
++        why.append("it only knows Qwen3.8-Flash-Next (48 layers, 512 experts) and Qwen4-35B-A3B (40/41 layers, 256 experts)")
+     need_vram = model.routed_bytes / GIB / max(n, 1) + CARD_OVERHEAD_GIB
+@@ -610,8 +612,15 @@ def _apply(cfg: dict, *, exe_for_cards, system, allow_untested, probe, ram, scan
+     amd = cards[0].vendor == "amd"
++    is_qwen4_35b = (model.layers, model.experts) in QWEN4_35B_SHAPES
+     # NVIDIA: strata-split-N-sm<cc> or strata-split-N; AMD: strata-split-N-<arch> (gfx1201), the third argument
+-    exe = exe_for_cards(d.cards, cards[0].cc, cards[0].arch_name) if amd else exe_for_cards(d.cards, cards[0].cc)
++    if is_qwen4_35b:
++        exe = exe_finder(cfg, prefix="strata-split-qwen4-35b")(d.cards, cards[0].cc, cards[0].arch_name if amd else None)
++    else:
++        exe = exe_for_cards(d.cards, cards[0].cc, cards[0].arch_name) if amd else exe_for_cards(d.cards, cards[0].cc)
+     if not exe:
+-        return Decision(False, [f"this engine package has no strata-split-{d.cards}" + (f"-{cards[0].arch_name}" if amd else "")], d.cards)
++        bin_prefix = "strata-split-qwen4-35b" if is_qwen4_35b else "strata-split"
++        return Decision(False, [f"this engine package has no {bin_prefix}-{d.cards}" + (f"-{cards[0].arch_name}" if amd else "")], d.cards)
+     df2_pack = None
+     mtp = _flag(args, "--mtp")
++    if not mtp and is_qwen4_35b and model.layers == 41:
++        mtp = "nextn"
+     if chosen == "dflash2":                                  # (mode "on"): the drafter is DFlash2's pack, the MTP layer is not loaded and not needed
+@@ -667,3 +676,3 @@ def exe_takes_dflash2(exe) -> bool:
+ # ---- the engine package and the draft layer (the Terminal's launcher and the app's start share these) ---------------------------------------
+-def exe_finder(cfg: dict):
++def exe_finder(cfg: dict, *, prefix: str = "strata-split"):
+     """exe_for_cards(n, cc=None, arch=None) for a run config: the strata-split-N build that sits beside the run config's engine, or None.
+@@ -683,5 +692,5 @@ def exe_finder(cfg: dict):
+         names = (
+-            (f"strata-split-{n}-{arch}{suffix}", f"strata-split-{n}-amd{suffix}")
++            (f"{prefix}-{n}-{arch}{suffix}", f"{prefix}-{n}-amd{suffix}", f"{prefix}-{n}{suffix}")
+             if arch else
+-            ((f"strata-split-{n}-sm{cc}{suffix}",) if cc else ()) + (f"strata-split-{n}{suffix}",)
++            ((f"{prefix}-{n}-sm{cc}{suffix}",) if cc else ()) + (f"{prefix}-{n}{suffix}",)
+         )
