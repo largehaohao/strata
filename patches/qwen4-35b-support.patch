@@ -61,6 +61,24 @@ index 832c519..b9353fa 100644
 +  target_link_libraries(split_qwen4_35b_test PRIVATE Threads::Threads)
 +  add_test(NAME split_qwen4_35b_test COMMAND split_qwen4_35b_test)
    # the load-time conversion's oracle tool (tests/split/convert_check.py compares its output with gguf-py on a real file; not a ctest)
+diff --git a/engine/src/split/src/attn_heads_direct.cuh b/engine/src/split/src/attn_heads_direct.cuh
+index 9972767..b455054 100644
+--- a/engine/src/split/src/attn_heads_direct.cuh
++++ b/engine/src/split/src/attn_heads_direct.cuh
+@@ -12,3 +12,3 @@ __global__ void __launch_bounds__(256) k_pf_attn_head_direct(const float* __rest
+     using F = nvcuda::wmma::fnx_f8;
+-    static_assert(HD == 256 && KV8_GROUP == 32 && ATT_QPK == 12, "direct prompt geometry");
++    static_assert(HD == 256 && KV8_GROUP == 32 && ATT_QPK <= 16, "direct prompt geometry");
+     __shared__ float scores[8][ATT_QPK][33];
+diff --git a/engine/src/split/src/attn_heads_packed.cuh b/engine/src/split/src/attn_heads_packed.cuh
+index bbe67e1..bc2c2d0 100644
+--- a/engine/src/split/src/attn_heads_packed.cuh
++++ b/engine/src/split/src/attn_heads_packed.cuh
+@@ -30,3 +30,3 @@ __global__ void __launch_bounds__(256) k_pf_attn_head_packed(const float* __rest
+     using F = nvcuda::wmma::fnx_f8;
+-    static_assert(HD == 256 && KV8_GROUP == 32 && ATT_QPK == 12, "direct prompt geometry");
++    static_assert(HD == 256 && KV8_GROUP == 32 && ATT_QPK <= 16, "direct prompt geometry");
+     __shared__ float scores[8][ATT_QPK][33];
 diff --git a/engine/src/split/src/card_split.hpp b/engine/src/split/src/card_split.hpp
 index 8b76e1b..a489155 100644
 --- a/engine/src/split/src/card_split.hpp
@@ -104,6 +122,15 @@ index 3f1fc8a..c8d93b2 100644
  constexpr int kNEmbd = 2560;
 +#endif
  constexpr int kRing = 2048;   // positions of taps the drafter looks back over
+diff --git a/engine/src/split/src/engine.cu b/engine/src/split/src/engine.cu
+index a094ba8..2c8c1f3 100644
+--- a/engine/src/split/src/engine.cu
++++ b/engine/src/split/src/engine.cu
+@@ -1264,3 +1264,3 @@ void Engine::ffn_half(int T, int call, CardBuf& b, const CardW& w, const LayerW&
+     const bool reuse_iq_gu = iq_reuse && (L.gu_e.type == T_IQ2_S || L.gu_e.type == T_IQ3_S || L.gu_e.type == T_IQ3_XXS);
+-    const bool sh_in = !exp8 && !reuse_iq_gu && !fused_dn && (L.gu_e.type == T_Q4_K || (sh_all && (L.gu_e.type == T_Q5_K || L.gu_e.type == T_Q5_1 || L.gu_e.type == T_Q4_0 || L.gu_e.type == T_Q8_0 || L.gu_e.type == T_IQ4_NL || L.gu_e.type == T_IQ4_XS || L.gu_e.type == T_IQ3_S || L.gu_e.type == T_IQ3_XXS || L.gu_e.type == T_IQ2_S))) && L.sh_gu.s.q && L.sh_down.s.q && ffs % 32 == 0 && ffs <= SH_MAXF;
++    const bool sh_in = !exp8 && !reuse_iq_gu && !fused_dn && (L.gu_e.type == T_Q4_K || (sh_all && (L.gu_e.type == T_Q5_K || L.gu_e.type == T_Q6_K || L.gu_e.type == T_Q5_1 || L.gu_e.type == T_Q4_0 || L.gu_e.type == T_Q8_0 || L.gu_e.type == T_IQ4_NL || L.gu_e.type == T_IQ4_XS || L.gu_e.type == T_IQ3_S || L.gu_e.type == T_IQ3_XXS || L.gu_e.type == T_IQ2_S))) && L.sh_gu.s.q && L.sh_down.s.q && ffs % 32 == 0 && ffs <= SH_MAXF;
+     const bool sh_in_down = !sh_in && (exp8 ? (sh_all || sh_fuse_iq) : (sh_fuse_iq && static_live && (fused_dn || reuse_iq_gu))) && L.sh_gu.s.q && L.sh_down.s.q && ffs % 32 == 0 && ffs <= SH_MAXF && moe_down_can_fuse_sh(T, L.down_e.type, exp8);
 diff --git a/engine/src/split/src/gguf.cpp b/engine/src/split/src/gguf.cpp
 index a4dc48e..b32f7e8 100644
 --- a/engine/src/split/src/gguf.cpp
@@ -216,8 +243,24 @@ index cfd4e28..5e5cae8 100644
 -            else k_hc<T, false, false, 80><<<grid, 80 * H_TPRD, 0, st>>>(a);
 -            return;
          }
+diff --git a/engine/src/split/src/hc_row_split_dispatch.cuh b/engine/src/split/src/hc_row_split_dispatch.cuh
+index 454c3cf..88c3e3e 100644
+--- a/engine/src/split/src/hc_row_split_dispatch.cuh
++++ b/engine/src/split/src/hc_row_split_dispatch.cuh
+@@ -61,5 +61,8 @@ bool hcs_down(Engine::Pf& p, const Q8S& w, int rows, cudaStream_t stream) {
+     if (direct_q8) {
+-        static_assert(D == 10240 && LR == 320, "HC-down shard geometry");
+-        if (!strata_pf_hcdown_q8_f16(input, w.q, w.d, down, count, stream))
+-            throw std::runtime_error("HC split Q8 GEMM rejected");
++        if constexpr (D == 10240 && LR == 320) {
++            if (!strata_pf_hcdown_q8_f16(input, w.q, w.d, down, count, stream))
++                throw std::runtime_error("HC split Q8 GEMM rejected");
++        } else {
++            throw std::runtime_error("FNX_PF_HC_DOWN_Q8 requires D=10240, LR=320");
++        }
+     } else {
 diff --git a/engine/src/split/src/kernels.cu b/engine/src/split/src/kernels.cu
-index 5ac9323..3dae4ac 100644
+index 5ac9323..7e665fe 100644
 --- a/engine/src/split/src/kernels.cu
 +++ b/engine/src/split/src/kernels.cu
 @@ -1265,3 +1265,6 @@ int hc_row_group() {
@@ -257,8 +300,20 @@ index 5ac9323..3dae4ac 100644
          case T_Q5_K: moe_launch_big<T_Q5_K>(down, w, jobs, njobs, njobs_cap, in, (float*) out, s); break;
 +        case T_Q6_K: moe_launch_big<T_Q6_K>(down, w, jobs, njobs, njobs_cap, in, (float*) out, s); break;
          case T_Q5_1: moe_launch_big<T_Q5_1>(down, w, jobs, njobs, njobs_cap, in, (float*) out, s); break;
+@@ -2734,2 +2743,5 @@ bool moe_down_can_fuse_sh(int T, uint32_t down_type, bool hq_ready) {
+     switch (down_type) {
++        case T_Q4_K:
++        case T_Q5_K:
++        case T_Q6_K:
+         case T_Q4_0:
+@@ -2769,2 +2781,5 @@ void moe_down(const DW& A, size_t sa, const Job* jobs, const int* njobs, int njo
+     switch (A.type) {
++        case T_Q4_K: moe_down_sh_launch<T_Q4_K>(w, jobs, njobs, njobs_max, gu, part, s, T, sd, sh_gu, (block_q8_1*) sh_hq, wl1, wlm, n_wl, hq_ready); break;
++        case T_Q5_K: moe_down_sh_launch<T_Q5_K>(w, jobs, njobs, njobs_max, gu, part, s, T, sd, sh_gu, (block_q8_1*) sh_hq, wl1, wlm, n_wl, hq_ready); break;
++        case T_Q6_K: moe_down_sh_launch<T_Q6_K>(w, jobs, njobs, njobs_max, gu, part, s, T, sd, sh_gu, (block_q8_1*) sh_hq, wl1, wlm, n_wl, hq_ready); break;
+         case T_Q5_1: moe_down_sh_launch<T_Q5_1>(w, jobs, njobs, njobs_max, gu, part, s, T, sd, sh_gu, (block_q8_1*) sh_hq, wl1, wlm, n_wl, hq_ready); break;
 diff --git a/engine/src/split/src/model.cpp b/engine/src/split/src/model.cpp
-index 7c13fa5..92c541f 100644
+index 7c13fa5..24ea169 100644
 --- a/engine/src/split/src/model.cpp
 +++ b/engine/src/split/src/model.cpp
 @@ -472,2 +472,28 @@ struct Up {
@@ -579,6 +634,11 @@ index 7c13fa5..92c541f 100644
 +#endif
 +            }
          }
+@@ -1794,3 +2008,3 @@ void card_fields(CardW& c, F f) {
+ // ages and per-layer miss bitmap are allocated by the engine and add no holder-image weight fields.
+-static_assert(sizeof(CardW) == 920, "CardW changed: put what load_card stores in card_fields, then update this size");
++static_assert(sizeof(CardW) == (FNX_QWEN4_35B ? 888 : 920), "CardW changed: put what load_card stores in card_fields, then update this size");
+ #endif
 diff --git a/engine/src/split/src/model.hpp b/engine/src/split/src/model.hpp
 index 72aa7f8..3eb7b88 100644
 --- a/engine/src/split/src/model.hpp
@@ -608,10 +668,16 @@ index 72aa7f8..3eb7b88 100644
 +constexpr int PLE_LAYER = 1, PLE_ORDERS = 3, PLE_HEADS = 16, PLE_DIM = FNX_QWEN4_35B ? 128 : 160;
  
 diff --git a/engine/src/split/src/moe_mma.cu b/engine/src/split/src/moe_mma.cu
-index 94d42b3..32782ff 100644
+index 94d42b3..c0c8c5b 100644
 --- a/engine/src/split/src/moe_mma.cu
 +++ b/engine/src/split/src/moe_mma.cu
-@@ -87,2 +87,3 @@ void moe_mma(const DW& A, size_t sa, const BigJob* jobs, const int* njobs, int n
+@@ -26,3 +26,4 @@ static bool moe_wide_requested(int type) {
+     }();
+-    return on && (type == T_IQ3_S || type == T_IQ3_XXS || type == T_IQ2_S || type == T_IQ2_XXS ||
++    return on && (type == T_Q4_K || type == T_Q5_K || type == T_Q6_K ||
++                  type == T_IQ3_S || type == T_IQ3_XXS || type == T_IQ2_S || type == T_IQ2_XXS ||
+                   type == T_IQ4_NL || type == T_IQ4_XS || type == T_Q5_0 || type == T_Q2_0 || type == T_Q4_0);
+@@ -87,2 +88,3 @@ void moe_mma(const DW& A, size_t sa, const BigJob* jobs, const int* njobs, int n
          case T_Q5_K: mma_launch<T_Q5_K>(w, jobs, njobs, njobs_cap, x, out, s); break;
 +        case T_Q6_K: mma_launch<T_Q6_K>(w, jobs, njobs, njobs_cap, x, out, s); break;
          case T_Q5_1: mma_launch<T_Q5_1>(w, jobs, njobs, njobs_cap, x, out, s); break;
@@ -681,6 +747,22 @@ index b0a9495..2542fb3 100644
 +    }
 +};
  template <> struct MmTile<T_Q5_1> {
+diff --git a/engine/src/split/src/moe_mma_wide.cu b/engine/src/split/src/moe_mma_wide.cu
+index 70e8ef7..7efc105 100644
+--- a/engine/src/split/src/moe_mma_wide.cu
++++ b/engine/src/split/src/moe_mma_wide.cu
+@@ -29,2 +29,5 @@ bool moe_gate_up_swiglu_supported(const DW& a) {
+     switch(a.type) {
++        case T_Q4_K:return a.n_in%256==0 && a.row_bytes==(size_t)a.n_in/256*144;
++        case T_Q5_K:return a.n_in%256==0 && a.row_bytes==(size_t)a.n_in/256*176;
++        case T_Q6_K:return a.n_in%256==0 && a.row_bytes==(size_t)a.n_in/256*210;
+         case T_IQ3_S:return a.n_in%256==0 && a.row_bytes==(size_t)a.n_in/256*110;
+@@ -44,2 +47,5 @@ bool moe_gate_up_swiglu_mma(const DW& a, size_t stride, const BigJob* jobs, cons
+     switch(a.type) {
++        case T_Q4_K: fused_gate_launch<T_Q4_K>(w,jobs,count,capacity,x,h,stream); break;
++        case T_Q5_K: fused_gate_launch<T_Q5_K>(w,jobs,count,capacity,x,h,stream); break;
++        case T_Q6_K: fused_gate_launch<T_Q6_K>(w,jobs,count,capacity,x,h,stream); break;
+         case T_IQ3_S: fused_gate_launch<T_IQ3_S>(w,jobs,count,capacity,x,h,stream); break;
 diff --git a/engine/src/split/src/tensor_convert.hpp b/engine/src/split/src/tensor_convert.hpp
 index 6693c7a..11ba803 100644
 --- a/engine/src/split/src/tensor_convert.hpp

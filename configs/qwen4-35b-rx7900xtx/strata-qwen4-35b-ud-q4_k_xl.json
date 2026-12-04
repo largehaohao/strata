@@ -22,7 +22,21 @@
   "tokenizer": "/home/john/models/Qwen4-35B-A3B-GGUF/UD-Q4_K_XL/Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf",
   "env": {
     "HIP_VISIBLE_DEVICES": "0,1",
+    "HSA_ENABLE_INTERRUPT": "0",
     "FNX_ARENA": "0",
-    "FNX_EXPERT_RAM_GIB": "off"
+    "FNX_EXPERT_RAM_GIB": "off",
+    "FNX_ROUTER_BF16": "1",
+    "FNX_MOE_EXP8": "1",
+    "FNX_PF_MOE_WIDE": "1",
+    "FNX_PF_MOE_FUSED": "1",
+    "FNX_Q8S_ROW_GROUP": "2",
+    "FNX_Q8S_FUSED_AB": "1",
+    "FNX_QSA_SCORE_GRID": "128",
+    "FNX_TOPK_EXACT_FAST": "2",
+    "FNX_TOPK_PARTS": "32",
+    "FNX_DRAFT_SAMPLE_IO": "2",
+    "FNX_VERIFY_SAMPLE": "1",
+    "FNX_LOOKUP_INDEX": "1",
+    "FNX_SKIP_IDLE_EVENTS": "1"
   }
 }

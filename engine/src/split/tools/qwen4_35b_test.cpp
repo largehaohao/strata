@@ -1,5 +1,5 @@
 // Host-only unit test for Qwen4-35B-A3B (FNX_QWEN4_35B=1) split geometry, GGUF load-time conversion,
-// merged-tensor recognition, and expert residency planning.
+// merged-tensor recognition, MmTile<T_Q6_K> dequantization math, and expert residency planning.
 #include "model.hpp"
 #include "expert_residency.hpp"
 #include "tensor_convert.hpp"
@@ -25,6 +25,7 @@ static_assert(NKH == 16 && NVH == 32 && HS == 128 && NQH == 16 && NKVH == 2 && H
 static_assert(PLE_LAYER == 1 && PLE_ORDERS == 3 && PLE_HEADS == 16 && PLE_DIM == 128, "Qwen4-35B-A3B PLE geometry");
 static_assert(PLE_HEADS * PLE_DIM == N, "PLE tiling matches N");
 static_assert(FF_CARD_MAX == 256, "2-card FF slice is 256 (exact 256-value K-quant block alignment)");
+static_assert(sizeof(CardW) == 888, "CardW size for NL=40 matches model.cpp assertion");
 
 void append_u32(std::vector<uint8_t>& b, uint32_t v) {
     const uint8_t* p = reinterpret_cast<const uint8_t*>(&v);
@@ -52,7 +53,6 @@ void write_test_gguf(const std::string& path, const std::vector<FakeTensor>& ts)
     append_u32(out, 3u);           // version
     append_u64(out, ts.size());    // n_tensors
     append_u64(out, 1u);           // n_kv
-    // 1 KV: general.architecture = "qwen4exp"
     append_str(out, "general.architecture");
     append_u32(out, 8u);
     append_str(out, "qwen4exp");
@@ -97,13 +97,6 @@ void test_wanted_types() {
 
 void test_gguf_conversion() {
     const std::string path = (std::filesystem::temp_directory_path() / "qwen4_35b_unit_test.gguf").string();
-    // Build synthetic tensors matching Unsloth Qwen4-35B-A3B-UD-Q4_K_XL types:
-    // - token_embd.weight: IQ4_NL [32, 2] -> converted to Q8_0
-    // - output.weight: Q6_K [256, 1] -> converted to Q8_0
-    // - blk.1.ple_key.weight: BF16 [32, 1] -> converted to Q8_0
-    // - blk.1.ple_conv1d.weight: F16 [4, 2] -> converted to F32
-    // - blk.0.hc_attn_down_inject.weight: Q8_0 [32, 2] -> untouched
-    // - blk.39.ffn_down_exps.weight: Q6_K [256, 1, 1] -> untouched (routed expert)
     std::vector<FakeTensor> ts;
     ts.push_back({"token_embd.weight", {32, 2}, T_IQ4_NL, std::vector<uint8_t>(2 * 18, 0)});
     ts.push_back({"output.weight", {256, 1}, T_Q6_K, std::vector<uint8_t>(210, 0)});
@@ -125,6 +118,62 @@ void test_gguf_conversion() {
     std::filesystem::remove(path);
 }
 
+// Verify MmTile<T_Q6_K> indexing & dequantization math against conv::dequantize(T_Q6_K)
+void test_q6k_tile_math() {
+    uint8_t blk[210];
+    uint32_t seed = 0x12345678u;
+    for (int i = 0; i < 208; ++i) {
+        seed = seed * 1664525u + 1013904223u;
+        blk[i] = (uint8_t) (seed >> 24);
+    }
+    const uint16_t d_raw = conv::f2h(0.03125f);
+    std::memcpy(blk + 208, &d_raw, 2);
+
+    float ref[256];
+    conv::dequantize(T_Q6_K, blk, 256, ref);
+
+    float got[256] = {};
+    for (int k0 = 0; k0 < 256; k0 += 64) {
+        for (int i = 0; i < 2; ++i) {
+            const int half = (k0 % 256) / 128;
+            const int upper = (k0 % 128) != 0 ? 1 : 0;
+            const int l0 = 16 * i;
+            const uint8_t* ql_base = blk + 64 * half;
+            const uint8_t* qh_base = blk + 128 + 32 * half;
+            const uint8_t* sc_base = blk + 192 + 8 * half;
+            uint32_t ql0[4], ql1[4], qh[4];
+            std::memcpy(ql0, ql_base + l0, 16);
+            std::memcpy(ql1, ql_base + 32 + l0, 16);
+            std::memcpy(qh, qh_base + l0, 16);
+            const int8_t sc0 = (int8_t) sc_base[4 * upper + i];
+            const int8_t sc1 = (int8_t) sc_base[4 * upper + 2 + i];
+            uint16_t dr;
+            std::memcpy(&dr, blk + 208, 2);
+            const float d = conv::h2f(dr);
+            const float s0 = d * (float) sc0, s1 = d * (float) sc1;
+            const int nshift = upper ? 4 : 0;
+            const int hshift0 = upper ? 4 : 0;
+            const int hshift1 = upper ? 6 : 2;
+            for (int w = 0; w < 4; ++w) {
+                const uint32_t a = ((ql0[w] >> nshift) & 0x0F0F0F0Fu) | (((qh[w] >> hshift0) & 0x03030303u) << 4);
+                const uint32_t b = ((ql1[w] >> nshift) & 0x0F0F0F0Fu) | (((qh[w] >> hshift1) & 0x03030303u) << 4);
+                for (int j = 0; j < 4; ++j) {
+                    const int qa = (int) ((a >> (8 * j)) & 0xFFu);
+                    const int qb = (int) ((b >> (8 * j)) & 0xFFu);
+                    got[k0 + l0 + 4 * w + j] = (float) qa * s0 - 32.0f * s0;
+                    got[k0 + 32 + l0 + 4 * w + j] = (float) qb * s1 - 32.0f * s1;
+                }
+            }
+        }
+    }
+    for (int idx = 0; idx < 256; ++idx) {
+        if (std::fabs(ref[idx] - got[idx]) > 1e-5f) {
+            throw std::runtime_error("Q6_K tile mismatch at " + std::to_string(idx) + ": ref=" + std::to_string(ref[idx]) +
+                                     " got=" + std::to_string(got[idx]));
+        }
+    }
+}
+
 void test_residency() {
     std::vector<std::pair<size_t, size_t>> sizes((size_t) NL, {1024 * 1024, 512 * 1024});
     std::vector<double> scores((size_t) NL * NEXP, 1.0);
@@ -137,6 +186,7 @@ void test_residency() {
 int main() {
     test_wanted_types();
     test_gguf_conversion();
+    test_q6k_tile_math();
     test_residency();
     std::printf("qwen4_35b_test: PASS\n");
     return 0;
