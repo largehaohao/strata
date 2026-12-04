@@ -16,7 +16,10 @@
     "4"
   ],
   "cwd": "/home/john/Strata",
-  "gpu": [0, 1],
+  "gpu": [
+    0,
+    1
+  ],
   "port": 8080,
   "model": "Qwen4-35B-A3B-UD-Q4_K_XL",
   "tokenizer": "/home/john/models/Qwen4-35B-A3B-GGUF/UD-Q4_K_XL/Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf",
@@ -37,6 +40,15 @@
     "FNX_DRAFT_SAMPLE_IO": "2",
     "FNX_VERIFY_SAMPLE": "1",
     "FNX_LOOKUP_INDEX": "1",
-    "FNX_SKIP_IDLE_EVENTS": "1"
+    "FNX_SKIP_IDLE_EVENTS": "1",
+    "FNX_PF_GEMM": "1",
+    "FNX_PF_HC_STREAMS": "1",
+    "FNX_PF_HC_UP_FUSED": "1",
+    "FNX_PF_HC_UP_Q8": "1",
+    "FNX_PF_Q8_K320": "1",
+    "FNX_PF_Q8_GSU3": "1",
+    "STRATA_PF_SHORT_GSU3": "1",
+    "STRATA_PF_Q8_PAIR": "2",
+    "STRATA_PF_NARROW_BK64": "1"
   }
 }

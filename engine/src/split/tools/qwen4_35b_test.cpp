@@ -2,6 +2,7 @@
 // merged-tensor recognition, MmTile<T_Q6_K> dequantization math, and expert residency planning.
 #include "model.hpp"
 #include "expert_residency.hpp"
+#include "mtp_experts.hpp"
 #include "tensor_convert.hpp"
 
 #include <cmath>
@@ -83,7 +84,7 @@ void test_wanted_types() {
     check(conv::wanted_type("blk.0.hc_attn_down_inject.weight") == T_Q8_0, "hc_attn_down_inject -> Q8_0");
     check(conv::wanted_type("blk.0.hc_ffn_down_inject.weight") == T_Q8_0, "hc_ffn_down_inject -> Q8_0");
     check(conv::wanted_type("blk.0.attn_qkv_gate.weight") == T_Q8_0, "attn_qkv_gate -> Q8_0");
-    check(conv::wanted_type("blk.0.ssm_beta_alpha.weight") == T_Q8_0, "ssm_beta_alpha -> Q8_0");
+    check(conv::wanted_type("blk.0.ssm_beta_alpha.weight") == T_F32, "ssm_beta_alpha -> F32 (lossless)");
     check(conv::wanted_type("blk.40.nextn.eh_proj.weight") == T_Q8_0, "nextn.eh_proj -> Q8_0");
     check(conv::wanted_type("blk.40.nextn.hc_head_down.weight") == T_Q8_0, "nextn.hc_head_down -> Q8_0");
     check(conv::wanted_type("blk.40.nextn.hc_head_up.weight") == T_Q8_0, "nextn.hc_head_up -> Q8_0");
@@ -174,6 +175,46 @@ void test_q6k_tile_math() {
     }
 }
 
+void test_kquant_down_unit_partition() {
+    // Verify sub-block partitioning in unit_dot<TA, DN_U=32> for qk=256 K-quant down weights (ffs=256 -> nb=8 units/row)
+    struct Spec { const char* name; int qk; int qi; int vdr; };
+    const Spec specs[] = {
+        {"Q4_K", 256, 32, 2},
+        {"Q5_K", 256, 32, 2},
+        {"Q6_K", 256, 32, 1},
+        {"IQ4_XS", 256, 32, 4},
+        {"IQ3_S", 256, 32, 2},
+        {"IQ2_S", 256, 16, 2},
+    };
+    constexpr int U = 32;
+    for (const auto& sp : specs) {
+        const int per_block = sp.qi / sp.vdr;
+        const int k_units = sp.qk / U;
+        check(sp.qk % U == 0 && per_block % k_units == 0, sp.name);
+        const int step = per_block / k_units;
+        std::vector<int> seen(sp.qi, 0);
+        for (int u = 0; u < k_units; ++u) {
+            const int kbx = u / k_units, sub = u % k_units;
+            check(kbx == 0, "single 256-value block for ffs=256");
+            for (int i = 0; i < step; ++i) {
+                const int iqs = sp.vdr * (sub * step + i);
+                check(iqs >= 0 && iqs + sp.vdr <= sp.qi, "iqs in bounds");
+                for (int d = 0; d < sp.vdr; ++d) seen[iqs + d] += 1;
+            }
+        }
+        for (int q = 0; q < sp.qi; ++q) check(seen[q] == 1, "exact 1-to-1 coverage of all block qi slots");
+    }
+}
+
+void test_mtp_kquant_support() {
+    check(mtp_expert_gu_supported(T_Q4_K), "MTP gu supports Q4_K");
+    check(mtp_expert_gu_supported(T_Q5_K), "MTP gu supports Q5_K");
+    check(mtp_expert_gu_supported(T_Q6_K), "MTP gu supports Q6_K");
+    check(mtp_expert_down_supported(T_Q4_K), "MTP down supports Q4_K");
+    check(mtp_expert_down_supported(T_Q5_K), "MTP down supports Q5_K");
+    check(mtp_expert_down_supported(T_Q6_K), "MTP down supports Q6_K");
+}
+
 void test_residency() {
     std::vector<std::pair<size_t, size_t>> sizes((size_t) NL, {1024 * 1024, 512 * 1024});
     std::vector<double> scores((size_t) NL * NEXP, 1.0);
@@ -187,6 +228,8 @@ int main() {
     test_wanted_types();
     test_gguf_conversion();
     test_q6k_tile_math();
+    test_kquant_down_unit_partition();
+    test_mtp_kquant_support();
     test_residency();
     std::printf("qwen4_35b_test: PASS\n");
     return 0;
