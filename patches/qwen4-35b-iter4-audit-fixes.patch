@@ -1,0 +1,96 @@
+diff --git a/engine/src/split/src/hc_row_split_dispatch.cuh b/engine/src/split/src/hc_row_split_dispatch.cuh
+index 30a8442..6c51b23 100644
+--- a/engine/src/split/src/hc_row_split_dispatch.cuh
++++ b/engine/src/split/src/hc_row_split_dispatch.cuh
+@@ -11,12 +11,13 @@ bool hcs_enabled() {
+ }
+ }
+ void hc_row_split_prepare(int card, bool peer, int lanes, unsigned* errors) {
+-    if (!hcs_enabled()) {
+-        if (env_flag("FNX_PF_HC_DOWN_Q8")) throw std::runtime_error("FNX_PF_HC_DOWN_Q8 requires FNX_PF_HC_ROW_SPLIT");
++    if (!hcs_enabled()) return;
++    if (lanes != 1) {
++        if (card == 0) std::fprintf(stderr, "fnx: HC row split disabled for %d lanes (single-lane only)\n", lanes);
+         return;
+     }
+-    if (!peer || lanes != 1 || card < 0 || card > 1 || !attn_head_split())
+-        throw std::runtime_error("HC row split requires two probed peers, one lane and head split");
++    if (!peer || card < 0 || card > 1 || !attn_head_split())
++        throw std::runtime_error("HC row split requires two probed peers and head split");
+     int dev = -1; ckc(cudaGetDevice(&dev), "HC split device");
+     hipDeviceProp_t prop{}; ckc(hipGetDeviceProperties(&prop, dev), "HC split properties");
+     if (std::string(prop.gcnArchName).find("gfx1100") != 0)
+@@ -49,7 +50,7 @@ bool hcs_down(Engine::Pf& p, const Q8S& w, int rows, cudaStream_t stream) {
+     int card = -1;
+     for (int c = 0; c < 2; ++c) if (hcs_states[c].dev == p.dev) card = c;
+     if (card < 0 || !hcs_states[card].mail.data || !hcs_states[1-card].mail.data)
+-        throw std::runtime_error("HC split mailboxes not initialized");
++        return false;
+     const auto own = hcs_states[card].mail, peer = hcs_states[1-card].mail;
+     const int boundary = ((rows + 127) / 128) * 64;
+     const int first = card ? boundary : 0, count = card ? rows - boundary : boundary;
+diff --git a/engine/src/split/src/prefill.cu b/engine/src/split/src/prefill.cu
+index f87f698..4413882 100644
+--- a/engine/src/split/src/prefill.cu
++++ b/engine/src/split/src/prefill.cu
+@@ -649,6 +649,10 @@ void pf_hc_read(Engine::Pf& p, float* R, const float* bo, const float* inj_prev,
+ #if FNX_HIP
+         if (p.q8_gsu3) fused_down = strata_pf_q8_gsu3_f16(reinterpret_cast<const uint16_t*>(p.xh),
+             w_down.q, w_down.d, p.lo32, C, LR, D, LR, LR, 0, s);
++        static const bool hcdown_q8 = env_flag("FNX_PF_HC_DOWN_Q8");
++        if (!fused_down && hcdown_q8 && p.native_gemm && !p.f16acc && C >= 64 && C <= 4096)
++            fused_down = strata_pf_hcdown_q8_f16_nk(reinterpret_cast<const uint16_t*>(p.xh),
++                w_down.q, w_down.d, p.lo32, C, LR, D, s);
+ #endif
+         if (!fused_down) {
+             k_q8s_f16<<<grid_for((size_t) LR * D), 256, 0, s>>>(w_down.q, w_down.d, (size_t) LR * D, p.wh);
+diff --git a/engine/src/split/src/qsa_query_split_dispatch.cuh b/engine/src/split/src/qsa_query_split_dispatch.cuh
+index 3d8ddd9..65976d6 100644
+--- a/engine/src/split/src/qsa_query_split_dispatch.cuh
++++ b/engine/src/split/src/qsa_query_split_dispatch.cuh
+@@ -19,8 +19,12 @@ void qsx_check(cudaError_t error, const char* what) {
+ 
+ void qsa_query_split_prepare(int card, bool peer_on, int lanes, unsigned* errors) {
+     if (!qsx_enabled()) return;
+-    if (!peer_on || lanes != 1 || !attn_head_split() || card < 0 || card > 1)
+-        throw std::runtime_error("QSA query split needs the probed peer link, head split and one lane");
++    if (lanes != 1) {
++        if (card == 0) std::fprintf(stderr, "fnx: QSA query split disabled for %d lanes (single-lane only)\n", lanes);
++        return;
++    }
++    if (!peer_on || !attn_head_split() || card < 0 || card > 1)
++        throw std::runtime_error("QSA query split needs the probed peer link and head split");
+     for (const char* key : {"FNX_PF_QSA_WIDE", "FNX_QSA_PAIRED", "FNX_QSA_SAMPLE_PIVOT",
+                             "FNX_PF_QSA_SAMPLE", "FNX_PF_QSA_SAMPLE_LONG", "FNX_QSA_COALESCED"})
+         if (!env_flag(key)) throw std::runtime_error(std::string("QSA query split requires ") + key);
+@@ -87,7 +91,7 @@ bool qsa_query_split(const float* q, const uint16_t* pooled, const KvPages& page
+     if (!qsx_enabled() || stride < qsx_min_stride() || rows < qsx_min_rows() || rows > 512 ||
+         host_position < qsx_min_pos() || max_pools > QSA_PAIR_MAX_POOLS) return false;
+     if (card < 0 || card > 1 || !qsx_mail[card].data || !qsx_mail[1-card].data)
+-        throw std::runtime_error("QSA query split mailbox not initialized");
++        return false;
+     const auto s = (cudaStream_t)stream;
+     const auto own = qsx_mail[card], peer = qsx_mail[1-card];
+     k_idx_score_tc_wide<true><<<dim3((max_pools + 255) / 256, (rows + 3) / 4), 256, 0, s>>>(
+diff --git a/engine/src/split/src/session.cpp b/engine/src/split/src/session.cpp
+index b571d03..4ffebdd 100644
+--- a/engine/src/split/src/session.cpp
++++ b/engine/src/split/src/session.cpp
+@@ -806,7 +806,8 @@ Finish Session::generate(int max_new, const Sampling& s, const std::function<voi
+         const int next_room = e_.max_ctx() - e_.pos() - 1;
+         auto try_lookup_mid = [&](int j, int chain) {
+             if (!lookup_mid || !LK_ || ctx.size() <= 3 || j + 1 >= chain) return false;
+-            const int room_left = std::min(LK_, next_room - (int) drafts.size());
++            const int max_drafts = std::min({MAXT - 1, next_room, max_new - produced - 1});
++            const int room_left = std::min(LK_, max_drafts - (int) drafts.size());
+             if (room_left <= 0) return false;
+             std::vector<int> tmp = ctx;
+             tmp.insert(tmp.end(), drafts.begin(), drafts.end());
+@@ -814,6 +815,7 @@ Finish Session::generate(int max_new, const Sampling& s, const std::function<voi
+             if (lk.empty()) return false;
+             drafts.insert(drafts.end(), lk.begin(), lk.end());
+             qs.resize(drafts.size());
++            mtp_round = false;
+             return true;
+         };
+         if (use_conf) {
