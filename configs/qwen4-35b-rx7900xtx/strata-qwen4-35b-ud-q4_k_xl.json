@@ -104,6 +104,15 @@
     "FNX_PF_Q8_GSU3": "1",
     "STRATA_PF_SHORT_GSU3": "1",
     "STRATA_PF_Q8_PAIR": "2",
-    "STRATA_PF_NARROW_BK64": "1"
+    "STRATA_PF_NARROW_BK64": "1",
+    "FNX_MTP_FUSE_NORM": "1",
+    "FNX_FUSE_FFN_RING": "0",
+    "FNX_PF_COMPACT_HEADS": "1",
+    "FNX_PF_HC_ROW_SPLIT": "1",
+    "FNX_PF_HC_DOWN_Q8": "1",
+    "FNX_PF_QSA_WIDE": "1",
+    "FNX_PF_QSA_SAMPLE": "1",
+    "FNX_PF_QSA_SAMPLE_LONG": "1",
+    "FNX_PF_QSA_QUERY_SPLIT": "1"
   }
 }
