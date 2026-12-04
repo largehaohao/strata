@@ -746,6 +746,11 @@ __global__ void __launch_bounds__(DN_THREADS) k_moe_down1_sh(MoeW w, const Job* 
     static_assert(DN_THREADS == Q8S_THREADS, "the shared expert's q8s blocks in the down launch");
     static_assert(!PACKED_Q2 || TA == T_Q4_0, "packed Q2 retains Q4_0 arithmetic");
     if ((int) blockIdx.y < sd_rows) {
+        if (sd.gu) {
+            ShexpDown sh{sd.w, sd.rows, sd.ffs, sd.gu};
+            shexp_down_blocks<TT>(sh, blockIdx.y * gridDim.x + blockIdx.x, sd_rows * gridDim.x);
+            return;
+        }
         const int bx = blockIdx.y * gridDim.x + blockIdx.x;
         if (bx < sd.nqb) {
             if (sd.tq) q8s_block<TT, 1, true, false>(sd.w, sd.rows, sd.ffs, sd.y, sd.tq, sd.td, bx);

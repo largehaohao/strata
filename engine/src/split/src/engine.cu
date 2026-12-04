@@ -1191,7 +1191,7 @@ std::vector<std::pair<char*, size_t>> state_pieces(CardBuf& b, const CardW& w, b
 // out[t][r] = W[r] . y[t]: the split Q8_0 kernel, or mmvq for other types
 void Engine::dense(const DW& W, const void* y, float* out, CardBuf& b, int T) {
     if (W.s.q) q8s_gemv(W.s, W.n_out, W.n_in, y, out, W.n_out, T, b.st);
-    else if (W.type == T_Q6_K && W.n_in == N && W.n_out >= 8192 && T >= 1 && T <= 8) q6k_head_gemv(W, y, out, T, b.st);
+    else if (W.type == T_Q6_K && W.n_in == N && W.n_out >= 8192 && T >= 1 && T <= MAXT) q6k_head_gemv(W, y, out, T, b.st);
     else mmvq(W, 0, b.dense[T], nullptr, 1, y, out, W.n_out, b.st);
 }
 

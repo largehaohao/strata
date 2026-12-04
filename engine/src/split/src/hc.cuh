@@ -716,8 +716,9 @@ __global__ void __launch_bounds__(256, 8) k_hc_rpg32(HcArgs a) {
                 wsh[cc] = __ldg(a.w_up.d + urow * (LR / 32) + uj);
             }
     };
-    load_up(blockIdx.x);
+    if (t != R2_DT - 1) load_up(blockIdx.x);
     grid_sync(a.bar, a.err, grid, a.timeout_ticks);
+    if (t == R2_DT - 1) load_up(blockIdx.x);
     if constexpr (ONE) {
         if (t < T * HC) rs[t / HC][t % HC] = rs_of(a, t / HC, t % HC);
         __syncthreads();

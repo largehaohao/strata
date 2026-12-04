@@ -1390,7 +1390,8 @@ void load_mtp_card_gguf(const Model& m, const CardW& c, const std::vector<int>& 
         mc.head.p = up.put<uint8_t>(packed.data(), packed.size());
     } else {
         mc.head = up.dense(up.rows(*m.g.find("output.weight"), rows));
-        if (!mc.head.s.q) throw std::runtime_error("mtp nextn: output.weight is not Q8_0");
+        if (!mc.head.s.q && !(mc.head.type == T_Q6_K && mc.head.p))
+            throw std::runtime_error("mtp nextn: output.weight is not Q8_0 or Q6_K");
     }
     for (const DW* d : {&w.wq, &w.wk, &w.wv, &w.wo, &w.sh_gu, &w.sh_down, &mc.fc_emb, &mc.fc_hid})
         if (!d->s.q) throw std::runtime_error("mtp nextn: a projection is not Q8_0");

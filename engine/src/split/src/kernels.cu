@@ -230,7 +230,7 @@ __global__ void __launch_bounds__(MMVQ_THREADS) k_mmvq(const char* __restrict__ 
 template <int T>
 __global__ void __launch_bounds__(256) k_q6k_head(const char* __restrict__ wbase, size_t row_bytes, int nrows,
                                                   const block_q8_1* __restrict__ y, float* __restrict__ out) {
-    static_assert(N == 2048, "k_q6k_head assumes N == 2048");
+    static_assert(N % QK_K == 0, "k_q6k_head requires N % 256 == 0");
     constexpr int NB8 = N / QK8_1, BPR = N / QK_K;
     __shared__ block_q8_1 sy[T][NB8];
     const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
@@ -1212,20 +1212,20 @@ __global__ void k_ring_a2a_push_blk(Ring r, float* x, int T, const unsigned* tag
     unsigned* my_data = reinterpret_cast<unsigned*>((unsigned long long*) r.pk + offset + (size_t) peer * slot);
     unsigned long long* peer_flags = (unsigned long long*) r.peer_pk[peer] + offset + (size_t) g * slot + (slot / 2);
     const unsigned long long* my_flags = (const unsigned long long*) r.pk + offset + (size_t) peer * slot + (slot / 2);
-    unsigned local_h[8];
+    unsigned local_h[16];
     int idx = 0;
     for (int e = e0 + threadIdx.x; e < e1; e += blockDim.x, ++idx) {
         const float2 v = ring_x2_vec(x, m, T, e / NP, e % NP);
         if (!(fabsf(v.x) <= RING_MAX && fabsf(v.y) <= RING_MAX)) atomicOr(r.err, 2u);
         const __half2 h = __floats2half2_rn(v.x, v.y);
         const unsigned bits = __builtin_bit_cast(unsigned, h);
-        if (idx < 8) local_h[idx] = bits;
+        if (idx < 16) local_h[idx] = bits;
         *(volatile unsigned*) (peer_data + e) = bits;
     }
     __syncthreads();
     if (threadIdx.x == 0) {
         __threadfence_system();
-        *(volatile unsigned long long*) (peer_flags + bx) = (unsigned long long) tag;
+        __hip_atomic_store(peer_flags + bx, (unsigned long long) tag, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
         const auto t0 = ring_clock();
         while (ring_load_sys(my_flags + bx) != (unsigned long long) tag) {
             if (ring_expired(t0, r.timeout_ticks)) {
@@ -1327,7 +1327,7 @@ __global__ void __launch_bounds__(256) k_q8s_ring_push(Q8S w, int cols, const bl
     const int my_nt = ti;
     if (tid == 0) {
         __threadfence_system();
-        *(volatile unsigned long long*) (peer_flags + bx) = (unsigned long long) tag;
+        __hip_atomic_store(peer_flags + bx, (unsigned long long) tag, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
         const auto t0 = ring_clock();
         while (ring_load_sys(my_flags + bx) != (unsigned long long) tag) {
             if (ring_expired(t0, r.timeout_ticks)) {
@@ -1428,7 +1428,7 @@ __global__ void __launch_bounds__(256) k_q8s_ring_push_ks(Q8S w, int cols, const
     const int my_nt = ti;
     if (tid == 0) {
         __threadfence_system();
-        *(volatile unsigned long long*) (peer_flags + bx) = (unsigned long long) tag;
+        __hip_atomic_store(peer_flags + bx, (unsigned long long) tag, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
         const auto t0 = ring_clock();
         while (ring_load_sys(my_flags + bx) != (unsigned long long) tag) {
             if (ring_expired(t0, r.timeout_ticks)) {
@@ -1494,6 +1494,37 @@ __global__ void __launch_bounds__(128) k_moe_down_ring_push(
         for (int ji = 0; ji < nj; ++ji) {
             const Job& jb = sjobs[ji];
             const char* wr = moe_expert(w, jb.w) + (size_t) row * w.row_a;
+            if constexpr (TA == T_Q5_K || TA == T_Q6_K) {
+                if (jb.n > 1) {
+                    if constexpr (TA == T_Q5_K) {
+                        const Q5KDot16 w0 = q5k_load16(wr, 0, 4 * u);
+                        const Q5KDot16 w1 = q5k_load16(wr, 0, 4 * u + 2);
+                        for (int j = 0; j < jb.n; ++j) {
+                            const block_q8_1* yj = hq_buf + (size_t) jb.y[j] * DN_MAXB;
+                            float s = q5k_dot16(w0, yj, 4 * u) + q5k_dot16(w1, yj, 4 * u + 2);
+                            s += __shfl_xor_sync(0xffffffffu, s, 1);
+                            s += __shfl_xor_sync(0xffffffffu, s, 2);
+                            s += __shfl_xor_sync(0xffffffffu, s, 4);
+                            if (u == 0) sp[jb.out[j]][r_in] = s;
+                        }
+                    } else {
+                        Q6KDot16 wq[4];
+#pragma unroll
+                        for (int i = 0; i < 4; ++i) wq[i] = q6k_load16(wr, 0, 4 * u + i);
+                        for (int j = 0; j < jb.n; ++j) {
+                            const block_q8_1* yj = hq_buf + (size_t) jb.y[j] * DN_MAXB;
+                            float s = 0.f;
+#pragma unroll
+                            for (int i = 0; i < 4; ++i) s += q6k_dot16(wq[i], yj, 4 * u + i);
+                            s += __shfl_xor_sync(0xffffffffu, s, 1);
+                            s += __shfl_xor_sync(0xffffffffu, s, 2);
+                            s += __shfl_xor_sync(0xffffffffu, s, 4);
+                            if (u == 0) sp[jb.out[j]][r_in] = s;
+                        }
+                    }
+                    continue;
+                }
+            }
             for (int j = 0; j < jb.n; ++j) {
                 float s = unit_dot<TA, DN_U>(wr, u, hq_buf + (size_t) jb.y[j] * DN_MAXB);
                 s += __shfl_xor_sync(0xffffffffu, s, 1);
@@ -1550,7 +1581,7 @@ __global__ void __launch_bounds__(128) k_moe_down_ring_push(
     const int my_nt = ti;
     if (tid == 0) {
         __threadfence_system();
-        *(volatile unsigned long long*) (peer_flags + bx) = (unsigned long long) tag;
+        __hip_atomic_store(peer_flags + bx, (unsigned long long) tag, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
         const auto t0 = ring_clock();
         while (ring_load_sys(my_flags + bx) != (unsigned long long) tag) {
             if (ring_expired(t0, r.timeout_ticks)) {
@@ -1663,7 +1694,10 @@ __global__ void __launch_bounds__(AM_THREADS) k_argmax_prob(const float* __restr
     bool bad = false;
     for (int i = i0 + threadIdx.x; i < i1; i += AM_THREADS) {
         const float v = logits[i];
-        bad = bad || !isfinite(v);
+        if (!isfinite(v)) {
+            bad = true;
+            continue;
+        }
         const unsigned fk = fkey(v);
         if (sum_e == 0.0f || fk > best_fk || (fk == best_fk && i < best_i)) {
             sum_e = (sum_e > 0.0f ? sum_e * __expf(best_v - v) : 0.0f) + 1.0f;
@@ -1806,20 +1840,27 @@ void mmvq(const DW& W, size_t w_stride, const Job* jobs, const int* njobs, int n
 
 void q6k_head_gemv(const DW& W, const void* y, float* out, int T, void* st) {
     if (W.type != T_Q6_K || W.n_in != N) throw std::runtime_error("q6k_head_gemv: expected Q6_K of N columns");
+    if (T < 1 || T > MAXT) throw std::runtime_error("q6k_head_gemv: T out of range");
     const dim3 grid((W.n_out + 15) / 16);
     cudaStream_t s = (cudaStream_t) st;
     const char* wb = (const char*) W.p;
     const block_q8_1* yq = (const block_q8_1*) y;
-    switch (T) {
-        case 1: k_q6k_head<1><<<grid, 256, 0, s>>>(wb, W.row_bytes, W.n_out, yq, out); break;
-        case 2: k_q6k_head<2><<<grid, 256, 0, s>>>(wb, W.row_bytes, W.n_out, yq, out); break;
-        case 3: k_q6k_head<3><<<grid, 256, 0, s>>>(wb, W.row_bytes, W.n_out, yq, out); break;
-        case 4: k_q6k_head<4><<<grid, 256, 0, s>>>(wb, W.row_bytes, W.n_out, yq, out); break;
-        case 5: k_q6k_head<5><<<grid, 256, 0, s>>>(wb, W.row_bytes, W.n_out, yq, out); break;
-        case 6: k_q6k_head<6><<<grid, 256, 0, s>>>(wb, W.row_bytes, W.n_out, yq, out); break;
-        case 7: k_q6k_head<7><<<grid, 256, 0, s>>>(wb, W.row_bytes, W.n_out, yq, out); break;
-        case 8: k_q6k_head<8><<<grid, 256, 0, s>>>(wb, W.row_bytes, W.n_out, yq, out); break;
-        default: throw std::runtime_error("q6k_head_gemv: T out of range");
+    constexpr int NB8 = N / QK8_1;
+    for (int t0 = 0; t0 < T; t0 += 8) {
+        const int tc = std::min(8, T - t0);
+        const block_q8_1* yt = yq + (size_t) t0 * NB8;
+        float* ot = out + (size_t) t0 * W.n_out;
+        switch (tc) {
+            case 1: k_q6k_head<1><<<grid, 256, 0, s>>>(wb, W.row_bytes, W.n_out, yt, ot); break;
+            case 2: k_q6k_head<2><<<grid, 256, 0, s>>>(wb, W.row_bytes, W.n_out, yt, ot); break;
+            case 3: k_q6k_head<3><<<grid, 256, 0, s>>>(wb, W.row_bytes, W.n_out, yt, ot); break;
+            case 4: k_q6k_head<4><<<grid, 256, 0, s>>>(wb, W.row_bytes, W.n_out, yt, ot); break;
+            case 5: k_q6k_head<5><<<grid, 256, 0, s>>>(wb, W.row_bytes, W.n_out, yt, ot); break;
+            case 6: k_q6k_head<6><<<grid, 256, 0, s>>>(wb, W.row_bytes, W.n_out, yt, ot); break;
+            case 7: k_q6k_head<7><<<grid, 256, 0, s>>>(wb, W.row_bytes, W.n_out, yt, ot); break;
+            case 8: k_q6k_head<8><<<grid, 256, 0, s>>>(wb, W.row_bytes, W.n_out, yt, ot); break;
+            default: throw std::runtime_error("q6k_head_gemv: T out of range");
+        }
     }
     ck_launch("q6k_head_gemv");
 }
@@ -2693,7 +2734,8 @@ void ring_sum(const Ring& r, float* x, int T, const unsigned* tag, int call, voi
                     throw std::runtime_error("FNX_RING_BLK_TPB: expected 128 or 256");
                 return (int) v;
             }();
-            const int bgrid = std::min(blk_grid, std::max(4, (T * NP + blk_tpb - 1) / blk_tpb));
+            const int min_bgrid = (T * NP + 16 * blk_tpb - 1) / (16 * blk_tpb);
+            const int bgrid = std::max(min_bgrid, std::min(blk_grid, std::max(4, (T * NP + blk_tpb - 1) / blk_tpb)));
             k_ring_a2a_push_blk<<<bgrid, blk_tpb, 0, (cudaStream_t) st>>>(r, x, T, tag, call, m);
             ck_launch("ring_sum (one hop, block peer push)");
             return;
@@ -2746,9 +2788,17 @@ void q8s_gemv_ring_sum(const Q8S& w, int rows, int cols, const void* y, float* o
             throw std::runtime_error("FNX_FUSE_O_RING_GRID: expected 32, 64, 96, or 128");
         return (int) g;
     }();
-    int dev = 0, sms = 0;
-    if (hipGetDevice(&dev) != hipSuccess || hipDeviceGetAttribute(&sms, hipDeviceAttributeMultiprocessorCount, dev) != hipSuccess || sms <= 0)
-        throw std::runtime_error("q8s_gemv_ring_sum: device attribute query failed");
+    static int cached_sms[64] = {};
+    int dev = 0;
+    if (hipGetDevice(&dev) != hipSuccess || dev < 0 || dev >= 64)
+        throw std::runtime_error("q8s_gemv_ring_sum: device query failed");
+    int sms = cached_sms[dev];
+    if (sms <= 0) {
+        if (hipDeviceGetAttribute(&sms, hipDeviceAttributeMultiprocessorCount, dev) != hipSuccess || sms <= 0)
+            throw std::runtime_error("q8s_gemv_ring_sum: device attribute query failed");
+        cached_sms[dev] = sms;
+    }
+    constexpr int MIN_G_PLAIN = (N / 8 + 7) / 8;
     int8_t* tq = nullptr;
     float* td = nullptr;
     twin_of(y, cols, tq, td);
@@ -2760,17 +2810,19 @@ void q8s_gemv_ring_sum(const Q8S& w, int rows, int cols, const void* y, float* o
             if (hipOccupancyMaxActiveBlocksPerMultiprocessor(&per_sm, k_q8s_ring_push_ks<TT, KK, SP>, 256, 0) != hipSuccess)
                 throw std::runtime_error("q8s_gemv_ring_sum: occupancy query failed");
             const int cap = sms * per_sm;
-            const int min_g = (KK == 4) ? 128 : 64;
+            constexpr int min_g = (N / (8 / KK) + 7) / 8;
             int g = req_grid;
             if (g < min_g) g = min_g;
             if (g > cap) {
                 if (cap < min_g) {
                     int ps0 = 0;
                     hipOccupancyMaxActiveBlocksPerMultiprocessor(&ps0, k_q8s_ring_push<TT, SP>, 256, 0);
-                    k_q8s_ring_push<TT, SP><<<std::min(req_grid, sms * ps0), 256, 0, s>>>(w, cols, yq, tq, td, out, r, tag, call);
+                    const int g0 = std::min(req_grid, sms * ps0);
+                    if (g0 < MIN_G_PLAIN) throw std::runtime_error("q8s_gemv_ring_sum: resident capacity below MAX_TILES floor");
+                    k_q8s_ring_push<TT, SP><<<g0, 256, 0, s>>>(w, cols, yq, tq, td, out, r, tag, call);
                     return;
                 }
-                g = (cap >= 128) ? 128 : 64;
+                g = (cap >= 128) ? 128 : (cap >= 64 ? 64 : min_g);
             }
             k_q8s_ring_push_ks<TT, KK, SP><<<g, 256, 0, s>>>(w, cols, yq, tq, td, out, r, tag, call);
         };
@@ -2794,9 +2846,9 @@ void q8s_gemv_ring_sum(const Q8S& w, int rows, int cols, const void* y, float* o
         if (hipOccupancyMaxActiveBlocksPerMultiprocessor(&per_sm, k_q8s_ring_push<TT, SP>, 256, 0) != hipSuccess)
             throw std::runtime_error("q8s_gemv_ring_sum: occupancy query failed");
         const int cap = sms * per_sm;
-        if (cap < 32) throw std::runtime_error("q8s_gemv_ring_sum: resident capacity below 32 blocks");
-        int g = req_grid;
-        if (g > cap) g = cap >= 96 ? 96 : cap >= 64 ? 64 : 32;
+        if (cap < MIN_G_PLAIN) throw std::runtime_error("q8s_gemv_ring_sum: resident capacity below MAX_TILES floor");
+        int g = std::max(req_grid, MIN_G_PLAIN);
+        if (g > cap) g = cap >= 96 ? 96 : cap >= 64 ? 64 : MIN_G_PLAIN;
         k_q8s_ring_push<TT, SP><<<g, 256, 0, s>>>(w, cols, yq, tq, td, out, r, tag, call);
     };
 #define FNX_QR(tt) do { if (tq) launch.template operator()<tt, true>(); else launch.template operator()<tt, false>(); } while (0)
@@ -2830,7 +2882,7 @@ void q8s_gemv_ring_sum(const Q8S& w, int rows, int cols, const void* y, float* o
 bool moe_down_ring_can(const Ring& r, const DW& A, int ffs, int T, const Q8S* sh_down, int sh_ffs, bool hq_ready) {
 #if FNX_HIP && FNX_NCARD == 2 && !FNX_27B
     static const bool on = env_flag("FNX_FUSE_FFN_RING");
-    return on && r.peer && hq_ready && (A.type == T_Q5_K || A.type == T_Q6_K) &&
+    return on && r.peer && hq_ready && (A.type == T_Q4_K || A.type == T_Q5_K || A.type == T_Q6_K) &&
            A.n_out == N && A.n_in == 256 && ffs == 256 && sh_down && sh_down->q && sh_ffs == 256 &&
            T >= 1 && T <= 8;
 #else
@@ -2846,7 +2898,7 @@ void moe_down_ring_sum(const DW& A, size_t sa, const Job* jobs, const int* njobs
 #if FNX_HIP && FNX_NCARD == 2 && !FNX_27B
     ring_call_check(call, "moe_down_ring_sum");
     if (T < 1 || T > 8 || T > r.rows) throw std::runtime_error("moe_down_ring_sum: T out of range (1..8)");
-    if ((A.type != T_Q5_K && A.type != T_Q6_K) || A.n_out != N || A.n_in != 256 || !sh_down.q || sh_ffs != 256 || !r.peer)
+    if ((A.type != T_Q4_K && A.type != T_Q5_K && A.type != T_Q6_K) || A.n_out != N || A.n_in != 256 || !sh_down.q || sh_ffs != 256 || !r.peer)
         throw std::runtime_error("moe_down_ring_sum: invalid arguments");
     static const int req_grid = [] {
         const long long g = env_int("FNX_FUSE_FFN_RING_GRID", 128);
@@ -2870,7 +2922,7 @@ void moe_down_ring_sum(const DW& A, size_t sa, const Job* jobs, const int* njobs
         if (g > cap) g = cap >= 64 ? 64 : 32;
         k_moe_down_ring_push<TA, TT><<<g, 128, 0, s>>>(w, jobs, njobs, hq_buf, sh_down, sh_gu, topw, logits, out, r, tag, call);
     };
-#define FNX_MR(tt) do { if (A.type == T_Q5_K) launch.template operator()<T_Q5_K, tt>(); else launch.template operator()<T_Q6_K, tt>(); } while (0)
+#define FNX_MR(tt) do { if (A.type == T_Q4_K) launch.template operator()<T_Q4_K, tt>(); else if (A.type == T_Q5_K) launch.template operator()<T_Q5_K, tt>(); else launch.template operator()<T_Q6_K, tt>(); } while (0)
     switch (T) {
         case 1: FNX_MR(1); break;
         case 2: FNX_MR(2); break;
