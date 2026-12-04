@@ -49,6 +49,7 @@
 #if defined(FNX_HIP) && defined(__linux__)
 #include "strata/platform/numa_balancing.hpp"
 #endif
+#include "strata/core/tap_plan.hpp"
 
 namespace {
 
@@ -68,6 +69,7 @@ void say(const std::string& line) {
 struct Args {
     std::string gguf, mtp_dir, draft_vocab;
     std::string draft = "mtp", draft_model;   // --draft mtp|dflash2 (FNX_DRAFT), --draft-model PACK: DFlash2's runtime pack (tools/dflash2_pack.py)
+    bool draft_tap_block = false;             // --draft-tap output|block-input (core/tap_plan.hpp)
     int max_ctx = 262144, K = 6, lookup = 15, batch = 1;
     long cache_mib = 0;   // checkpoints and parked conversations in host memory (0: none)
     bool vision = false;  // GENI / BGENI: prompts with images (embeddings from sfnx-vision)
@@ -88,6 +90,11 @@ Args parse_args(int argc, char** argv) {
         else if (k == "--draft-vocab") a.draft_vocab = val();
         else if (k == "--draft") a.draft = val();
         else if (k == "--draft-model") a.draft_model = val();
+        else if (k == "--draft-tap") {
+            const std::string v = val();
+            if (v == "block-input" || v == "block_input" || v == "block") a.draft_tap_block = true;
+            else if (v != "output") throw std::runtime_error("--draft-tap takes output or block-input");
+        }
         else if (k == "--max-context") a.max_ctx = std::stoi(val());
         else if (k == "--spec") a.K = std::stoi(val());
         else if (k == "--lookup") a.lookup = std::stoi(val());
@@ -1156,7 +1163,7 @@ int main(int argc, char** argv) {
         }
         e.emplace(*m, a.max_ctx, a.batch);
         if (mtp) e->mtp_attach(*mtp);
-        else e->df2_attach(*df2);
+        else e->df2_attach(*df2, a.draft_tap_block);
     } catch (const std::exception& ex) {
         fail(ex);
     }

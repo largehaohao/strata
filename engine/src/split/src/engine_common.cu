@@ -1772,13 +1772,20 @@ int Engine::draft_rows(const std::vector<const float*>& src, int T, const std::v
     }
     static const bool sample_head = env_flag("FNX_MTP_SAMPLE_HEAD");
     static const bool sample_graph_topk = env_flag("FNX_SAMPLE_GRAPH_TOPK");
+    static const bool greedy_io_env = env_flag("FNX_DRAFT_GREEDY_IO");
+    static const bool draft_conf_prob_env = env_num("FNX_DRAFT_CONF", 0.0) > 0.0 || env_num("FNX_DRAFT_STEP_CONF", 0.0) > 0.0 ||
+                                            env_num("FNX_DRAFT_DROP_D1_CONF", 0.0) > 0.0 || env_flag("FNX_DRAFT_CONF_RATE");
+    static const bool mtp_last_head_env = env_int("FNX_MTP_LAST_HEAD", 0) == 1;
     const bool idle_events = skip_idle_events();
     bool any_pen = false;
     for (int c = 0; c < NCARD; ++c) any_pen |= pen_k[c] != 0;
     const bool graph_sample_topk = sample_graph_topk && head && cands && !any_pen;
+    const bool greedy_fast_io = greedy_io_env && head && !cands && !any_pen && sample_io_mode == 2;
+    const bool greedy_prob_io = greedy_fast_io && draft_conf_prob_env && (T == 1 || mtp_last_head_env);
     mtp_head_mode_ = head && (cands ? sample_head : !pen) ? mtp_head_mode() : 0;
     auto key = graph_key({cur_});
     key.push_back(mtp_head_mode_);  // captures with a different head implementation cannot share an executable
+    key.push_back(greedy_fast_io ? 1 : 0);
     auto slot = [&](CardBuf& b) -> CardBuf::GraphSlot& {
         if (!head) return b.mtp_catchup_graphs[T];
         if (graph_sample_topk) return b.mtp_sample_nopen_graphs[T];
@@ -1793,7 +1800,7 @@ int Engine::draft_rows(const std::vector<const float*>& src, int T, const std::v
             if (graph_sample_topk) fnx::prepare_top_tokens(b->st);
             ck(cudaStreamBeginCapture(b->st, cudaStreamCaptureModeRelaxed), "begin capture");
         }
-        mtp_enqueue(T, head, cands, graph_sample_topk, graph_sample_topk);
+        mtp_enqueue(T, head, cands, graph_sample_topk || greedy_fast_io, graph_sample_topk, greedy_fast_io);
         for (CardBuf* b : cb_) {
             ck(cudaSetDevice(b->dev), "set");
             cudaGraph_t g;
@@ -1806,13 +1813,13 @@ int Engine::draft_rows(const std::vector<const float*>& src, int T, const std::v
     on_cards([&](int c) {
         CardBuf& b = *cb_[c];
         ck(cudaMemcpyAsync(b.mtp_src, src[c], (size_t) T * ROW_W * 4, cudaMemcpyDeviceToDevice, b.st), "draft source rows");
-        if (sample_io && sample_io_mode == 2) {
+        if ((sample_io && sample_io_mode == 2) || greedy_fast_io) {
             ck(cudaMemcpyAsync(b.mtp_sample_input, h_.mtp_sample_input, draft_sample_input_bytes(T), cudaMemcpyHostToDevice, b.st), "draft input packet");
         } else {
             ck(cudaMemcpyAsync(b.mtp_emb, h_.mtp_emb, (size_t) T * N * 4, cudaMemcpyHostToDevice, b.st), "draft embeddings");
             ck(cudaMemcpyAsync(b.mtp_ctl, h_.mtp_ctl, 2 * sizeof(int), cudaMemcpyHostToDevice, b.st), "draft ctl");
         }
-        if (!graph_sample_topk) {
+        if (!graph_sample_topk && !greedy_fast_io) {
             ck(cudaMemcpyAsync(b.mtp_pen, h_.mtp_pen + (size_t) c * (1 + 2 * PEN_CAP), (size_t) (1 + 2 * pen_k[c]) * 4,
                                cudaMemcpyHostToDevice, b.st), "draft penalties");
             if (pen_k[c]) ck(cudaMemcpyAsync(b.mtp_pen_par, h_.mtp_pen_par, 3 * 4, cudaMemcpyHostToDevice, b.st), "draft penalties");
@@ -1832,6 +1839,8 @@ int Engine::draft_rows(const std::vector<const float*>& src, int T, const std::v
                 ck(cudaMemcpyAsync(&b.mtp_sample_packet->error, err_word(b), sizeof(unsigned), cudaMemcpyDeviceToDevice, b.st), "draft packet error");
             constexpr size_t bytes = offsetof(DraftSamplePacket, error) + sizeof(unsigned);
             ck(cudaMemcpyAsync(h_.mtp_sample_packet + c, b.mtp_sample_packet, bytes, cudaMemcpyDeviceToHost, b.st), "draft result packet");
+        } else if (greedy_fast_io) {
+            ck(cudaMemcpyAsync(h_.mtp_sample_packet + c, b.mtp_sample_packet, greedy_prob_io ? 16 : 12, cudaMemcpyDeviceToHost, b.st), "draft greedy packet");
         } else {
             if (head && !cands) {
                 ck(cudaMemcpyAsync(&h_.bv[c], b.mtp_bv + last, 4, cudaMemcpyDeviceToHost, b.st), "draft v");
@@ -1847,6 +1856,7 @@ int Engine::draft_rows(const std::vector<const float*>& src, int T, const std::v
     });
     unsigned err = 0;
     float gpu_ms = 0.f;
+    float sum_e[NCARD] = {};
     for (int c = 0; c < NCARD; ++c) {
         ck(cudaSetDevice(cb_[c]->dev), "set");
         ck(cudaStreamSynchronize(cb_[c]->st), "draft sync");
@@ -1856,6 +1866,14 @@ int Engine::draft_rows(const std::vector<const float*>& src, int T, const std::v
             std::memcpy(h_.mtp_tk_v + (size_t)c * TOPK_N, result.values, sizeof(result.values));
             std::memcpy(h_.mtp_tk_i + (size_t)c * TOPK_N, result.ids, sizeof(result.ids));
             h_.mtp_tk_err[c] = result.top_error;
+        } else if (greedy_fast_io) {
+            const float* pf = reinterpret_cast<const float*>(h_.mtp_sample_packet + c);
+            const int* pi = reinterpret_cast<const int*>(h_.mtp_sample_packet + c);
+            const unsigned* pu = reinterpret_cast<const unsigned*>(h_.mtp_sample_packet + c);
+            h_.bv[c] = pf[0];
+            h_.bi[c] = pi[1];
+            h_.err[c] = pu[2];
+            if (greedy_prob_io) sum_e[c] = pf[3];
         }
         if (cands && mtp_->cards[c].dv1 > mtp_->cards[c].dv0) {
             h_.bv[c] = h_.mtp_tk_v[(size_t)c * TOPK_N];
@@ -1870,12 +1888,22 @@ int Engine::draft_rows(const std::vector<const float*>& src, int T, const std::v
     if (const char* e = window_error(err, true)) throw std::runtime_error(std::string("draft: ") + e);
     if (!head) {
         last_draft_cands.clear();
+        last_draft_prob = 1.0f;
         last_draft_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
         return -1;
     }
     int best = 0;
     for (int c = 1; c < NCARD; ++c)
         if (mtp_->cards[c].dv1 > mtp_->cards[c].dv0 && h_.bv[c] > h_.bv[best]) best = c;
+    if (greedy_prob_io) {
+        const float M = h_.bv[best];
+        float Z = 0.0f;
+        for (int c = 0; c < NCARD; ++c)
+            if (mtp_->cards[c].dv1 > mtp_->cards[c].dv0) Z += sum_e[c] * std::exp(h_.bv[c] - M);
+        last_draft_prob = (Z > 0.0f && std::isfinite(Z)) ? (1.0f / Z) : 0.0f;
+    } else {
+        last_draft_prob = 1.0f;
+    }
     if (cands) {
         last_draft_cands.clear();
         for (int c = 0; c < NCARD; ++c) {

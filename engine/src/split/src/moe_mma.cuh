@@ -139,6 +139,65 @@ template <> struct MmTile<T_Q5_K> {
     }
     __device__ __forceinline__ void put(int k0, int, __half* sw) const { mm_put_k<true>(hd, qv, hv, live, k0, sw); }
 };
+template <> struct MmTile<T_Q6_K> {
+    uint32_t ql0[4], ql1[4], qh[4];
+    int8_t sc0, sc1;
+    uint16_t d_raw;
+    bool live;
+    __device__ __forceinline__ void fetch(const char* we, size_t row_a, int nrows, int row0, int k0, int) {
+        const int r = mm_kq_row(), i = mm_kq_part(), row = row0 + r;
+        const int half = (k0 % 256) / 128;
+        const int upper = (k0 % 128) != 0 ? 1 : 0;
+        const int l0 = 16 * i;
+        live = row < nrows;
+        if (live) {
+            const uint8_t* b = (const uint8_t*) we + (size_t) row * row_a + (size_t) (k0 / 256) * 210;
+            const uint8_t* ql_base = b + 64 * half;
+            const uint8_t* qh_base = b + 128 + 32 * half;
+            const uint8_t* sc_base = b + 192 + 8 * half;
+            // block_q6_K is 210 bytes (2-byte aligned), so use memcpy to avoid unaligned 16-byte loads.
+            std::memcpy(ql0, ql_base + l0, 16);
+            std::memcpy(ql1, ql_base + 32 + l0, 16);
+            std::memcpy(qh, qh_base + l0, 16);
+            sc0 = (int8_t) sc_base[4 * upper + i];
+            sc1 = (int8_t) sc_base[4 * upper + 2 + i];
+            std::memcpy(&d_raw, b + 208, 2);
+        }
+    }
+    __device__ __forceinline__ void put(int k0, int, __half* sw) const {
+        const int r = mm_kq_row(), i = mm_kq_part(), l0 = 16 * i;
+        const int upper = (k0 % 128) != 0 ? 1 : 0;
+        __half2 lo[8], hi[8];
+        if (live) {
+            const float d = __half2float(__ushort_as_half(d_raw));
+            const float s0 = d * (float) sc0, s1 = d * (float) sc1;
+            const __half2 d1 = __float2half2_rn(s0), nm1 = __float2half2_rn(-32.0f * s0);
+            const __half2 d2 = __float2half2_rn(s1), nm2 = __float2half2_rn(-32.0f * s1);
+            const __half2 k = mm_k1024();
+            const int nshift = upper ? 4 : 0;
+            const int hshift0 = upper ? 4 : 0;
+            const int hshift1 = upper ? 6 : 2;
+#pragma unroll
+            for (int w = 0; w < 4; ++w) {
+                const uint32_t a = ((ql0[w] >> nshift) & 0x0F0F0F0Fu) | (((qh[w] >> hshift0) & 0x03030303u) << 4);
+                const uint32_t b = ((ql1[w] >> nshift) & 0x0F0F0F0Fu) | (((qh[w] >> hshift1) & 0x03030303u) << 4);
+                __half2 x0, x1;
+                mm_bytes_h2(a, k, x0, x1);
+                lo[2 * w] = __hfma2(x0, d1, nm1);
+                lo[2 * w + 1] = __hfma2(x1, d1, nm1);
+                mm_bytes_h2(b, k, x0, x1);
+                hi[2 * w] = __hfma2(x0, d2, nm2);
+                hi[2 * w + 1] = __hfma2(x1, d2, nm2);
+            }
+        } else {
+#pragma unroll
+            for (int l = 0; l < 8; ++l) lo[l] = hi[l] = __float2half2_rn(0.f);
+        }
+        __half* dst = sw + r * MM_LD + l0;
+        mm_store8(dst, lo);
+        mm_store8(dst + 32, hi);
+    }
+};
 template <> struct MmTile<T_Q5_1> {
     uint2 v[3];
     bool live, item;

@@ -73,6 +73,7 @@ inline bool mtp_expert_gu_supported(uint32_t t) {
         case T_Q8_0:
         case T_Q4_K:
         case T_Q5_K:
+        case T_Q6_K:
         case T_IQ2_XXS:
         case T_IQ3_XXS:
         case T_IQ4_NL:
@@ -89,6 +90,9 @@ inline bool mtp_expert_down_supported(uint32_t t) {
         case T_Q5_0:
         case T_Q5_1:
         case T_Q8_0:
+        case T_Q4_K:
+        case T_Q5_K:
+        case T_Q6_K:
         case T_IQ4_NL: return true;
         default: return false;
     }

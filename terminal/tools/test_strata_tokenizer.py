@@ -419,7 +419,7 @@ class PreTokenizerType(unittest.TestCase):
         self.assertEqual(q2, ["a", "\u0301-"])
 
     def test_unknown_types_are_refused_with_the_name(self):
-        for p in ("qwen3", "qwen4", "default", "gpt2", "llama-bpe", "joyai-llm", "Qwen35", " qwen35"):
+        for p in ("qwen3", "qwen99", "default", "gpt2", "llama-bpe", "joyai-llm", "Qwen35", " qwen35"):
             with self.subTest(p):
                 self.assertIsNone(ST.pre_tokenizer_kind(p))
                 with self.assertRaises(ST.UnknownPreTokenizer) as cm:
@@ -434,7 +434,7 @@ class PreTokenizerType(unittest.TestCase):
         from gguf_writer import GGUFWriter
         w = GGUFWriter()
         w.add("tokenizer.ggml.model", "gpt2")
-        w.add("tokenizer.ggml.pre", "qwen4")
+        w.add("tokenizer.ggml.pre", "qwen99")
         w.add("tokenizer.ggml.tokens", ["a", "b"], "array:string")
         w.add("tokenizer.ggml.merges", ["a b"], "array:string")
         with tempfile.TemporaryDirectory() as d:
@@ -454,9 +454,21 @@ class PreTokenizerType(unittest.TestCase):
         text = "".join(rnd.choice(toks) for _ in range(400)) + "Hello, World 123 你好\n\n  x_y"
         a = ST.Tokenizer(toks, [], None, "qwen35")
         self.assertEqual(a._split(text), ST.regex.compile(ST.QWEN35_PATTERN).findall(text))
+        self.assertEqual(ST.Tokenizer(toks, [], None, "qwen4")._split(text), a._split(text))
         self.assertEqual(ST.Tokenizer(toks, [], None, None)._split(text), a._split(text))
         self.assertEqual(ST.Tokenizer(toks, [], None, "")._split(text), a._split(text))
         d = ST.Tokenizer(toks, [], None, "deepseek3")
         seq = [ST.regex.compile(x) for x in ST.DEEPSEEK3_PATTERNS]
         self.assertEqual(d._split(text), ST._sequence_findall(seq, text))
         self.assertEqual(ST.Tokenizer(toks, [], None, "deepseek-v3")._split(text), d._split(text))
+
+    def test_qwen4_enables_ignore_merges(self):
+        toks = ["#", "a", "##", "#a"]
+        q4 = ST.Tokenizer(toks, [], None, "qwen4")
+        q35 = ST.Tokenizer(toks, [], None, "qwen35")
+        self.assertTrue(q4.ignore_merges)
+        self.assertFalse(q35.ignore_merges)
+        self.assertEqual(q4.encode("#a"), [3])
+        self.assertEqual(q4.encode("##"), [2])
+        self.assertEqual(q35.encode("#a"), [0, 1])
+        self.assertEqual(q35.encode("##"), [0, 0])

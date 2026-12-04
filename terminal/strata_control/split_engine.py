@@ -56,11 +56,12 @@ AUTO_SPLIT_AMD_ARCHS: tuple = ("gfx1201",)
 AUTO_SPLIT_AMD_CARD_COUNTS: tuple = (4,)
 #: routed-expert types for which mode "auto" starts it on AMD: the UD-Q4_K_XL family and the IQ3_S set (i-quant and Q2_0 experts). With the shared expert fused into the routed launches
 #: (round 0212) the split beats the layer split on 4 x R9700 with the IQ3_S set: 1 user 187 against 104 tok/s, 8 users 365 against 321 (phaseA-tests/round0212/RESULTS-AMDSPLIT.md).
-AUTO_SPLIT_AMD_EXPERT_TYPES: frozenset = frozenset({"Q4_K", "Q5_K", "Q5_1", "Q8_0", "Q2_0", "IQ2_S", "IQ3_XXS", "IQ3_S", "IQ4_XS", "IQ4_NL"})
+AUTO_SPLIT_AMD_EXPERT_TYPES: frozenset = frozenset({"Q4_K", "Q5_K", "Q6_K", "Q5_1", "Q8_0", "Q2_0", "IQ2_S", "IQ3_XXS", "IQ3_S", "IQ4_XS", "IQ4_NL"})
 TESTED_CONTEXT = 131072
 MAX_CARDS = 4
 LAYERS, EXPERTS = 48, 512          # Qwen3.8-Flash-Next
-EXPERT_TYPES = {"Q4_K", "Q5_K", "Q5_1", "Q8_0", "Q4_0",           # the routed-expert kernels (decode and prompt)
+QWEN4_35B_SHAPES = {(40, 256), (41, 256)}   # Qwen4-35B-A3B (40 trunk layers, +1 optional built-in nextn MTP layer)
+EXPERT_TYPES = {"Q4_K", "Q5_K", "Q6_K", "Q5_1", "Q8_0", "Q4_0",   # the routed-expert kernels (decode and prompt)
                 "IQ2_S", "IQ3_XXS", "IQ3_S", "IQ4_XS", "IQ4_NL",  # ggml's i-quant vec_dots; prompt tiles in src/moe_mma_iq.cuh
                 "Q2_0"}                                           # Strata's 2-bit type: the loader repacks it to Q4_0 blocks (twice the bytes)
 # the loader (Gguf::convert_small_tensors) converts the dense tensors to Q8_0/F32 only when the file has one of these routed types
@@ -238,7 +239,8 @@ def decide(*, enabled: bool, system: str, cards: list[Card], ram_total_gib: floa
         why.append("this is not a model it knows (no routed experts)")
     elif bad:
         why.append("the model's routed experts use " + "/".join(bad) + ", which it does not read")
-    converts = bool(CONVERT_TRIGGERS & set(model.routed_types))       # the loader then converts the dense tensors it does not read
+    is_qwen4_35b = (model.layers, model.experts) in QWEN4_35B_SHAPES
+    converts = bool(CONVERT_TRIGGERS & set(model.routed_types)) or is_qwen4_35b  # the loader converts dense tensors to Q8_0/F32
     readable = CONVERTED_FROM if converts else {"Q8_0"}
     if model.embd_type not in readable:
         why.append(f"the token embeddings are {model.embd_type}, it needs Q8_0" if not converts else
@@ -249,8 +251,8 @@ def decide(*, enabled: bool, system: str, cards: list[Card], ram_total_gib: floa
         why.append(f"the output head is {model.output_type}, which it cannot read" + ("" if converts else " (it needs Q8_0)"))
     if model.ple_type is not None and model.ple_type not in PLE_TYPES:
         why.append(f"the per-layer embedding table is {model.ple_type}, it needs IQ4_NL or Q8_0")
-    if (model.layers, model.experts) != (LAYERS, EXPERTS):
-        why.append("it only knows Qwen3.8-Flash-Next (48 layers, 512 experts)")
+    if (model.layers, model.experts) != (LAYERS, EXPERTS) and not is_qwen4_35b:
+        why.append("it only knows Qwen3.8-Flash-Next (48 layers, 512 experts) and Qwen4-35B-A3B (40/41 layers, 256 experts)")
     need_vram = model.routed_bytes / GIB / max(n, 1) + CARD_OVERHEAD_GIB
     need_ram = model.embd_ram_bytes / GIB + RAM_PINNED_BUFFERS_GIB + cache_mib / 1024
     if cards and n >= 2 and min(c.room_mib for c in cards) / 1024 < need_vram:
@@ -608,12 +610,19 @@ def _apply(cfg: dict, *, exe_for_cards, system, allow_untested, probe, ram, scan
     if gate is not None:
         return gate
     amd = cards[0].vendor == "amd"
+    is_qwen4_35b = (model.layers, model.experts) in QWEN4_35B_SHAPES
     # NVIDIA: strata-split-N-sm<cc> or strata-split-N; AMD: strata-split-N-<arch> (gfx1201), the third argument
-    exe = exe_for_cards(d.cards, cards[0].cc, cards[0].arch_name) if amd else exe_for_cards(d.cards, cards[0].cc)
+    if is_qwen4_35b:
+        exe = exe_finder(cfg, prefix="strata-split-qwen4-35b")(d.cards, cards[0].cc, cards[0].arch_name if amd else None)
+    else:
+        exe = exe_for_cards(d.cards, cards[0].cc, cards[0].arch_name) if amd else exe_for_cards(d.cards, cards[0].cc)
     if not exe:
-        return Decision(False, [f"this engine package has no strata-split-{d.cards}" + (f"-{cards[0].arch_name}" if amd else "")], d.cards)
+        bin_prefix = "strata-split-qwen4-35b" if is_qwen4_35b else "strata-split"
+        return Decision(False, [f"this engine package has no {bin_prefix}-{d.cards}" + (f"-{cards[0].arch_name}" if amd else "")], d.cards)
     df2_pack = None
     mtp = _flag(args, "--mtp")
+    if not mtp and is_qwen4_35b and model.layers == 41:
+        mtp = "nextn"
     if chosen == "dflash2":                                  # (mode "on"): the drafter is DFlash2's pack, the MTP layer is not loaded and not needed
         if not exe_takes_dflash2(exe):
             return Decision(False, ["DFlash2 drafting was chosen, which the all-cards split engine does not run"], d.cards)
@@ -665,7 +674,7 @@ def exe_takes_dflash2(exe) -> bool:
 
 
 # ---- the engine package and the draft layer (the Terminal's launcher and the app's start share these) ---------------------------------------
-def exe_finder(cfg: dict):
+def exe_finder(cfg: dict, *, prefix: str = "strata-split"):
     """exe_for_cards(n, cc=None, arch=None) for a run config: the strata-split-N build that sits beside the run config's engine, or None.
     One build per architecture (FNX_ARCH is compile time): NVIDIA strata-split-N-sm<cc> then strata-split-N; AMD strata-split-N-<arch>, then strata-split-N-amd
     (one binary with a code object for each RDNA architecture)."""
@@ -681,9 +690,9 @@ def exe_finder(cfg: dict):
             return None
         suffix = ".exe" if (os.name == "nt" or str(real).lower().endswith(".exe")) else ""
         names = (
-            (f"strata-split-{n}-{arch}{suffix}", f"strata-split-{n}-amd{suffix}")
+            (f"{prefix}-{n}-{arch}{suffix}", f"{prefix}-{n}-amd{suffix}", f"{prefix}-{n}{suffix}")
             if arch else
-            ((f"strata-split-{n}-sm{cc}{suffix}",) if cc else ()) + (f"strata-split-{n}{suffix}",)
+            ((f"{prefix}-{n}-sm{cc}{suffix}",) if cc else ()) + (f"{prefix}-{n}{suffix}",)
         )
         for name in names:
             p = pathlib.Path(str(real)).parent / name

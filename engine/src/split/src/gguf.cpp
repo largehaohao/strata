@@ -142,7 +142,6 @@ void Gguf::convert_small_tensors(bool packed_q2_down) {
     for (const auto& kv : tensors_)
         mixed |= kv.second.type == T_IQ2_XXS || kv.second.type == T_IQ2_S || kv.second.type == T_IQ3_XXS || kv.second.type == T_IQ3_S || kv.second.type == T_Q2_0;
     iq_experts_ = mixed;
-    if (!mixed) return;
     // #5800: every tensor is converted on its own (its own input, its own output vector), so the conversions run on several threads: one thread took 62 s of
     // a 122 s cold load of the ISTA IQ3_S set on a 12-core Xeon.  The jobs and their output slots are made in the map's order first, so owned_ holds
     // the same vectors in the same order as before and the bytes do not depend on the thread count.  STRATA_CONVERT_THREADS=1 is the old single-threaded loop.
@@ -169,6 +168,7 @@ void Gguf::convert_small_tensors(bool packed_q2_down) {
         owned_.emplace_back();
         jobs.push_back({&t, want, false, &owned_.back()});
     }
+    if (jobs.empty()) return;
     const int n_threads = convert_threads((int) jobs.size());
     std::atomic<size_t> next{0};
     std::exception_ptr failed;
@@ -608,14 +608,18 @@ void Stager::read_group(G& gr) {
     read_s_ += std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
 }
 
-const Tensor& Stager::t(int group, const std::string& name) {
+const Tensor* Stager::find(int group, const std::string& name) {
     G& gr = groups_.at((size_t) group);
     std::unique_lock<std::mutex> lk(mu_);
     cv_.wait(lk, [&] { return gr.ready || !error_.empty(); });
     if (!error_.empty()) throw std::runtime_error(error_);
     const auto it = gr.t.find(name);
-    if (it == gr.t.end()) throw std::runtime_error("stager: " + name + " is not in group " + std::to_string(group));
-    return it->second;
+    return it == gr.t.end() ? nullptr : &it->second;
+}
+
+const Tensor& Stager::t(int group, const std::string& name) {
+    if (const Tensor* p = find(group, name)) return *p;
+    throw std::runtime_error("stager: " + name + " is not in group " + std::to_string(group));
 }
 
 void Stager::done(int group) {

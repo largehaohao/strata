@@ -11,6 +11,7 @@
 #include "peer_probe.hpp"
 #include "prefill_scratch_plan.hpp"
 #include "pf_pick.hpp"
+#include "strata/core/tap_plan.hpp"
 
 #include <cuda_runtime.h>
 #ifndef _WIN32
@@ -1190,13 +1191,15 @@ std::vector<std::pair<char*, size_t>> state_pieces(CardBuf& b, const CardW& w, b
 // out[t][r] = W[r] . y[t]: the split Q8_0 kernel, or mmvq for other types
 void Engine::dense(const DW& W, const void* y, float* out, CardBuf& b, int T) {
     if (W.s.q) q8s_gemv(W.s, W.n_out, W.n_in, y, out, W.n_out, T, b.st);
+    else if (W.type == T_Q6_K && W.n_in == N && W.n_out >= 8192 && T >= 1 && T <= 8) q6k_head_gemv(W, y, out, T, b.st);
     else mmvq(W, 0, b.dense[T], nullptr, 1, y, out, W.n_out, b.st);
 }
 
 // an attention layer's mixer after its hc read (mixed in b.xq): q/k/v, the window's K/V into kc/vc at ctl[0], the
 // attention, the output projection into b.bo_a
 void Engine::attention(int T, CardBuf& b, const CardW& w, const LayerW& L, uint16_t* kc, uint16_t* vc, const int* ctl,
-                       uint16_t* qsa_ring, uint16_t* qsa_pooled, int call, bool cache_only, bool prof) {
+                       uint16_t* qsa_ring, uint16_t* qsa_pooled, int call, bool cache_only, bool prof,
+                       bool fuse_ring, int ring_call) {
     // the indexer first (it reads mixed / its q8 copy, which the projections below leave as they are)
     if (!L.idx_wq) {
         if (cache_only && L.idx_qk.s.q) {
@@ -1228,17 +1231,22 @@ void Engine::attention(int T, CardBuf& b, const CardW& w, const LayerW& L, uint1
     attn_prep_append(cache_only ? nullptr : b.qg, b.k, b.v, L.q_norm, L.k_norm, kc, vc, b.pg, b.att_ring.card, T, ctl, m_.eps, rope_of(b.mrope), b.st);
     if (prof) vp_stamp(8);
     if (cache_only) return;
-    attn(b.qg, kc, vc, b.pg, b.att, b.att_ring, (const unsigned*) (ctl + 1), call, ctl, T, b.att_part, b.st, b.qsa_cells, b.qsa_ncells);
+    static const bool attn_fuse_q8 = env_flag("FNX_ATTN_FUSE_Q8");
+    const bool fuse_q8 = !cache_only && attn_head_split() && attn_fuse_q8 && w.nq == NQH / NCARD && ((NQH / NCARD) * HD) % 32 == 0;
+    attn(b.qg, kc, vc, b.pg, b.att, b.att_ring, (const unsigned*) (ctl + 1), call, ctl, T, b.att_part, b.st, b.qsa_cells, b.qsa_ncells,
+         0, fuse_q8 ? b.xq : nullptr);
     if (prof) vp_stamp(9);
-    quantize_q8_1(b.att, b.xq, w.nq * HD, T, b.st);
-    dense(L.wo, b.xq, b.bo_a, b, T);
+    if (!fuse_q8) quantize_q8_1(b.att, b.xq, w.nq * HD, T, b.st);
+    if (fuse_ring) q8s_gemv_ring_sum(L.wo.s, L.wo.n_out, L.wo.n_in, b.xq, b.bo_a, b.ring, T, (const unsigned*) (ctl + 1), ring_call, b.st);
+    else dense(L.wo, b.xq, b.bo_a, b, T);
     if (prof) vp_stamp(10);
 }
 
 // the FFN half: the hc read with the attention half's write folded in, the shared expert (in the router's and the
 // routed gate|up's launches on Q4_K layers, else on the second stream beside the router), the routing and the routed
 // experts, the weighted sum across the cards into b.bo_f
-void Engine::ffn_half(int T, int call, CardBuf& b, const CardW& w, const LayerW& L, float* R, const int* ctl, int lyr, bool prof) {
+void Engine::ffn_half(int T, int call, CardBuf& b, const CardW& w, const LayerW& L, float* R, const int* ctl, int lyr, bool prof,
+                      bool allow_fuse_ring) {
     const int P = T * TOPK, ffs = w.ff1 - w.ff0;
     hc_read(R, b.bo_a, b.inj_a, L.hc_norm[1], L.hc_down[1], L.hc_up[1], L.hc_inj[1], m_.eps, b.mixed, b.inj_f, b.hcs, b.ring.err, T, b.st, b.xq);
     if (prof) vp_stamp(12);
@@ -1262,7 +1270,7 @@ void Engine::ffn_half(int T, int call, CardBuf& b, const CardW& w, const LayerW&
     static const bool iq_reuse = env_int("FNX_IQ_REUSE", 0) == 1;
     static const bool sh_fuse_iq = env_flag("FNX_SH_FUSE_IQ");
     const bool reuse_iq_gu = iq_reuse && (L.gu_e.type == T_IQ2_S || L.gu_e.type == T_IQ3_S || L.gu_e.type == T_IQ3_XXS);
-    const bool sh_in = !exp8 && !reuse_iq_gu && !fused_dn && (L.gu_e.type == T_Q4_K || (sh_all && (L.gu_e.type == T_Q5_K || L.gu_e.type == T_Q5_1 || L.gu_e.type == T_Q4_0 || L.gu_e.type == T_Q8_0 || L.gu_e.type == T_IQ4_NL || L.gu_e.type == T_IQ4_XS || L.gu_e.type == T_IQ3_S || L.gu_e.type == T_IQ3_XXS || L.gu_e.type == T_IQ2_S))) && L.sh_gu.s.q && L.sh_down.s.q && ffs % 32 == 0 && ffs <= SH_MAXF;
+    const bool sh_in = !exp8 && !reuse_iq_gu && !fused_dn && (L.gu_e.type == T_Q4_K || (sh_all && (L.gu_e.type == T_Q5_K || L.gu_e.type == T_Q6_K || L.gu_e.type == T_Q5_1 || L.gu_e.type == T_Q4_0 || L.gu_e.type == T_Q8_0 || L.gu_e.type == T_IQ4_NL || L.gu_e.type == T_IQ4_XS || L.gu_e.type == T_IQ3_S || L.gu_e.type == T_IQ3_XXS || L.gu_e.type == T_IQ2_S))) && L.sh_gu.s.q && L.sh_down.s.q && ffs % 32 == 0 && ffs <= SH_MAXF;
     const bool sh_in_down = !sh_in && (exp8 ? (sh_all || sh_fuse_iq) : (sh_fuse_iq && static_live && (fused_dn || reuse_iq_gu))) && L.sh_gu.s.q && L.sh_down.s.q && ffs % 32 == 0 && ffs <= SH_MAXF && moe_down_can_fuse_sh(T, L.down_e.type, exp8);
     if (!sh_in && !sh_in_down) {
         ck(cudaEventRecord(b.fork, b.st), "fork");
@@ -1338,7 +1346,13 @@ void Engine::ffn_half(int T, int call, CardBuf& b, const CardW& w, const LayerW&
     }
     if (prof) vp_stamp(14);
     const DW down = stage_moe(down_source, L.down_e_stride, b.jobs_dn, b.njobs, P, stage, b.moe_stage_ep, b.st, hot);
-    if (sh_in_down) {
+    bool did_ring = false;
+    if (allow_fuse_ring && sh_in_down && exp8 && !split_dn &&
+        moe_down_ring_can(b.ring, down, ffs, T, &L.sh_down.s, ffs, true)) {
+        moe_down_ring_sum(down, L.down_e_stride, b.jobs_dn, b.njobs, T, L.sh_down.s, ffs, b.sh_gu,
+                          b.topw, b.logits, b.bo_f, b.ring, (const unsigned*) (ctl + 1), call, b.st);
+        did_ring = true;
+    } else if (sh_in_down) {
         moe_down(down, L.down_e_stride, b.jobs_dn, b.njobs, P, b.gu, b.part, b.st, &L.sh_down.s, ffs, b.sh_gu, b.sh_hq, b.part + (size_t) P * N,
                  split_dn ? b.jobs_wl1 : nullptr, split_dn ? b.jobs_wlm : nullptr, split_dn ? b.njobs_wl : nullptr, exp8);
     } else if (split_dn) {
@@ -1350,11 +1364,13 @@ void Engine::ffn_half(int T, int call, CardBuf& b, const CardW& w, const LayerW&
     }
     if (!sh_in && !sh_in_down) ck(cudaStreamWaitEvent(b.st, b.join, 0), "join wait");
     if (prof) vp_stamp(15);
-    RingMoe m;
-    m.part = b.part;
-    m.topw = b.topw;
-    m.logits = b.logits;
-    ring_sum(b.ring, b.bo_f, T, (const unsigned*) (ctl + 1), call, b.st, m);
+    if (!did_ring) {
+        RingMoe m;
+        m.part = b.part;
+        m.topw = b.topw;
+        m.logits = b.logits;
+        ring_sum(b.ring, b.bo_f, T, (const unsigned*) (ctl + 1), call, b.st, m);
+    }
     if (prof) vp_stamp(16);
 }
 
@@ -1391,7 +1407,9 @@ void Engine::enqueue(int T, bool dumps, bool greedy, bool compute_head) {
             }
             hc_read(b.R, apply ? b.bo_f : nullptr, b.inj_f, L.hc_norm[0], L.hc_down[0], L.hc_up[0], L.hc_inj[0], eps, b.mixed,
                     b.inj_a, b.hcs, b.ring.err, T, b.st, b.xq);
+            if (c == 0) df2_tap_block(l, T);
             if (p0) vp_stamp(1);
+            bool did_ring = false;
             if (!is_attn(l)) {
                 const int nv = w.nv(), ch = w.conv_ch();
                 // The two-card 8192-row projection uses the same R=2 arithmetic
@@ -1411,19 +1429,26 @@ void Engine::enqueue(int T, bool dumps, bool greedy, bool compute_head) {
                 gdn_core(b.qkvz, b.ab, b.chist[l], L.conv, L.dt_bias, L.ssm_a, L.ssm_norm, b.S[l], b.xq, b.ctl, b.gdn_scratch, b.snap[l],
                          b.hsnap[l], w.nk, nv, w.vmap, T, eps, b.st, nullptr, b.gdn_updates[l]);
                 if (p0) vp_stamp(3);
-                dense(L.ssm_out, b.xq, b.bo_a, b, T);
+                if (!dumps && q8s_gemv_ring_can(b.ring, L.ssm_out.s, L.ssm_out.n_out, L.ssm_out.n_in, T)) {
+                    q8s_gemv_ring_sum(L.ssm_out.s, L.ssm_out.n_out, L.ssm_out.n_in, b.xq, b.bo_a, b.ring, T, (const unsigned*) (b.ctl + 1), call, b.st);
+                    did_ring = true;
+                } else {
+                    dense(L.ssm_out, b.xq, b.bo_a, b, T);
+                }
                 if (p0) vp_stamp(4);
             } else {
-                attention(T, b, w, L, b.kc[l], b.vc[l], b.ctl, b.qsa_ring[l], b.qsa_pooled[l], 128 + l, false, p0);
+                const bool fr = !dumps && q8s_gemv_ring_can(b.ring, L.wo.s, L.wo.n_out, L.wo.n_in, T);
+                attention(T, b, w, L, b.kc[l], b.vc[l], b.ctl, b.qsa_ring[l], b.qsa_pooled[l], 128 + l, false, p0, fr, call);
+                did_ring = fr;
             }
-            ring_sum(b.ring, b.bo_a, T, (const unsigned*) (b.ctl + 1), call, b.st);
+            if (!did_ring) ring_sum(b.ring, b.bo_a, T, (const unsigned*) (b.ctl + 1), call, b.st);
             if (p0) vp_stamp(11);
         });
         ++call;
         dd("hc_mixed", l, cb_[0]->mixed, N);
         dd("mixer_out", l, cb_[0]->bo_a, N);
         // ---- FFN half
-        each([&](int c, CardBuf& b, const CardW& w) { ffn_half(T, call, b, w, w.L[l], b.R, b.ctl, l, prof && c == 0); });
+        each([&](int c, CardBuf& b, const CardW& w) { ffn_half(T, call, b, w, w.L[l], b.R, b.ctl, l, prof && c == 0, !dumps); });
         df2_tap_window(l, T);
         ++call;
         dd("ffn_mixed", l, cb_[0]->mixed, N);
@@ -1558,6 +1583,7 @@ void Engine::enqueue_rows(const std::vector<int>& lanes, const std::vector<int>&
             }
             hc_read(b.R, apply ? b.bo_f : nullptr, b.inj_f, L.hc_norm[0], L.hc_down[0], L.hc_up[0], L.hc_inj[0], eps, b.mixed,
                     b.inj_a, b.hcs, b.ring.err, T, b.st, b.xq);
+            if (c == 0) df2_tap_block(l, T);
             if (!is_attn(l)) {
                 const int nv = w.nv();
                 gemv_f32(L.ab, b.mixed, b.ab, 2 * nv, N, T, b.st);
@@ -1617,20 +1643,30 @@ namespace fnx {
 #if FNX_DF2
 // DFlash2 (df2_bridge.hpp): the drafter's card taps the window's rows after the FFN half of the tapped layers, inside the window's graph
 void Engine::df2_tap_window(int l, int T) {
-    if (!df2_ || df2_slot_[(size_t) l] < 0) return;
+    if (!df2_ || df2_tap_block_ || df2_slot_[(size_t) l] < 0) return;
     CardBuf& b = *cb_[0];
     ck(cudaSetDevice(b.dev), "set");
     df2::Bridge::tap(b.R, b.bo_f, b.inj_f, T, df2_slot_[(size_t) l], df2_tapw_, (int64_t) df2::kTaps * df2::kNEmbd, b.st);
 }
 
-void Engine::df2_attach(df2::Bridge& br) {
+void Engine::df2_tap_block(int l, int T) {
+    if (!df2_ || !df2_tap_block_ || df2_slot_[(size_t) l] < 0) return;
+    CardBuf& b = *cb_[0];
+    ck(cudaSetDevice(b.dev), "set");
+    df2::Bridge::tap_rows(b.mixed, T, df2_slot_[(size_t) l], df2_tapw_, (int64_t) df2::kTaps * df2::kNEmbd, b.st);
+}
+
+void Engine::df2_attach(df2::Bridge& br, bool tap_block_input) {
     if (br.device() != cb_[0]->dev) throw std::runtime_error("df2_attach: the drafter is not on the first card");
     if (br.lanes() < (int) lanes_.size()) throw std::runtime_error("df2_attach: fewer drafters than lanes");
     if (br.tap_layers().size() != (size_t) df2::kTaps) throw std::runtime_error("df2_attach: the pack taps " + std::to_string(br.tap_layers().size()) + " layers, the engine expects " + std::to_string(df2::kTaps));
+    df2_tap_block_ = tap_block_input;
+    const auto style = tap_block_input ? strata::core::tap_plan::Style::BlockInput : strata::core::tap_plan::Style::Output;
     df2_slot_.assign((size_t) NL, -1);
     for (size_t i = 0; i < br.tap_layers().size(); ++i) {
-        const int l = br.tap_layers()[i];
-        if (l < 0 || l >= NL - 1) throw std::runtime_error("df2_attach: tapped layer " + std::to_string(l) + " is outside the model");
+        const int r = br.tap_layers()[i];
+        if (!strata::core::tap_plan::requested_ok(r, NL)) throw std::runtime_error("df2_attach: tapped layer " + std::to_string(r) + " is outside the model");
+        const int l = strata::core::tap_plan::layer_of(r, style);
         df2_slot_[(size_t) l] = (int) i;
     }
     ck(cudaSetDevice(cb_[0]->dev), "set");
@@ -1640,7 +1676,8 @@ void Engine::df2_attach(df2::Bridge& br) {
 }
 #else
 void Engine::df2_tap_window(int, int) {}
-void Engine::df2_attach(df2::Bridge&) { throw std::runtime_error("this engine was built without DFlash2"); }
+void Engine::df2_tap_block(int, int) {}
+void Engine::df2_attach(df2::Bridge&, bool) { throw std::runtime_error("this engine was built without DFlash2"); }
 #endif
 
 static bool mtp_last_head() {
@@ -1751,7 +1788,7 @@ void Engine::mtp_attach(const Mtp& mtp) {
 // one draft-layer window of T rows from b.mtp_src (rows of D) and b.mtp_emb (the tokens' embeddings), cells at
 // mtp_ctl[0]: R = fc_hidden(rms(src) w) per stream + fc_embedding(rms(emb) w), then the layer as a main attention
 // layer, then the final mixer and optionally this card's draft head rows
-void Engine::mtp_enqueue(int T, bool head, bool candidates, bool skip_pen, bool graph_topk) {
+void Engine::mtp_enqueue(int T, bool head, bool candidates, bool skip_pen, bool graph_topk, bool greedy_pkt) {
     const float eps = m_.eps;
     for (int c = 0; c < NCARD; ++c) {
         CardBuf& b = *cb_[c];
@@ -1759,26 +1796,34 @@ void Engine::mtp_enqueue(int T, bool head, bool candidates, bool skip_pen, bool 
         const MtpCard& mc = mtp_->cards[c];
         const LayerW& L = mc.L;
         ck(cudaSetDevice(b.dev), "set");
-        rms_norm_rows(b.mtp_emb, mc.norm_emb, b.mtp_en, T, N, eps, b.st);
-        quantize_q8_1(b.mtp_en, b.xq, N, T, b.st);
-        dense(mc.fc_emb, b.xq, b.mtp_e2, b, T);
-        rms_norm_rows(b.mtp_src, mc.norm_hid, b.mtp_hn, T, D, eps, b.st);
-        quantize_q8_1(b.mtp_hn, b.xq, N, HC * T, b.st);
+        static const bool mtp_fuse_norm = env_flag("FNX_MTP_FUSE_NORM");
+        if (mtp_fuse_norm) {
+            rms_norm_quantize_q8_1(b.mtp_emb, mc.norm_emb, b.xq, T, N, N, eps, b.st);
+            dense(mc.fc_emb, b.xq, b.mtp_e2, b, T);
+            rms_norm_quantize_q8_1(b.mtp_src, mc.norm_hid, b.xq, T, D, N, eps, b.st);
+        } else {
+            rms_norm_rows(b.mtp_emb, mc.norm_emb, b.mtp_en, T, N, eps, b.st);
+            quantize_q8_1(b.mtp_en, b.xq, N, T, b.st);
+            dense(mc.fc_emb, b.xq, b.mtp_e2, b, T);
+            rms_norm_rows(b.mtp_src, mc.norm_hid, b.mtp_hn, T, D, eps, b.st);
+            quantize_q8_1(b.mtp_hn, b.xq, N, HC * T, b.st);
+        }
         for (int r0 = 0; r0 < HC * T; r0 += MAXT)   // every stream of every row through fc_hidden
             q8s_gemv(mc.fc_hid.s, N, N, (const uint8_t*) b.xq + (size_t) r0 * q8_1_bytes(N), b.mtp_h2 + (size_t) r0 * N, N,
                      std::min(MAXT, HC * T - r0), b.st);
         add_streams(b.mtp_h2, b.mtp_e2, b.mtp_R, T, b.st);
         hc_read(b.mtp_R, nullptr, nullptr, L.hc_norm[0], L.hc_down[0], L.hc_up[0], L.hc_inj[0], eps, b.mixed, b.inj_a, b.hcs, b.ring.err, T,
                 b.st, b.xq);
-        attention(T, b, w, L, b.mtp_kc, b.mtp_vc, b.mtp_ctl, b.mtp_qsa_ring, b.mtp_qsa_pooled, 128, !head);
+        const bool fr = head && q8s_gemv_ring_can(b.ring, L.wo.s, L.wo.n_out, L.wo.n_in, T);
+        attention(T, b, w, L, b.mtp_kc, b.mtp_vc, b.mtp_ctl, b.mtp_qsa_ring, b.mtp_qsa_pooled, 128, !head, false, fr, 0);
         if (!head) continue;
-        ring_sum(b.ring, b.bo_a, T, (const unsigned*) (b.mtp_ctl + 1), 0, b.st);
+        if (!fr) ring_sum(b.ring, b.bo_a, T, (const unsigned*) (b.mtp_ctl + 1), 0, b.st);
     }
     if (!head) return;
     for (int c = 0; c < NCARD; ++c) {
         CardBuf& b = *cb_[c];
         ck(cudaSetDevice(b.dev), "set");
-        ffn_half(T, 1, b, m_.cards[c], mtp_->cards[c].L, b.mtp_R, b.mtp_ctl, -1);
+        ffn_half(T, 1, b, m_.cards[c], mtp_->cards[c].L, b.mtp_R, b.mtp_ctl, -1, false, true);
     }
     for (int c = 0; c < NCARD; ++c) {
         CardBuf& b = *cb_[c];
@@ -1794,7 +1839,8 @@ void Engine::mtp_enqueue(int T, bool head, bool candidates, bool skip_pen, bool 
             if (mtp_head_mode_) mtp_head_gemv(mc.head, input, logits, mtp_head_mode_, b.st);
             else dense(mc.head, input, logits, b, 1);
             if (!skip_pen) penalize_row(logits, nv, b.mtp_pen, b.mtp_pen_par, b.st, candidates && mtp_head_mode_ >= 2);
-            if (!candidates) argmax(logits, nv, 1, mc.dv0, b.mtp_bv + last, b.mtp_bi + last, b.am_keys + last, b.ring.err, b.st);
+            if (!candidates) argmax(logits, nv, 1, mc.dv0, b.mtp_bv + last, b.mtp_bi + last, b.am_keys + last, b.ring.err, b.st,
+                                    greedy_pkt ? b.mtp_sample_packet : nullptr);
         } else {
             if (mtp_head_mode_) mtp_head_gemv(mc.head, b.xq, b.mtp_logits, mtp_head_mode_, b.st);
             else dense(mc.head, b.xq, b.mtp_logits, b, T);
@@ -1803,7 +1849,8 @@ void Engine::mtp_enqueue(int T, bool head, bool candidates, bool skip_pen, bool 
                              candidates && mtp_head_mode_ >= 2);
             // Top-k validates the sampled row. Preserve nonfinite checks on any earlier dense rows.
             const int reduce_rows = candidates ? T - 1 : T;
-            if (reduce_rows) argmax(b.mtp_logits, mc.dv1 - mc.dv0, reduce_rows, mc.dv0, b.mtp_bv, b.mtp_bi, b.am_keys, b.ring.err, b.st);
+            if (reduce_rows) argmax(b.mtp_logits, mc.dv1 - mc.dv0, reduce_rows, mc.dv0, b.mtp_bv, b.mtp_bi, b.am_keys, b.ring.err, b.st,
+                                    greedy_pkt ? b.mtp_sample_packet : nullptr);
         }
         if (graph_topk && candidates) {
             const int nv = mc.dv1 - mc.dv0;
@@ -1833,11 +1880,18 @@ void Engine::mtp_enqueue_lanes(const std::vector<DraftReq>& reqs, int T) {
         const MtpCard& mc = mtp_->cards[c];
         const LayerW& L = mc.L;
         ck(cudaSetDevice(b.dev), "set");
-        rms_norm_rows(b.mtp_emb, mc.norm_emb, b.mtp_en, T, N, eps, b.st);
-        quantize_q8_1(b.mtp_en, b.xq, N, T, b.st);
-        dense(mc.fc_emb, b.xq, b.mtp_e2, b, T);
-        rms_norm_rows(b.mtp_src, mc.norm_hid, b.mtp_hn, T, D, eps, b.st);
-        quantize_q8_1(b.mtp_hn, b.xq, N, HC * T, b.st);
+        static const bool mtp_fuse_norm = env_flag("FNX_MTP_FUSE_NORM");
+        if (mtp_fuse_norm) {
+            rms_norm_quantize_q8_1(b.mtp_emb, mc.norm_emb, b.xq, T, N, N, eps, b.st);
+            dense(mc.fc_emb, b.xq, b.mtp_e2, b, T);
+            rms_norm_quantize_q8_1(b.mtp_src, mc.norm_hid, b.xq, T, D, N, eps, b.st);
+        } else {
+            rms_norm_rows(b.mtp_emb, mc.norm_emb, b.mtp_en, T, N, eps, b.st);
+            quantize_q8_1(b.mtp_en, b.xq, N, T, b.st);
+            dense(mc.fc_emb, b.xq, b.mtp_e2, b, T);
+            rms_norm_rows(b.mtp_src, mc.norm_hid, b.mtp_hn, T, D, eps, b.st);
+            quantize_q8_1(b.mtp_hn, b.xq, N, HC * T, b.st);
+        }
         for (int r0 = 0; r0 < HC * T; r0 += MAXT)
             q8s_gemv(mc.fc_hid.s, N, N, (const uint8_t*) b.xq + (size_t) r0 * q8_1_bytes(N), b.mtp_h2 + (size_t) r0 * N, N, std::min(MAXT, HC * T - r0), b.st);
         add_streams(b.mtp_h2, b.mtp_e2, b.mtp_R, T, b.st);

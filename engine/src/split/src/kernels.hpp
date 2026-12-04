@@ -48,6 +48,7 @@ void q8_untwin(const void* q8);
 // out[out_row][r] = W[job.w][r] . y[y_row] for every job in jobs[0..*njobs) (or njobs_host when njobs is null)
 void mmvq(const DW& W, size_t w_stride, const Job* jobs, const int* njobs, int njobs_max, const void* y,
           float* out, int out_stride, void* st);
+void q6k_head_gemv(const DW& W, const void* y, float* out, int T, void* st);
 // One Q4_0 draft-head activation row. Mode 1 preserves full scores; modes 2/3
 // retain four candidates per 16 rows after a partial dot. Main heads never call it.
 void mtp_head_gemv(const DW& W, const void* y, float* out, int mode, void* st);
@@ -254,7 +255,8 @@ int attn_rows();   // the most rows one attn call takes
 // indices (n_cells[t] = -1: every owned position up to the row's). The cards' partials are merged on the ring: out
 // gets this card's NQH / NCARD heads (heads card * NQH / NCARD ..), gated
 void attn(const float* qg, const uint16_t* kc, const uint16_t* vc, const KvPages& g, float* out, const AttRing& ar, const unsigned* tag, int call,
-          const int* pos0, int T, float* scratch, void* st, const int* cells = nullptr, const int* n_cells = nullptr, int selection_stride = 0);
+          const int* pos0, int T, float* scratch, void* st, const int* cells = nullptr, const int* n_cells = nullptr, int selection_stride = 0,
+          void* q8_out = nullptr);
 // attn in two parts, for a window of several sequences: attn_part_lanes the partials of its T rows, each at its lane's
 // position on its lane's pages (lr; cells / n_cells and qg indexed by the row), attn_finish the merge across the cards
 void attn_part_lanes(const float* qg, const uint16_t* kc, const uint16_t* vc, const KvPages& g, const LaneRows& lr, int T, float* scratch,
@@ -413,12 +415,21 @@ inline void ring_call_check(int call, const char* who) {
 }
 // with m.part set, this card's addend is the experts' weighted sum (written into x with the result)
 void ring_sum(const Ring& r, float* x, int T, const unsigned* tag, int call, void* st, const RingMoe& m = {});
+bool q8s_gemv_ring_can(const Ring& r, const Q8S& w, int rows, int cols, int T);
+void q8s_gemv_ring_sum(const Q8S& w, int rows, int cols, const void* y, float* out,
+                       const Ring& r, int T, const unsigned* tag, int call, void* st);
+bool moe_down_ring_can(const Ring& r, const DW& A, int ffs, int T, const Q8S* sh_down, int sh_ffs, bool hq_ready);
+void moe_down_ring_sum(const DW& A, size_t sa, const Job* jobs, const int* njobs, int T,
+                       const Q8S& sh_down, int sh_ffs, const float* sh_gu,
+                       const float* topw, const float* logits, float* out,
+                       const Ring& r, const unsigned* tag, int call, void* st);
 
 // R += bo * 2 sigmoid(inj / HC) per stream: a pending write applied on its own (before the PLE block)
 void hc_write(float* R, const float* bo, const float* inj, int T, void* st);
 
 // y[r] = x[r] / sqrt(mean(x[r]^2) + eps) * w for rows of n
 void rms_norm_rows(const float* x, const float* w, float* y, int rows, int n, float eps, void* st);
+void rms_norm_quantize_q8_1(const float* x, const float* w, void* q, int rows, int n, int twin_n, float eps, void* st);
 // the draft layer's input: R[t][c] = h[t][c] + e[t] for each of the HC streams (h rows of D, e rows of N)
 void add_streams(const float* h, const float* e, float* R, int T, void* st);
 
@@ -443,7 +454,8 @@ void copy_many(const CopyJob* jobs, int n, void* st);
 
 // argmax over this card's vocab slice: best[t] = (value, index + v0). keys: MAXT words, zeroed once (left at zero).
 // err bit 16: a logit was NaN or inf
-void argmax(const float* logits, int rows, int T, int v0, float* best_v, int* best_i, unsigned long long* keys, unsigned* err, void* st);
+void argmax(const float* logits, int rows, int T, int v0, float* best_v, int* best_i, unsigned long long* keys, unsigned* err, void* st,
+            void* greedy_pkt = nullptr);
 // the sampler's penalties on one row of n logits, in place, as top_tokens applies them: pen = {count k, k indexes into
 // the row, their k counts}, par = {repeat, freq, present}
 void penalize_row(float* row, int n, const int* pen, const float* par, void* st, bool pruned = false);

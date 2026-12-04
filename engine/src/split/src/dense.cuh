@@ -21,10 +21,10 @@ template <typename F> __device__ __forceinline__ F q8s_pick(int s, F a, F b, F c
 // SEG: the rows' segments looked up (q8s_gemv_segs); else one matrix, g's first segment, its row pointers made in the
 // loops as before (held per row in registers they cost the 16-row path ~30-80%)
 // block bx of the launch (a kernel of its own, or part of a launch shared with other work: k_q8s_ab)
-template <int T, int Q8S_R, bool SPLIT, bool SEG>
+template <int T, int Q8S_R, bool SPLIT, bool SEG, int TPB = Q8S_THREADS>
 __device__ __forceinline__ void q8s_block(const Q8Segs& g, int rows, int cols, const block_q8_1* __restrict__ y,
                                           const int8_t* __restrict__ tq, const float* __restrict__ td, int bx) {
-    constexpr int Q8S_ROWS = Q8S_THREADS / 32 * Q8S_R;
+    constexpr int Q8S_ROWS = TPB / 32 * Q8S_R;
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
     const int row0 = bx * Q8S_ROWS + warp * Q8S_R, nb = cols / 32;
     // each of the warp's rows: its segment's weights at the row's place in it
@@ -153,10 +153,86 @@ __device__ __forceinline__ void q8s_block(const Q8Segs& g, int rows, int cols, c
         }
 }
 
-template <int T, int Q8S_R, bool SPLIT, bool SEG>
-__global__ void __launch_bounds__(Q8S_THREADS) k_q8s(const Q8Segs g, int rows, int cols, const block_q8_1* __restrict__ y,
+template <int T, int Q8S_R, bool SPLIT, bool SEG, int TPB = Q8S_THREADS>
+__global__ void __launch_bounds__(TPB) k_q8s(const Q8Segs g, int rows, int cols, const block_q8_1* __restrict__ y,
                                                     const int8_t* __restrict__ tq, const float* __restrict__ td) {
-    q8s_block<T, Q8S_R, SPLIT, SEG>(g, rows, cols, y, tq, td, blockIdx.x);
+    q8s_block<T, Q8S_R, SPLIT, SEG, TPB>(g, rows, cols, y, tq, td, blockIdx.x);
+}
+
+// K-split Q8_0 GEMV: KS warps (2 or 4) cooperate per output row across columns of cols >= 2048.
+template <int T, int KS, bool SPLIT, bool SEG>
+__device__ __forceinline__ void q8s_block_ks(const Q8Segs& g, int rows, int cols, const block_q8_1* __restrict__ y,
+                                              const int8_t* __restrict__ tq, const float* __restrict__ td, int bx) {
+    static_assert(KS == 2 || KS == 4, "KS must be 2 or 4");
+    constexpr int NW = 8, ROWS_B = NW / KS;
+    const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, nb = cols / 32;
+    const int lr0 = warp / KS, kp = warp % KS, row = bx * ROWS_B + lr0;
+    const int8_t* wq = nullptr;
+    const uint16_t* wd = nullptr;
+    if (row < rows) {
+        const int s = SEG ? q8s_seg(g, row) : 0;
+        const int lr = SEG ? (row - q8s_pick(s, 0, g.end[0], g.end[1])) : row;
+        wq = (SEG ? q8s_pick(s, g.q[0], g.q[1], g.q[2]) : g.q[0]) + (size_t) lr * cols;
+        wd = (SEG ? q8s_pick(s, g.d[0], g.d[1], g.d[2]) : g.d[0]) + (size_t) lr * nb;
+    }
+    float acc[T];
+#pragma unroll
+    for (int t = 0; t < T; ++t) acc[t] = 0.f;
+    if (row < rows) {
+        constexpr int STEP_C = 512 * KS;
+#pragma unroll 2
+        for (int c = kp * 512 + lane * 16; c < cols; c += STEP_C) {
+            const int b = c >> 5, half = (c >> 4) & 1;
+            const int4 wv = __ldg(reinterpret_cast<const int4*>(wq + c));
+            const float dw = __half2float(__ushort_as_half(__ldg(wd + b)));
+#pragma unroll
+            for (int t = 0; t < T; ++t) {
+                int a0, a1, a2, a3;
+                float da;
+                if constexpr (SPLIT) {
+                    const int4 v = *reinterpret_cast<const int4*>(tq + (size_t) t * cols + c);
+                    a0 = v.x; a1 = v.y; a2 = v.z; a3 = v.w;
+                    da = td[(size_t) t * nb + b];
+                } else {
+                    const block_q8_1* yb = y + (size_t) t * nb + b;
+                    const int* qs = reinterpret_cast<const int*>(yb->qs) + half * 4;
+                    a0 = qs[0]; a1 = qs[1]; a2 = qs[2]; a3 = qs[3];
+                    da = __low2float(yb->ds);
+                }
+                int s = __dp4a(wv.x, a0, 0);
+                s = __dp4a(wv.y, a1, s);
+                s = __dp4a(wv.z, a2, s);
+                s = __dp4a(wv.w, a3, s);
+                acc[t] = fmaf(dw * da, (float) s, acc[t]);
+            }
+        }
+    }
+    __shared__ float red[T][NW];
+#pragma unroll
+    for (int t = 0; t < T; ++t) {
+        float v = acc[t];
+#pragma unroll
+        for (int o = 16; o; o >>= 1) v += __shfl_xor_sync(0xffffffffu, v, o);
+        if (lane == 0) red[t][warp] = v;
+    }
+    __syncthreads();
+    for (int i = tid; i < ROWS_B * T; i += 256) {
+        const int r = i / T, t = i % T, rr = bx * ROWS_B + r;
+        if (rr < rows) {
+            float sum = red[t][r * KS];
+#pragma unroll
+            for (int k = 1; k < KS; ++k) sum += red[t][r * KS + k];
+            const int s = SEG ? q8s_seg(g, rr) : 0;
+            q8s_pick(s, g.out[0], g.out[1], g.out[2])[(size_t) t * q8s_pick(s, g.stride[0], g.stride[1], g.stride[2]) + rr -
+                                                      q8s_pick(s, 0, g.end[0], g.end[1])] = sum;
+        }
+    }
+}
+
+template <int T, int KS, bool SPLIT, bool SEG>
+__global__ void __launch_bounds__(256) k_q8s_ks(const Q8Segs g, int rows, int cols, const block_q8_1* __restrict__ y,
+                                                       const int8_t* __restrict__ tq, const float* __restrict__ td) {
+    q8s_block_ks<T, KS, SPLIT, SEG>(g, rows, cols, y, tq, td, blockIdx.x);
 }
 
 // The shared expert inside the routed experts' launches (no second stream): its gate|up as extra blocks of the router's
@@ -168,6 +244,8 @@ struct ShexpUp {               // gate|up: rows 2 * ffs over the hc read's q8_1 
     const block_q8_1* y = nullptr;
     const int8_t* tq = nullptr;
     const float* td = nullptr;
+    bool r2 = false;
+    int ks = 0;
 };
 struct ShexpDown {             // swiglu of gu ([T][2 * ffs]: gate, then up), as int8 per 32, then down (rows N) into w's out
     Q8Segs w;
@@ -175,8 +253,19 @@ struct ShexpDown {             // swiglu of gu ([T][2 * ffs]: gate, then up), as
     const float* gu = nullptr;
 };
 template <int T> __device__ __forceinline__ void shexp_up_block(const ShexpUp& s, int bx) {
-    if (s.tq) q8s_block<T, 1, true, false>(s.w, s.rows, s.cols, s.y, s.tq, s.td, bx);
-    else q8s_block<T, 1, false, false>(s.w, s.rows, s.cols, s.y, nullptr, nullptr, bx);
+    if (s.ks == 2) {
+        if (s.tq) q8s_block_ks<T, 2, true, false>(s.w, s.rows, s.cols, s.y, s.tq, s.td, bx);
+        else q8s_block_ks<T, 2, false, false>(s.w, s.rows, s.cols, s.y, nullptr, nullptr, bx);
+    } else if (s.ks == 4) {
+        if (s.tq) q8s_block_ks<T, 4, true, false>(s.w, s.rows, s.cols, s.y, s.tq, s.td, bx);
+        else q8s_block_ks<T, 4, false, false>(s.w, s.rows, s.cols, s.y, nullptr, nullptr, bx);
+    } else if (s.r2) {
+        if (s.tq) q8s_block<T, 2, true, false>(s.w, s.rows, s.cols, s.y, s.tq, s.td, bx);
+        else q8s_block<T, 2, false, false>(s.w, s.rows, s.cols, s.y, nullptr, nullptr, bx);
+    } else {
+        if (s.tq) q8s_block<T, 1, true, false>(s.w, s.rows, s.cols, s.y, s.tq, s.td, bx);
+        else q8s_block<T, 1, false, false>(s.w, s.rows, s.cols, s.y, nullptr, nullptr, bx);
+    }
 }
 // this block's share (q8s blocks bx0, bx0 + nbx, ...) of the down rows, after the swiglu made in shared memory as
 // k_swiglu_stacked makes its split twin

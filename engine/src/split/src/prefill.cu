@@ -1894,8 +1894,18 @@ void Engine::df2_prompt_tap(int slot, int pos_first, int row, int n, CardBuf& b,
         done += k;
     }
 }
+void Engine::df2_prompt_tap_rows(int slot, int pos_first, int row, int n, CardBuf& b, const float* mixed) {
+    Df2Lane& L = df2_lane_[(size_t) cur_];
+    constexpr int64_t rowf = (int64_t) df2::kTaps * df2::kNEmbd;
+    for (int done = 0; done < n;) {
+        const int pos = pos_first + done, at = pos % df2::kRing, k = std::min(n - done, df2::kRing - at);
+        df2::Bridge::tap_rows(mixed + (size_t) (row + done) * df2::kNEmbd, k, slot, L.ring + (size_t) at * rowf, rowf, b.st);
+        done += k;
+    }
+}
 #else
 void Engine::df2_prompt_tap(int, int, int, int, CardBuf&, const float*, const float*, const float*) {}
+void Engine::df2_prompt_tap_rows(int, int, int, int, CardBuf&, const float*) {}
 #endif
 
 void Engine::prefill_pass(const std::vector<PfChunk>& chunks, bool staging, bool& pass_in_flight, const std::function<void()>& between) {
@@ -2176,7 +2186,7 @@ void Engine::prefill_pass(const std::vector<PfChunk>& chunks, bool staging, bool
 #if FNX_DF2
         // DFlash2: layer l - 1's completed output (its FFN half's sum folded into R as the next read would) is the tap of the rows of the last kRing positions of
         // this read. Before this layer's reads fold the sum into R; in the split read (HCSPLIT) a card holds the sums of its own rows only and taps those
-        if (df2_ && l > 0 && df2_slot_[(size_t) (l - 1)] >= 0) {
+        if (df2_ && !df2_tap_block_ && l > 0 && df2_slot_[(size_t) (l - 1)] >= 0) {
             const int slot = df2_slot_[(size_t) (l - 1)];
             for (int j2 = 0; j2 < nk; ++j2) {
                 use(j2);
@@ -2228,6 +2238,12 @@ void Engine::prefill_pass(const std::vector<PfChunk>& chunks, bool staging, bool
                 if (!sa)
                     pf_hc_read(p, p.R, apply ? p.bo_f : nullptr, p.inj_f, L.hc_norm[0], L.hc_down[0], L.hc_up[0], L.hc_inj[0], eps, p.mixed,
                                p.inj_a, C, s);
+#if FNX_DF2
+                if (df2_ && df2_tap_block_ && c == 0 && df2_slot_[(size_t) l] >= 0) {
+                    const int lo = std::max(0, df2_seg_end_ - df2::kRing - pos0[(size_t) j]);
+                    if (lo < C) df2_prompt_tap_rows(df2_slot_[(size_t) l], pos0[(size_t) j] + lo, lo, C - lo, b, p.mixed);
+                }
+#endif
                 if (!is_attn(l)) {
                     const int nv = w.nv(), ch = w.conv_ch(), rs_qkvz = ch + nv * HS;
                     pf_dense_xh(p, L.qkvz.s, rs_qkvz, N, C, p.qkvz, rs_qkvz, s);   // xh: the hc read's f16 of mixed

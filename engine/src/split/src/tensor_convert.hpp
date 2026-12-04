@@ -10,6 +10,7 @@
 
 #include <cmath>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <stdexcept>
 #include <string>
@@ -242,17 +243,24 @@ inline void quantize_q8_0(const float* x, size_t n, uint8_t* dst) {
 // the type the engine reads a tensor of this name as (what UD-Q4_K_XL carries), or 0xFFFFFFFF for a tensor that is left alone
 inline uint32_t wanted_type(const std::string& name) {
     auto ends = [&](const char* s) { const size_t l = std::strlen(s); return name.size() >= l && name.compare(name.size() - l, l, s) == 0; };
-    static const char* q8[] = {".attn_gate.weight", ".attn_k.weight", ".attn_output.weight", ".attn_q.weight", ".attn_qkv.weight", ".attn_v.weight",
-                               ".ffn_gate_shexp.weight", ".ffn_up_shexp.weight", ".ffn_down_shexp.weight", ".hc_attn_down.weight",
-                               ".hc_attn_up.weight", ".hc_ffn_down.weight", ".hc_ffn_up.weight", ".ple_key.weight", ".ple_value.weight",
+    static const char* q8[] = {".attn_gate.weight", ".attn_k.weight", ".attn_output.weight", ".attn_q.weight", ".attn_qkv.weight",
+                               ".attn_qkv_gate.weight", ".attn_v.weight", ".ffn_gate_shexp.weight", ".ffn_up_shexp.weight",
+                               ".ffn_down_shexp.weight", ".hc_attn_down.weight", ".hc_attn_down_inject.weight", ".hc_attn_up.weight",
+                               ".hc_ffn_down.weight", ".hc_ffn_down_inject.weight", ".hc_ffn_up.weight", ".nextn.eh_proj.weight",
+                               ".nextn.hc_head_down.weight", ".nextn.hc_head_up.weight", ".ple_key.weight", ".ple_value.weight",
                                ".ssm_out.weight"};
     static const char* f32[] = {".ffn_gate_inp.weight", ".ffn_gate_inp_shexp.weight", ".hc_attn_inject.weight", ".hc_ffn_inject.weight",
-                                ".ssm_alpha.weight", ".ssm_beta.weight", ".ple_conv1d.weight"};
+                                ".ssm_alpha.weight", ".ssm_beta.weight", ".ssm_beta_alpha.weight", ".ple_conv1d.weight"};
     for (const char* s : q8)
         if (ends(s)) return T_Q8_0;
     for (const char* s : f32)
         if (ends(s)) return T_F32;
-    if (name == "output.weight" || name == "output_hc_down.weight" || name == "output_hc_up.weight" || name == "token_embd.weight") return T_Q8_0;
+    if (name == "output.weight") {
+        const char* q6k = std::getenv("FNX_LM_HEAD_Q6K");
+        if (q6k && q6k[0] == '1' && !q6k[1]) return 0xFFFFFFFFu;
+        return T_Q8_0;
+    }
+    if (name == "output_hc_down.weight" || name == "output_hc_up.weight" || name == "token_embd.weight") return T_Q8_0;
     return 0xFFFFFFFFu;
 }
 

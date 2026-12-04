@@ -27,7 +27,7 @@ constexpr int Q4K_GPL = N / 64 / Q4K_LPR;
 static_assert(N % (64 * Q4K_LPR) == 0, "groups per lane");
 
 // the lane's groups [I0, I1): their weights loaded together, then each token's dots in group order
-template <int I0, int I1>
+template <int I0, int I1, bool FAST_SUM = false>
 __device__ __forceinline__ void q4k_groups(const char* wrow, int lane8, int n, const block_q8_1* y, const int* ys, int y_stride,
                                            float* tmp) {
     constexpr int G = I1 - I0;
@@ -65,24 +65,31 @@ __device__ __forceinline__ void q4k_groups(const char* wrow, int lane8, int n, c
                 const int al = a0[w], ah = a1[w];
                 dl = __dp4a((int) (q & 0x0F0F0F0Fu), al, dl);
                 dh = __dp4a((int) ((q >> 4) & 0x0F0F0F0Fu), ah, dh);
-                sl = __dp4a(0x01010101, al, sl);
-                sh = __dp4a(0x01010101, ah, sh);
+                if constexpr (!FAST_SUM) {
+                    sl = __dp4a(0x01010101, al, sl);
+                    sh = __dp4a(0x01010101, ah, sh);
+                }
             }
-            const float d8l = __low2float(yb[0].ds), d8h = __low2float(yb[1].ds);
-            tmp[j] += d * (d8l * (sc0 * (float) dl) + d8h * (sc1 * (float) dh)) - dmin * (d8l * (m0 * (float) sl) + d8h * (m1 * (float) sh));
+            if constexpr (FAST_SUM) {
+                const float2 ds0 = __half22float2(yb[0].ds), ds1 = __half22float2(yb[1].ds);
+                tmp[j] += d * (ds0.x * (sc0 * (float) dl) + ds1.x * (sc1 * (float) dh)) - dmin * (m0 * ds0.y + m1 * ds1.y);
+            } else {
+                const float d8l = __low2float(yb[0].ds), d8h = __low2float(yb[1].ds);
+                tmp[j] += d * (d8l * (sc0 * (float) dl) + d8h * (sc1 * (float) dh)) - dmin * (d8l * (m0 * (float) sl) + d8h * (m1 * (float) sh));
+            }
         }
     }
 }
 
 // the lane's groups in two passes, the second's loads after the first's dots (a compiler barrier between): all five
 // held at once took the registers of 3 blocks an SM. Each token's sum takes the groups in the same order
-template <int TT>
+template <int TT, bool FAST_SUM = false>
 __device__ __forceinline__ void q4k_row(const char* wrow, int lane8, int n, const block_q8_1* y, const int* ys, int y_stride,
                                         float* tmp) {
     constexpr int SPLIT = (Q4K_GPL + 1) / 2;
-    q4k_groups<0, SPLIT>(wrow, lane8, n, y, ys, y_stride, tmp);
+    q4k_groups<0, SPLIT, FAST_SUM>(wrow, lane8, n, y, ys, y_stride, tmp);
     asm volatile("" ::: "memory");
-    q4k_groups<SPLIT, Q4K_GPL>(wrow, lane8, n, y, ys, y_stride, tmp);
+    q4k_groups<SPLIT, Q4K_GPL, FAST_SUM>(wrow, lane8, n, y, ys, y_stride, tmp);
 }
 
 // sd.rows: the launch's first sd_rows rows of blocks make the shared expert's swiglu and down, a q8s block or two each

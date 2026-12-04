@@ -106,6 +106,49 @@ __device__ __forceinline__ float q5k_dot16(const Q5KDot16& w, const block_q8_1* 
     return dm5f.x * sumf_d - dm5f.y * sumf_m;
 }
 
+struct Q6KDot16 {
+    int vi[2];
+    int sc[2];
+    float d;
+};
+
+__device__ __forceinline__ Q6KDot16 q6k_load16(const char* row, int kbx, int iqs) {
+    const block_q6_K* bq6_K = reinterpret_cast<const block_q6_K*>(row) + kbx;
+    const int scale_offset = (QI6_K / 4) * (iqs / (QI6_K / 2)) + (iqs % (QI6_K / 2)) / (QI6_K / 8);
+    const int vh_shift = 2 * ((iqs % (QI6_K / 2)) / (QI6_K / 4));
+    const int vl = get_int_b2(bq6_K->ql, iqs);
+    const int vh = get_int_b2(bq6_K->qh, (QI6_K / 4) * (iqs / (QI6_K / 2)) + iqs % (QI6_K / 4)) >> vh_shift;
+    const int8_t* scales = bq6_K->scales + scale_offset;
+    Q6KDot16 r;
+#pragma unroll
+    for (int i = 0; i < QR6_K; ++i) {
+        r.sc[i] = scales[4 * i];
+        const int vil = (vl >> (4 * i)) & 0x0F0F0F0F;
+        const int vih = ((vh >> (4 * i)) << 4) & 0x30303030;
+#if FNX_HIP
+        r.vi[i] = (int) (((uint32_t) (vil | vih) + 0x60606060u) ^ 0x80808080u);
+#else
+        r.vi[i] = qd_vsubss4((vil | vih), 0x20202020);
+#endif
+    }
+    r.d = __half2float(bq6_K->d);
+    return r;
+}
+
+__device__ __forceinline__ float q6k_dot16(const Q6KDot16& w, const block_q8_1* bq8_1, int iqs) {
+    const int bq8_offset = 2 * QR6_K * (iqs / (QI6_K / 2)) + (iqs % (QI6_K / 2)) / (QI6_K / 4);
+    const int q8_word = iqs % QI8_1;
+    float sumf = 0.0f;
+#pragma unroll
+    for (int i = 0; i < QR6_K; ++i) {
+        const block_q8_1* bx = bq8_1 + bq8_offset + 2 * i;
+        const int u = get_int_b4(bx->qs, q8_word);
+        const float d8 = __low2float(bx->ds);
+        sumf += d8 * (qd_dp4a(w.vi[i], u, 0) * w.sc[i]);
+    }
+    return w.d * sumf;
+}
+
 template <GgmlType TA, int G, int TT>
 __device__ __forceinline__ void moe_gu_hoist_rows(const char* wr, bool live, int ncols, int n, const block_q8_1* y,
                                                   const int* ys, int yb_stride, float* tmp) {

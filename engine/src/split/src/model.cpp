@@ -470,6 +470,32 @@ struct Up {
             std::memcpy(&h[i * t.ne[0]], row_of(t, rows[i], (size_t) t.ne[0] * 4), (size_t) t.ne[0] * 4);
         return put<float>(h.data(), h.size() * 4);
     }
+    // Q8_0/F32/BF16 rows [r0, r1) -> bf16
+    uint16_t* bf16_rows(const Tensor& t, int r0, int r1) {
+        if (r0 < 0 || r1 <= r0 || r1 > t.nrows())
+            throw std::runtime_error(t.name + ": bf16_rows [" + std::to_string(r0) + ", " + std::to_string(r1) + ") out of range");
+        const size_t cols = (size_t) t.ne[0], nrows = (size_t) (r1 - r0), n = cols * nrows;
+        const size_t rb = t.row_bytes();
+        const uint8_t* base = t.data + (size_t) r0 * rb;
+        std::vector<uint16_t> h(n);
+        if (t.type == T_F32) {
+            const float* f = (const float*) base;
+            for (size_t i = 0; i < n; ++i) h[i] = f32_to_bf16(f[i]);
+        } else if (t.type == T_Q8_0) {
+            for (size_t b = 0; b < n / 32; ++b) {
+                const uint8_t* blk = base + b * 34;
+                uint16_t dh;
+                std::memcpy(&dh, blk, 2);
+                const float d = f16_to_f32(dh);
+                for (int j = 0; j < 32; ++j) h[b * 32 + j] = f32_to_bf16(d * (float) (int8_t) blk[2 + j]);
+            }
+        } else if (t.type == T_BF16) {
+            std::memcpy(h.data(), base, n * 2);
+        } else {
+            throw std::runtime_error(t.name + ": bf16 conversion supports F32, Q8_0 and BF16");
+        }
+        return put<uint16_t>(h.data(), h.size() * 2);
+    }
     // Q8_0 -> bf16, the whole tensor; F32 -> bf16 likewise
     uint16_t* bf16(const Tensor& t) {
         const size_t n = (size_t) (t.ne[0] * t.ne[1] * t.ne[2] * t.ne[3]);
@@ -527,6 +553,25 @@ struct Up {
             const float dd = amax / 127.0f, id = dd > 0.f ? 1.0f / dd : 0.f;
             for (int j = 0; j < 32; ++j) q[b * 32 + j] = (int8_t) std::lround(x[j] * id);
             d[b] = f32_to_f16(dd);
+        }
+        Q8S s;
+        s.q = put<int8_t>(q.data(), q.size());
+        s.d = put<uint16_t>(d.data(), d.size() * 2);
+        return s;
+    }
+    // Q8_0 rows [r0, r1) as int8 values and f16 scales
+    Q8S q8split_rows(const Tensor& t, int r0, int r1) {
+        if (t.type != T_Q8_0) throw std::runtime_error(t.name + ": q8split_rows needs Q8_0");
+        if (r0 < 0 || r1 <= r0 || r1 > t.nrows())
+            throw std::runtime_error(t.name + ": q8split_rows [" + std::to_string(r0) + ", " + std::to_string(r1) + ") out of range");
+        const size_t n = (size_t) t.ne[0] * (size_t) (r1 - r0);
+        const uint8_t* base = t.data + (size_t) r0 * t.row_bytes();
+        std::vector<int8_t> q(n);
+        std::vector<uint16_t> d(n / 32);
+        for (size_t b = 0; b < n / 32; ++b) {
+            const uint8_t* blk = base + b * 34;
+            std::memcpy(&d[b], blk, 2);
+            std::memcpy(&q[b * 32], blk + 2, 32);
         }
         Q8S s;
         s.q = put<int8_t>(q.data(), q.size());
@@ -595,6 +640,32 @@ struct Up {
         return w;
     }
 #endif
+    // rows `rows` of a single F32 or Q8_0 tensor as f32 (for merged ssm_beta_alpha.weight)
+    float* f32_rows_mixed(const Tensor& t, const std::vector<int>& rows, size_t row_floats) {
+        const size_t n = (size_t) t.ne[0];
+        if (n != row_floats)
+            throw std::runtime_error(t.name + " is " + std::to_string(n) + " floats a row, not the " + std::to_string(row_floats) +
+                                     " its reader takes");
+        std::vector<float> h;
+        h.reserve(rows.size() * n);
+        for (int r : rows) {
+            if (t.type == T_F32) {
+                const float* row = (const float*) row_of(t, r, n * 4);
+                h.insert(h.end(), row, row + n);
+            } else if (t.type == T_Q8_0 && n % 32 == 0) {
+                const uint8_t* row = row_of(t, r, t.row_bytes());
+                for (size_t b = 0; b < n / 32; ++b) {
+                    uint16_t dh;
+                    std::memcpy(&dh, row + b * 34, 2);
+                    const float d = f16_to_f32(dh);
+                    for (int j = 0; j < 32; ++j) h.push_back(d * (float) (int8_t) row[b * 34 + 2 + j]);
+                }
+            } else {
+                throw std::runtime_error(t.name + " is neither F32 nor Q8_0");
+            }
+        }
+        return put<float>(h.data(), h.size() * 4);
+    }
     // rows `rows` of t1 then of t2 as f32 (F32 rows as they are, Q8_0 rows dequantized)
     float* f32_rows2(const Tensor& t1, const Tensor& t2, const std::vector<int>& rows, size_t row_floats) {
         std::vector<float> h;
@@ -711,13 +782,15 @@ struct Up {
     }
     // per expert: every row, input blocks [b0, b1) (down), expert-major
     DW expert_cols(const Tensor& t, int b0, int b1, size_t& stride, const char** host_of = nullptr) {
-        const TypeInfo ti = t.type == T_Q2_0 ? type_info(t.type) : block32(t);
-        if (t.type == T_Q2_0) {
-            // Callers count 32-value blocks; Q2_0 stores pairs of those blocks
-            // under one scale. Never split a packed block across cards.
-            if (b0 % 2 || b1 % 2) throw std::runtime_error(t.name + ": Q2_0 column slices need 64-value alignment");
-            b0 /= 2;
-            b1 /= 2;
+        const TypeInfo ti = type_info(t.type);
+        if (ti.block < 32 || ti.block % 32 != 0)
+            throw std::runtime_error(t.name + ": column slicing needs a multiple-of-32 block size, not " + std::to_string(ti.block));
+        const int mult = ti.block / 32;
+        if (mult > 1) {
+            if (b0 % mult || b1 % mult)
+                throw std::runtime_error(t.name + ": column slices need " + std::to_string(ti.block) + "-value alignment");
+            b0 /= mult;
+            b1 /= mult;
         }
         DW w;
         w.type = t.type;
@@ -851,6 +924,7 @@ void load_card(Stager& st, CardW& c, const std::vector<std::vector<char>>& resid
     Up up{c, store};
     up.static_host = static_host;
     auto L = [&](int l, const char* s) -> const Tensor& { return st.t(l, "blk." + std::to_string(l) + "." + s); };
+    auto Lopt = [&](int l, const char* s) -> const Tensor* { return st.find(l, "blk." + std::to_string(l) + "." + s); };
     // recurrent channel lists: q, k for this card's key heads; v for its value heads (s * NKH + k)
     std::vector<int> qch, kch, vch, vblocks;
     const std::vector<int>& vheads = c.vheads;
@@ -904,9 +978,16 @@ void load_card(Stager& st, CardW& c, const std::vector<std::vector<char>>& resid
         const char* hp[2] = {"hc_attn_", "hc_ffn_"};
         for (int h = 0; h < 2; ++h) {
             w.hc_norm[h] = up.f32(L(l, (std::string(hp[h]) + "norm.weight").c_str()), D);
-            w.hc_down[h] = up.q8split(L(l, (std::string(hp[h]) + "down.weight").c_str()));
+            if (const Tensor* di = Lopt(l, (std::string(hp[h]) + "down_inject.weight").c_str())) {
+                if (di->ne[0] != D || di->ne[1] != LR + HC)
+                    throw std::runtime_error("fnx: " + di->name + " shape mismatch");
+                w.hc_down[h] = up.q8split_rows(*di, 0, LR);
+                w.hc_inj[h] = up.bf16_rows(*di, LR, LR + HC);
+            } else {
+                w.hc_down[h] = up.q8split(L(l, (std::string(hp[h]) + "down.weight").c_str()));
+                w.hc_inj[h] = up.bf16(L(l, (std::string(hp[h]) + "inject.weight").c_str()));
+            }
             w.hc_up[h] = up.q8split(L(l, (std::string(hp[h]) + "up.weight").c_str()));
-            w.hc_inj[h] = up.bf16(L(l, (std::string(hp[h]) + "inject.weight").c_str()));
         }
         const Tensor& gi = L(l, "ffn_gate_inp.weight");
         const Tensor& gs = L(l, "ffn_gate_inp_shexp.weight");
@@ -916,8 +997,24 @@ void load_card(Stager& st, CardW& c, const std::vector<std::vector<char>>& resid
                                      " gate rows and 1 shared row k_router_route reads");
         w.router = up.f32_cat(gi, gs, N, &w.router_bf16);
         if (!is_attn(l)) {
-            w.qkvz = up.dense(up.rows2(L(l, "attn_qkv.weight"), conv_rows, L(l, "attn_gate.weight"), zrows));
-            w.ab = up.f32_rows2(L(l, "ssm_alpha.weight"), L(l, "ssm_beta.weight"), vheads, N);
+            if (const Tensor* qkvg = Lopt(l, "attn_qkv_gate.weight")) {
+                std::vector<int> qkvz_rows = conv_rows;
+                const int gate_off = (2 * NKH + NVH) * HS;
+                for (int r : zrows) qkvz_rows.push_back(gate_off + r);
+                w.qkvz = up.dense(up.rows(*qkvg, qkvz_rows));
+            } else {
+                w.qkvz = up.dense(up.rows2(L(l, "attn_qkv.weight"), conv_rows, L(l, "attn_gate.weight"), zrows));
+            }
+            if (const Tensor* ba = Lopt(l, "ssm_beta_alpha.weight")) {
+                // ssm_beta_alpha.weight stores [beta (0..NVH) | alpha (NVH..2*NVH)]; w.ab expects [alpha | beta]
+                std::vector<int> ab_rows;
+                ab_rows.reserve(2 * vheads.size());
+                for (int h : vheads) ab_rows.push_back(NVH + h);
+                for (int h : vheads) ab_rows.push_back(h);
+                w.ab = up.f32_rows_mixed(*ba, ab_rows, N);
+            } else {
+                w.ab = up.f32_rows2(L(l, "ssm_alpha.weight"), L(l, "ssm_beta.weight"), vheads, N);
+            }
             w.ssm_out = up.dense(up.cols(L(l, "ssm_out.weight"), vblocks));
             w.conv = up.f32_rows(L(l, "ssm_conv1d.weight"), conv_rows, 4);
             std::vector<float> a, dt;
@@ -1215,6 +1312,90 @@ void load_mtp_card(const Model& m, const MtpFiles& f, const CardW& c, const std:
         if (!d->s.q) throw std::runtime_error("mtp: a projection is not Q8_0");
 }
 
+// Built-in GGUF nextn (MTP) layer loader (blk.NL.*), used when --mtp nextn is passed (e.g. Qwen4-35B-A3B GGUF).
+void load_mtp_card_gguf(const Model& m, const CardW& c, const std::vector<int>& vocab, MtpCard& mc) {
+    const long long q4_head = env_int("FNX_MTP_HEAD_Q4", 0);
+    if (q4_head != 0 && q4_head != 1) throw std::runtime_error("FNX_MTP_HEAD_Q4: expected 0 or 1");
+    ck(cudaSetDevice(c.dev), "cudaSetDevice");
+    CardW sink;
+    sink.dev = c.dev;
+    mc.dev = c.dev;
+    Up up{sink, nullptr, &mc.allocs};
+    const std::string pfx = "blk." + std::to_string(NL) + ".";
+    auto T = [&](const char* s) -> const Tensor& { return m.g.t(pfx + s); };
+    auto Topt = [&](const char* s) -> const Tensor* { return m.g.find(pfx + s); };
+    std::vector<int> qrows, kvrows, woblocks;
+    for (int h = c.q0; h < c.q0 + c.nq; ++h) {
+        for (int i = 0; i < 2 * HD; ++i) qrows.push_back(h * 2 * HD + i);
+        for (int b = 0; b < HD / 32; ++b) woblocks.push_back(h * HD / 32 + b);
+    }
+    for (int h = c.kv0; h < c.kv0 + c.nkv; ++h)
+        for (int i = 0; i < HD; ++i) kvrows.push_back(h * HD + i);
+    std::vector<int> qrows_all, kvrows_all;
+    for (int i = 0; i < NQH * 2 * HD; ++i) qrows_all.push_back(i);
+    for (int i = 0; i < NKVH * HD; ++i) kvrows_all.push_back(i);
+    if (attn_head_split()) qrows_all = qrows, kvrows_all = kvrows;
+    LayerW& w = mc.L;
+    const char* hp[2] = {"hc_attn_", "hc_ffn_"};
+    for (int h = 0; h < 2; ++h) {
+        w.hc_norm[h] = up.f32(T((std::string(hp[h]) + "norm.weight").c_str()), D);
+        if (const Tensor* di = Topt((std::string(hp[h]) + "down_inject.weight").c_str())) {
+            if (di->ne[0] != D || di->ne[1] != LR + HC)
+                throw std::runtime_error("mtp nextn: " + di->name + " shape mismatch");
+            w.hc_down[h] = up.q8split_rows(*di, 0, LR);
+            w.hc_inj[h] = up.bf16_rows(*di, LR, LR + HC);
+        } else {
+            w.hc_down[h] = up.q8split(T((std::string(hp[h]) + "down.weight").c_str()));
+            w.hc_inj[h] = up.bf16(T((std::string(hp[h]) + "inject.weight").c_str()));
+        }
+        w.hc_up[h] = up.q8split(T((std::string(hp[h]) + "up.weight").c_str()));
+    }
+    const Tensor& gi = T("ffn_gate_inp.weight");
+    const Tensor& gs = T("ffn_gate_inp_shexp.weight");
+    if (gi.ne[1] != NEXP || gs.ne[1] != 1)
+        throw std::runtime_error("mtp nextn: router shape mismatch");
+    w.router = up.f32_cat(gi, gs, N, &w.router_bf16);
+    w.wq = up.dense(up.rows(T("attn_q.weight"), qrows_all));
+    w.wk = up.dense(up.rows(T("attn_k.weight"), kvrows_all));
+    w.wv = up.dense(up.rows(T("attn_v.weight"), kvrows_all));
+    w.wo = up.dense(up.cols(T("attn_output.weight"), woblocks));
+    w.q_norm = up.f32(T("attn_q_norm.weight"), HD);
+    w.k_norm = up.f32(T("attn_k_norm.weight"), HD);
+    w.idx_wq = up.bf16(T("indexer.q_proj.weight"));
+    w.idx_wk = up.bf16(T("indexer.k_proj.weight"));
+    w.idx_qn = up.f32(T("indexer.q_norm.weight"), QSA_KEY);
+    w.idx_kn = up.f32(T("indexer.k_norm.weight"), QSA_KEY);
+    w.gu_e = up.expert_rows2(T("ffn_gate_exps.weight"), T("ffn_up_exps.weight"), c.ff0, c.ff1, w.gu_e_stride);
+    w.down_e = up.expert_cols(T("ffn_down_exps.weight"), c.ff0 / 32, c.ff1 / 32, w.down_e_stride);
+    w.sh_gu = up.dense(up.rows2(T("ffn_gate_shexp.weight"), range(c.ff0, c.ff1), T("ffn_up_shexp.weight"), range(c.ff0, c.ff1)));
+    w.sh_down = up.dense(up.cols(T("ffn_down_shexp.weight"), range(c.ff0 / 32, c.ff1 / 32)));
+    const Tensor& eh = T("nextn.eh_proj.weight");
+    if (eh.ne[0] != 2 * N || eh.ne[1] != N)
+        throw std::runtime_error("mtp nextn: eh_proj shape mismatch");
+    mc.fc_emb = up.dense(up.cols(eh, range(0, N / 32)));
+    mc.fc_hid = up.dense(up.cols(eh, range(N / 32, 2 * N / 32)));
+    mc.norm_emb = up.f32(T("nextn.enorm.weight"), N);
+    mc.norm_hid = up.f32(T("nextn.hnorm.weight"), D);
+    mc.mix_norm = up.f32(T("nextn.hc_head_norm.weight"), D);
+    mc.mix_down = up.q8split(T("nextn.hc_head_down.weight"));
+    mc.mix_up = up.q8split(T("nextn.hc_head_up.weight"));
+    std::vector<int> rows(vocab.begin() + mc.dv0, vocab.begin() + mc.dv1);
+    if (q4_head) {
+        const Tensor& source = *m.g.find("output.weight");
+        const std::vector<uint8_t> packed = mtp_head_q4_rows(source, rows);
+        mc.head.type = T_Q4_0;
+        mc.head.n_in = (int) source.ne[0];
+        mc.head.n_out = (int) rows.size();
+        mc.head.row_bytes = (size_t) mc.head.n_in / 32 * 18;
+        mc.head.p = up.put<uint8_t>(packed.data(), packed.size());
+    } else {
+        mc.head = up.dense(up.rows(*m.g.find("output.weight"), rows));
+        if (!mc.head.s.q) throw std::runtime_error("mtp nextn: output.weight is not Q8_0");
+    }
+    for (const DW* d : {&w.wq, &w.wk, &w.wv, &w.wo, &w.sh_gu, &w.sh_down, &mc.fc_emb, &mc.fc_hid})
+        if (!d->s.q) throw std::runtime_error("mtp nextn: a projection is not Q8_0");
+}
+
 }  // namespace
 
 #if FNX_27B
@@ -1277,8 +1458,10 @@ Mtp::Mtp(const Model& m, const std::string& dir, const std::string& vocab_file) 
 }
 #else
 Mtp::Mtp(const Model& m, const std::string& dir, const std::string& vocab_file) {
+    const bool builtin_nextn = (dir == "nextn");
     {
-        const std::string vf = vocab_file.empty() ? dir + "/draft_vocab.bin" : vocab_file;
+        const std::string vf = !vocab_file.empty() ? vocab_file
+                                                   : (builtin_nextn ? std::string(FNX_DIR) + "/data/draft_vocab_en.bin" : dir + "/draft_vocab.bin");
         std::FILE* f = std::fopen(vf.c_str(), "rb");
         if (!f) throw std::runtime_error("mtp: cannot open " + vf);
 #ifdef _WIN32
@@ -1303,10 +1486,6 @@ Mtp::Mtp(const Model& m, const std::string& dir, const std::string& vocab_file) 
         for (int id2 : vocab)
             if (id2 < 0 || id2 >= m.vocab) throw std::runtime_error("mtp: " + vf + " holds a token outside the vocabulary");
     }
-    const MtpFiles files(dir);
-    expert_gu_type = files.gu_type;
-    expert_d_type = files.d_type;
-    native_experts = files.native_experts;
     cards.resize(NCARD);
     const int step = ((int) vocab.size() + NCARD - 1) / NCARD;
     for (int c = 0; c < NCARD; ++c) {
@@ -1315,10 +1494,27 @@ Mtp::Mtp(const Model& m, const std::string& dir, const std::string& vocab_file) 
     }
     std::vector<std::thread> th;
     std::vector<std::string> errs(NCARD);
-    for (int c = 0; c < NCARD; ++c)
-        th.emplace_back([&, c] {
-            try { load_mtp_card(m, files, m.cards[c], vocab, cards[c]); } catch (const std::exception& e) { errs[c] = e.what(); }
-        });
+    if (builtin_nextn) {
+        const std::string pfx = "blk." + std::to_string(NL) + ".";
+        expert_gu_type = m.g.t(pfx + "ffn_gate_exps.weight").type;
+        expert_d_type = m.g.t(pfx + "ffn_down_exps.weight").type;
+        native_experts = true;
+        for (int c = 0; c < NCARD; ++c)
+            th.emplace_back([&, c] {
+                try { load_mtp_card_gguf(m, m.cards[c], vocab, cards[c]); } catch (const std::exception& e) { errs[c] = e.what(); }
+            });
+    } else {
+        const MtpFiles files(dir);
+        expert_gu_type = files.gu_type;
+        expert_d_type = files.d_type;
+        native_experts = files.native_experts;
+        for (int c = 0; c < NCARD; ++c)
+            th.emplace_back([&, c] {
+                try { load_mtp_card(m, files, m.cards[c], vocab, cards[c]); } catch (const std::exception& e) { errs[c] = e.what(); }
+            });
+        for (auto& t : th) t.join();
+        th.clear();
+    }
     for (auto& t : th) t.join();
     for (int c = 0; c < NCARD; ++c)
         if (!errs[c].empty()) {
@@ -1334,7 +1530,7 @@ Mtp::~Mtp() { free_mtp_cards(cards); }
 // the cards (the app's rule, strata_control/split_engine.py, refuses it earlier; this is the same check for a start that skipped the rule). The
 // server then starts the normal layer split. Q2_0 is accepted only for the optional packed down path.
 static void check_supported(const Gguf& g) {
-    const uint32_t ok[] = {T_IQ2_XXS, T_Q5_0, T_Q4_K, T_Q5_K, T_Q5_1, T_Q8_0, T_Q4_0, T_IQ4_NL, T_IQ4_XS, T_IQ3_S, T_IQ3_XXS, T_IQ2_S};
+    const uint32_t ok[] = {T_IQ2_XXS, T_Q5_0, T_Q4_K, T_Q5_K, T_Q6_K, T_Q5_1, T_Q8_0, T_Q4_0, T_IQ4_NL, T_IQ4_XS, T_IQ3_S, T_IQ3_XXS, T_IQ2_S};
     for (const auto& kv : g.tensors()) {
         const std::string& n = kv.first;
         if (n.find("_exps.weight") == std::string::npos || n.find("shexp") != std::string::npos) continue;
@@ -1400,7 +1596,9 @@ Model::Model(const std::string& path, Load how, Store* store, const std::string*
         throw std::runtime_error("27b: this GGUF's geometry is not Qwen3.8-27B's");
 #else
     const std::string p = "qwen4exp.";
-    if (g.i(p + "block_count") != NL || g.i(p + "embedding_length") != N || g.i(p + "expert_count") != NEXP ||
+    const int64_t nextn_layers = g.has(p + "nextn_predict_layers") ? g.i(p + "nextn_predict_layers") : 0;
+    const int64_t block_count = g.i(p + "block_count");
+    if ((block_count != NL && block_count != NL + nextn_layers) || g.i(p + "embedding_length") != N || g.i(p + "expert_count") != NEXP ||
         g.i(p + "ssm.group_count") != NKH || g.i(p + "ssm.time_step_rank") != NVH || g.i(p + "attention.head_count") != NQH ||
         g.i(p + "attention.head_count_kv") != NKVH || g.i(p + "hyper_connection.count") != HC ||
         g.i(p + "hyper_connection.low_rank") != LR || g.i(p + "expert_feed_forward_length") != FF ||
@@ -1612,6 +1810,9 @@ Model::Model(const std::string& path, Load how, Store* store, const std::string*
         // tensors now have their own device or pinned expert-bank copies.
         std::set<std::string> keep{tok_embd->name, "output.weight"};
         if (ple_table) keep.insert(ple_table->name);
+        const std::string mtp_pfx = "blk." + std::to_string(NL) + ".";
+        for (const auto& kv : g.tensors())
+            if (kv.first.compare(0, mtp_pfx.size(), mtp_pfx) == 0) keep.insert(kv.first);
         const size_t released = g.release_owned_except(keep);
         std::fprintf(stderr, "fnx: released %zu MiB of copied GGUF conversion buffers\n", released >> 20);
     }
@@ -1653,14 +1854,21 @@ void Model::choose_residency() {
     const char* arena_s = std::getenv("FNX_ARENA");
     if (arena_s && std::strcmp(arena_s, "0") && std::strcmp(arena_s, "1"))
         throw std::runtime_error(std::string("fnx: FNX_ARENA: 0 or 1, not '") + arena_s + "'");
+#if FNX_QWEN4_35B
+    // Qwen4-35B-A3B fits wholly in 2x 24 GB VRAM (e.g. dual RX 7900 XTX); default to all experts in VRAM.
+    arena = arena_s && !std::strcmp(arena_s, "1");
+    const bool cache = (ram_s && std::strcmp(ram_s, "off") != 0) || arena;
+    double ram_gib = 0.0;
+#else
     arena = !arena_s || !std::strcmp(arena_s, "1");
+    const bool cache = !(ram_s && !std::strcmp(ram_s, "off"));
+    double ram_gib = 3.0;
+#endif
     if (env_int("FNX_STATIC_EXPERTS", 0) == 1) {
         if (arena_s && !std::strcmp(arena_s, "1"))
             throw std::runtime_error("FNX_STATIC_EXPERTS=1 conflicts with FNX_ARENA=1");
         arena = false;
     }
-    const bool cache = !(ram_s && !std::strcmp(ram_s, "off"));
-    double ram_gib = 3.0;
     if (ram_s && cache) {
         char* end = nullptr;
         ram_gib = std::strtod(ram_s, &end);
@@ -1676,9 +1884,18 @@ void Model::choose_residency() {
         std::vector<unsigned> cnt((size_t) 2 * NL * NEXP);
         {
             std::FILE* f = std::fopen(prof, "rb");
-            if (!f || std::fread(cnt.data(), sizeof(unsigned), cnt.size(), f) != cnt.size() || std::fgetc(f) != EOF)
+            const bool ok = f && std::fread(cnt.data(), sizeof(unsigned), cnt.size(), f) == cnt.size() && std::fgetc(f) == EOF;
+            if (f) std::fclose(f);
+            if (!ok) {
+#if FNX_QWEN4_35B
+                if (prof_s)
+                    throw std::runtime_error(std::string("fnx: FNX_EXPERT_PROFILE ") + prof + ": not " + std::to_string(cnt.size()) + " tallies");
+                std::fill(cnt.begin(), cnt.end(), 1u);
+                std::fprintf(stderr, "fnx: no Qwen4-35B expert route profile at %s; using uniform expert scores\n", prof);
+#else
                 throw std::runtime_error(std::string("fnx: FNX_EXPERT_PROFILE ") + prof + ": not " + std::to_string(cnt.size()) + " tallies");
-            std::fclose(f);
+#endif
+            }
         }
         // decode and prompt picks weighted equally (each kind's share of its total), per byte; the coldest go to RAM
         double td = 0, tp = 0;
@@ -1792,7 +2009,7 @@ void card_fields(CardW& c, F f) {
 #if !FNX_27B   // the 27B has no holder (plain loads only)
 // ExpertCache is rebuilt by placement, after load_card; its optional static-cache
 // ages and per-layer miss bitmap are allocated by the engine and add no holder-image weight fields.
-static_assert(sizeof(CardW) == 920, "CardW changed: put what load_card stores in card_fields, then update this size");
+static_assert(sizeof(CardW) == (FNX_QWEN4_35B ? 888 : 920), "CardW changed: put what load_card stores in card_fields, then update this size");
 #endif
 // every address load_card stores, in a card and in a layer: a worker moves them to where it mapped the holder's memory
 template <typename F>

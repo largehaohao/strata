@@ -59,8 +59,7 @@ bool hcs_down(Engine::Pf& p, const Q8S& w, int rows, cudaStream_t stream) {
     hcs_tick<<<1, 1, 0, stream>>>(own.generation);
     static const bool direct_q8 = env_flag("FNX_PF_HC_DOWN_Q8");
     if (direct_q8) {
-        static_assert(D == 10240 && LR == 320, "HC-down shard geometry");
-        if (!strata_pf_hcdown_q8_f16(input, w.q, w.d, down, count, stream))
+        if (!strata_pf_hcdown_q8_f16_nk(input, w.q, w.d, down, count, LR, D, stream))
             throw std::runtime_error("HC split Q8 GEMM rejected");
     } else {
         k_q8s_f16<<<grid_for((size_t)LR * D), 256, 0, stream>>>(w.q, w.d, (size_t)LR * D, p.wh);

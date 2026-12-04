@@ -895,11 +895,12 @@ __global__ void __launch_bounds__(256) kernel_hcup_mix(const _Float16* __restric
 // The native gr_upmix tile, adapted to split's FP16 images and mixer order.
 // Each lane owns all four streams of its output, so the epilogue stays in
 // registers. The 64 complete weight rows are staged once; one barrier.
+template<int WIDTH = 2560, int RANK = 320>
 __global__ void __launch_bounds__(512) kernel_hcup_register(const _Float16* __restrict__ X,
     const _Float16* __restrict__ W, float* __restrict__ Y, uint16_t* __restrict__ Yh,
     const float* __restrict__ R, const float* __restrict__ norm, const float* __restrict__ rms, int M) {
 #if defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || defined(__gfx1150__) || defined(__gfx1151__)
-    constexpr int WIDTH = 2560, RANK = 320, COLS = 16, ROWS = 256, LD = RANK + 8;
+    constexpr int COLS = 16, ROWS = 256, LD = RANK + 8;
     __shared__ __align__(16) _Float16 weights[4 * COLS][LD];
     const int tid = threadIdx.x, lane = tid & 31, wave = tid >> 5, col = lane & 15, half = lane >> 4;
     const int t0 = blockIdx.y * ROWS + wave * 16, d0 = blockIdx.x * COLS;
@@ -939,12 +940,13 @@ __global__ void __launch_bounds__(512) kernel_hcup_register(const _Float16* __re
 
 // Q8 weights enter the same register-mixer tile without a full FP16 image.
 // Keep the original 20 ascending WMMA steps and four-stream epilogue order.
+template<int WIDTH = 2560, int RANK = 320>
 __global__ void __launch_bounds__(512) kernel_hcup_q8_register(const _Float16* __restrict__ X,
     const int8_t* __restrict__ Q, const uint16_t* __restrict__ scales,
     float* __restrict__ Y, uint16_t* __restrict__ Yh,
     const float* __restrict__ R, const float* __restrict__ norm, const float* __restrict__ rms, int M) {
 #if defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || defined(__gfx1150__) || defined(__gfx1151__)
-    constexpr int WIDTH = 2560, RANK = 320, COLS = 16, ROWS = 256, LD = RANK + 8;
+    constexpr int COLS = 16, ROWS = 256, LD = RANK + 8;
     __shared__ __align__(16) _Float16 weights[4 * COLS][LD];
     const int tid = threadIdx.x, lane = tid & 31, wave = tid >> 5, col = lane & 15, half = lane >> 4;
     const int t0 = blockIdx.y * ROWS + wave * 16, d0 = blockIdx.x * COLS;
@@ -1249,18 +1251,18 @@ __global__ void __launch_bounds__(HX_NT) kernel_hcd_exact(const uint16_t* __rest
 }
 // Q8 HC up / shared down for medium incremental chunks. Weight expansion
 // rounds to FP16 before the same twenty ascending WMMA steps as the wide path.
-template<int TileRows>
+template<int TileRows, int K = 320>
 __global__ void __launch_bounds__(128) kernel_q8_k320(const _Float16* x, const int8_t* q,
         const uint16_t* scales, float* y, int rows, int ldy) {
     const int lane = threadIdx.x & 31, wave = threadIdx.x >> 5;
     const int m0 = blockIdx.y * TileRows, n = blockIdx.x * 64 + wave * 16 + (lane & 15);
     f8 acc[TileRows / 16]{};
-    for (int k = 0; k < 320; k += 16) {
-        const h16 weight = gsu_weight_fragment<true, true>(q, scales, (size_t) n * 320 + k);
+    for (int k = 0; k < K; k += 16) {
+        const h16 weight = gsu_weight_fragment<true, true>(q, scales, (size_t) n * K + k);
 #pragma unroll
         for (int i = 0; i < TileRows / 16; ++i) {
             const int m = min(m0 + i * 16 + (lane & 15), rows - 1);
-            const h16 input = frag(x + (size_t) m * 320 + k);
+            const h16 input = frag(x + (size_t) m * K + k);
             acc[i] = WmmaTraits<_Float16>::mma(input, weight, acc[i]);
         }
     }
@@ -1276,14 +1278,22 @@ __global__ void __launch_bounds__(128) kernel_q8_k320(const _Float16* x, const i
 
 bool strata_pf_q8_k320_f16(const uint16_t* x, const int8_t* q, const uint16_t* scales, float* y,
                            int rows, int n, int k, int ldy, void* stream) {
-    if (!x || !q || !scales || !y || k != 320 || rows < 64 || rows > 256 ||
-        (n != 2560 && n != 10240) || ldy < n ||
+    const bool shape_320 = (k == 320 && (n == 2560 || n == 10240));
+    const bool shape_256 = (k == 256 && (n == 2048 || n == 8192));
+    if (!x || !q || !scales || !y || (!shape_320 && !shape_256) || rows < 64 || rows > 256 || ldy < n ||
         ((reinterpret_cast<uintptr_t>(x) | reinterpret_cast<uintptr_t>(q)) & 15) || !strata_wmma_gfx11_device()) return false;
     auto st = static_cast<hipStream_t>(stream);
-    if (rows <= 96) pfg::kernel_q8_k320<32><<<dim3(n / 64, (rows + 31) / 32), 128, 0, st>>>(
-        (const _Float16*) x, q, scales, y, rows, ldy);
-    else pfg::kernel_q8_k320<64><<<dim3(n / 64, (rows + 63) / 64), 128, 0, st>>>(
-        (const _Float16*) x, q, scales, y, rows, ldy);
+    if (shape_256) {
+        if (rows <= 96) pfg::kernel_q8_k320<32, 256><<<dim3(n / 64, (rows + 31) / 32), 128, 0, st>>>(
+            (const _Float16*) x, q, scales, y, rows, ldy);
+        else pfg::kernel_q8_k320<64, 256><<<dim3(n / 64, (rows + 63) / 64), 128, 0, st>>>(
+            (const _Float16*) x, q, scales, y, rows, ldy);
+    } else {
+        if (rows <= 96) pfg::kernel_q8_k320<32, 320><<<dim3(n / 64, (rows + 31) / 32), 128, 0, st>>>(
+            (const _Float16*) x, q, scales, y, rows, ldy);
+        else pfg::kernel_q8_k320<64, 320><<<dim3(n / 64, (rows + 63) / 64), 128, 0, st>>>(
+            (const _Float16*) x, q, scales, y, rows, ldy);
+    }
     return hipGetLastError() == hipSuccess;
 }
 
@@ -1318,24 +1328,38 @@ bool strata_pf_gemm_f16(const uint16_t* X, const uint16_t* W, float* Y, int64_t 
 bool strata_pf_hcup_q8_f16(const uint16_t* X, const int8_t* Q, const uint16_t* scales,
                            const float* R, const float* norm, const float* rms, float* Y, uint16_t* Yh,
                            int64_t T, int64_t N, int64_t K, void* stream) {
+    const bool shape_320 = (N == 10240 && K == 320);
+    const bool shape_256 = (N == 8192 && K == 256);
     if (!X || !Q || !scales || !R || !norm || !rms || !Y || !Yh || T < 64 || T > (1LL << 28) ||
-        N != 10240 || K != 320 || ((reinterpret_cast<uintptr_t>(X) | reinterpret_cast<uintptr_t>(Q)) & 15))
+        (!shape_320 && !shape_256) || ((reinterpret_cast<uintptr_t>(X) | reinterpret_cast<uintptr_t>(Q)) & 15))
         return false;
     if (!strata_wmma_gfx11_device()) return false;
-    pfg::kernel_hcup_q8_register<<<dim3(2560 / 16, (T + 255) / 256), 512, 0, static_cast<hipStream_t>(stream)>>>(
-        (const _Float16*) X, Q, scales, Y, Yh, R, norm, rms, (int) T);
+    if (shape_256) {
+        pfg::kernel_hcup_q8_register<2048, 256><<<dim3(2048 / 16, (T + 255) / 256), 512, 0, static_cast<hipStream_t>(stream)>>>(
+            (const _Float16*) X, Q, scales, Y, Yh, R, norm, rms, (int) T);
+    } else {
+        pfg::kernel_hcup_q8_register<2560, 320><<<dim3(2560 / 16, (T + 255) / 256), 512, 0, static_cast<hipStream_t>(stream)>>>(
+            (const _Float16*) X, Q, scales, Y, Yh, R, norm, rms, (int) T);
+    }
     return hipGetLastError() == hipSuccess;
 }
 
 bool strata_pf_hcup_mix_f16(const uint16_t* X, const uint16_t* W, const float* R, const float* norm, const float* rms,
                             float* Y, uint16_t* Yh, int64_t T, int64_t N, int64_t K, void* stream) {
-    if (!X || !W || !R || !norm || !rms || !Y || !Yh || T < 64 || T > (1LL << 30) || N != 10240 || K != 320)
+    const bool shape_320 = (N == 10240 && K == 320);
+    const bool shape_256 = (N == 8192 && K == 256);
+    if (!X || !W || !R || !norm || !rms || !Y || !Yh || T < 64 || T > (1LL << 30) || (!shape_320 && !shape_256))
         return false;
     if (!strata_wmma_gfx11_device()) return false;
     static const bool registers = [] { const char* v = std::getenv("STRATA_PF_HC_UP_REGISTER"); return v && v[0] == '1'; }();
     if (registers) {
-        pfg::kernel_hcup_register<<<dim3(2560 / 16, (T + 255) / 256), 512, 0, static_cast<hipStream_t>(stream)>>>(
-            (const _Float16*) X, (const _Float16*) W, Y, Yh, R, norm, rms, (int) T);
+        if (shape_256) {
+            pfg::kernel_hcup_register<2048, 256><<<dim3(2048 / 16, (T + 255) / 256), 512, 0, static_cast<hipStream_t>(stream)>>>(
+                (const _Float16*) X, (const _Float16*) W, Y, Yh, R, norm, rms, (int) T);
+        } else {
+            pfg::kernel_hcup_register<2560, 320><<<dim3(2560 / 16, (T + 255) / 256), 512, 0, static_cast<hipStream_t>(stream)>>>(
+                (const _Float16*) X, (const _Float16*) W, Y, Yh, R, norm, rms, (int) T);
+        }
         return hipGetLastError() == hipSuccess;
     }
     const unsigned grid = (unsigned)(((T + pfg::BM - 1) / pfg::BM) * (N / 4 / 64));
@@ -1385,7 +1409,9 @@ static bool launch_gsu3(const uint16_t* x, const uint16_t* w, float* y, int rows
 }
 
 bool strata_pf_hcdown_gsu3_f16(const uint16_t* x, const uint16_t* w, float* y, int rows, int n, int k, int ldy, void* stream) {
-    return n == 320 && k == 10240 && launch_gsu3<10240, 15>(x, w, y, rows, n, ldy, stream);
+    if (n == 320 && k == 10240) return launch_gsu3<10240, 15>(x, w, y, rows, n, ldy, stream);
+    if (n == 256 && k == 8192) return launch_gsu3<8192, 15>(x, w, y, rows, n, ldy, stream);
+    return false;
 }
 
 template <int K, int Mask>
@@ -1397,7 +1423,7 @@ static bool q8_gsu_selected(const uint16_t* x, const int8_t* q, const uint16_t* 
     }();
     auto st = static_cast<hipStream_t>(stream);
     // Pair rows in measured shapes with enough blocks for the card.
-    const bool pair_rows = mode == 2 && (n >= 2048 || (K == 10240 && rows >= 32));
+    const bool pair_rows = mode == 2 && (n >= 2048 || ((K == 10240 || K == 8192) && rows >= 32));
     if (pair_rows)
         pfg::kernel_gsu3_rowpair<K, Mask><<<dim3(n / 8, (rows + 7) / 8), 96, 0, st>>>(
             (const _Float16*) x, q, y, rows, ldy, d, first_column);
@@ -1418,8 +1444,12 @@ bool strata_pf_q8_gsu3_f16(const uint16_t* x, const int8_t* q, const uint16_t* d
         ((reinterpret_cast<uintptr_t>(x) | reinterpret_cast<uintptr_t>(q)) & 15) || !strata_wmma_gfx11_device()) return false;
     if (k == 10240 && reference_n == 320)
         return q8_gsu_selected<10240, 15>(x, q, d, y, rows, n, ldy, first_column, stream);
+    if (k == 8192 && reference_n == 256)
+        return q8_gsu_selected<8192, 15>(x, q, d, y, rows, n, ldy, first_column, stream);
     if (k == 2560 && (reference_n == 512 || reference_n == 640 || reference_n == 1664 || reference_n == 5760 || reference_n == 6528))
         return q8_gsu_selected<2560, 3>(x, q, d, y, rows, n, ldy, first_column, stream);
+    if (k == 2048 && (reference_n == 256 || reference_n == 512 || reference_n == 2048 || reference_n == 4096 || reference_n == 6144 || reference_n == 8192))
+        return q8_gsu_selected<2048, 3>(x, q, d, y, rows, n, ldy, first_column, stream);
     if (k == 3072 && reference_n == 2560)
         return q8_gsu_selected<3072, 7>(x, q, d, y, rows, n, ldy, first_column, stream);
     return false;
@@ -1428,17 +1458,23 @@ bool strata_pf_q8_gsu3_f16(const uint16_t* x, const int8_t* q, const uint16_t* d
 bool strata_pf_wide_gsu3_f16(const uint16_t* x, const uint16_t* w, float* y, int rows, int n, int k, int ldy, void* stream) {
     if (k == 2560 && (n == 512 || n == 640 || n == 1664 || n == 5760 || n == 6528))
         return launch_gsu3<2560, 3>(x, w, y, rows, n, ldy, stream);
+    if (k == 2048 && (n == 256 || n == 512 || n == 2048 || n == 4096 || n == 6144 || n == 8192))
+        return launch_gsu3<2048, 3>(x, w, y, rows, n, ldy, stream);
     if (k == 3072 && n == 2560) return launch_gsu3<3072, 7>(x, w, y, rows, n, ldy, stream);
     return false;
 }
 
-bool strata_pf_hcdown_q8_f16(const uint16_t* x, const int8_t* q, const uint16_t* scales, float* y, int rows, void* stream) {
-    if (!x || !q || !scales || !y || rows < 64 || rows > 4096 || !strata_wmma_gfx11_device()) return false;
-    constexpr int K = 10240, N = 320;
-    const unsigned grid = ((rows + pfg::BM - 1) / pfg::BM) * ((N + 127) / 128);
+bool strata_pf_hcdown_q8_f16_nk(const uint16_t* x, const int8_t* q, const uint16_t* scales, float* y, int rows, int n, int k, void* stream) {
+    if (!x || !q || !scales || !y || rows < 64 || rows > 4096 || n < 1 || n >= 512 || k < 64 || k % 64 != 0 ||
+        !strata_wmma_gfx11_device()) return false;
+    const unsigned grid = ((rows + pfg::BM - 1) / pfg::BM) * ((n + 127) / 128);
     pfg::kernel_narrow_bk64<true><<<grid, 256, 0, static_cast<hipStream_t>(stream)>>>(
-        (const _Float16*)x, K, q, K, y, rows, N, K, N, scales);
+        (const _Float16*)x, k, q, k, y, rows, n, k, n, scales);
     return hipGetLastError() == hipSuccess;
+}
+
+bool strata_pf_hcdown_q8_f16(const uint16_t* x, const int8_t* q, const uint16_t* scales, float* y, int rows, void* stream) {
+    return strata_pf_hcdown_q8_f16_nk(x, q, scales, y, rows, 320, 10240, stream);
 }
 
 bool strata_pf_gemm_narrow_f16_ld(const uint16_t* X, int64_t ldx, const uint16_t* W, int64_t ldw, float* Y,
@@ -1534,6 +1570,7 @@ bool strata_pf_hcup_mix_f16(const uint16_t*, const uint16_t*, const float*, cons
     return false;
 }
 bool strata_pf_hcdown_q8_f16(const uint16_t*, const int8_t*, const uint16_t*, float*, int, void*) { return false; }
+bool strata_pf_hcdown_q8_f16_nk(const uint16_t*, const int8_t*, const uint16_t*, float*, int, int, int, void*) { return false; }
 bool strata_pf_gemm_narrow_f16_ld(const uint16_t*, int64_t, const uint16_t*, int64_t, float*, int64_t, int64_t, int64_t,
                                   int64_t, void*) {
     return false;

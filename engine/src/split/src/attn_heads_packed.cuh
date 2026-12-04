@@ -28,7 +28,7 @@ __global__ void __launch_bounds__(256) k_pf_attn_head_packed(const float* __rest
 #if FNX_WMMA_GFX11
     using H = nvcuda::wmma::fnx_h16;
     using F = nvcuda::wmma::fnx_f8;
-    static_assert(HD == 256 && KV8_GROUP == 32 && ATT_QPK == 12, "direct prompt geometry");
+    static_assert(HD == 256 && KV8_GROUP == 32 && ATT_QPK <= 16, "direct prompt geometry");
     __shared__ float scores[8][ATT_QPK][33];
     __shared__ __align__(16) __half prob[16][40];
     __shared__ __align__(16) int8_t value[8][32][48]; // [wave][dimension][position], 16-byte aligned rows

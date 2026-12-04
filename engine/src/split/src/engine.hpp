@@ -122,11 +122,12 @@ public:
     std::vector<std::pair<float, int>> last_draft_cands;
     double last_draft_ms = 0.0;       // wall time of the last draft()
     double last_draft_gpu_ms = 0.0;   // its graph's GPU time (the slowest card)
+    float last_draft_prob = 1.0f;     // softmax p(d) from greedy prob IO when enabled
     // DFlash2 (df2_bridge.hpp), in place of the draft layer: attach the loaded Bridge after the Engine is made and before warm_graphs() (the window
     // graphs then carry the tap kernels). Lane i's drafter is Bridge lane i. Windows (verify, verify_rows) tap their rows on the drafter's card; after
     // the commit, df2_draft gives the drafts for the next window from the kept rows. Prompt reads (prefill) tap the last 2048 positions of each
     // segment into a host ring per lane that the drafter takes at its first round
-    void df2_attach(df2::Bridge& br);
+    void df2_attach(df2::Bridge& br, bool tap_block_input = false);
     bool df2_on() const { return df2_ != nullptr; }
     struct Df2Req {
         int lane = 0, row0 = 0, used = 1, pos0 = 0, anchor = 0;   // rows row0 .. row0 + used - 1 of the last window were kept, the first at position pos0
@@ -401,6 +402,7 @@ private:
     } rows_pending_;
     // DFlash2 state
     df2::Bridge* df2_ = nullptr;
+    bool df2_tap_block_ = false;     // --draft-tap block-input: read next layer's pre-attention `mixed` instead of FFN completed output
     std::vector<int> df2_slot_;      // layer -> tap slot, -1 none
     float* df2_tapw_ = nullptr;      // the drafter's card: [MAXT][kTaps][N], the last window's taps
     struct Df2Lane {
@@ -410,11 +412,13 @@ private:
     std::vector<Df2Lane> df2_lane_;
     int df2_seg_end_ = 0;            // the position one past the current prefill() call's last row
     void df2_tap_window(int l, int T);
+    void df2_tap_block(int l, int T);
+    void df2_prompt_tap_rows(int slot, int pos_first, int row, int n, CardBuf& b, const float* mixed);
     void df2_catch_up(int lane, int pos0);
     void df2_forget(int lane);       // the lane's sequence changed: drafter ring and host ring empty
     void df2_prompt_tap(int slot, int pos_first, int row, int n, CardBuf& b, const float* R, const float* bo, const float* inj);
     int mtp_head_mode_ = 0;  // per-call draft head, including opt-in sampled proposals
-    void mtp_enqueue(int T, bool head, bool candidates, bool skip_pen = false, bool graph_topk = false);
+    void mtp_enqueue(int T, bool head, bool candidates, bool skip_pen = false, bool graph_topk = false, bool greedy_pkt = false);
     void mtp_enqueue_lanes(const std::vector<DraftReq>& reqs, int T);
     const Mtp* mtp_ = nullptr;
     std::vector<Pf*> pf_;
@@ -456,8 +460,10 @@ private:
     // pieces of a layer, for the main layers and the draft layer
     void dense(const DW& W, const void* y, float* out, CardBuf& b, int T);
     void attention(int T, CardBuf& b, const CardW& w, const LayerW& L, uint16_t* kc, uint16_t* vc, const int* ctl,
-                   uint16_t* qsa_ring, uint16_t* qsa_pooled, int call, bool cache_only = false, bool prof = false);
-    void ffn_half(int T, int call, CardBuf& b, const CardW& w, const LayerW& L, float* R, const int* ctl, int lyr, bool prof = false);
+                   uint16_t* qsa_ring, uint16_t* qsa_pooled, int call, bool cache_only = false, bool prof = false,
+                   bool fuse_ring = false, int ring_call = -1);
+    void ffn_half(int T, int call, CardBuf& b, const CardW& w, const LayerW& L, float* R, const int* ctl, int lyr, bool prof = false,
+                  bool allow_fuse_ring = false);
 #if FNX_27B
     // the 27B's window (s27_engine.cu): the layers and head over T rows, one sequence's or a batched window's (lanes),
     // with the recurrent core each kind runs

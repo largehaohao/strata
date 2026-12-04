@@ -24,6 +24,8 @@ struct alignas(64) DraftSamplePacket {
     alignas(64) float best_v[MAXT];
     int best_i[MAXT];
 };
+static_assert(sizeof(DraftSamplePacket) >= 64 + 16 * 12,
+              "DraftSamplePacket scratch holds AM_BLOCKS=16 GreedyProbSlots");
 struct alignas(64) DraftSampleInput {
     int ctl[2];
     unsigned reserved[14];

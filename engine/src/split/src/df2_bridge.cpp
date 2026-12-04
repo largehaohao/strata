@@ -105,6 +105,10 @@ void Bridge::tap(const float* R, const float* bo, const float* inj, int rows, in
     strata::kernels::df2_tap_gr(R, 4 * kNEmbd, bo, kNEmbd, inj, 4, out + (size_t) slot * kNEmbd, out_stride, rows, kNEmbd, 4, stream);
 }
 
+void Bridge::tap_rows(const float* mixed, int rows, int slot, float* out, int64_t out_stride, void* stream) {
+    strata::kernels::df2_tap_rows(mixed, out + (size_t) slot * kNEmbd, out_stride, kNEmbd, 1, rows, stream);
+}
+
 float* Bridge::landing(int lane) const { return p_->d[(size_t) lane]->landing(); }
 void* Bridge::stream(int lane) const { return p_->d[(size_t) lane]->stream(); }
 

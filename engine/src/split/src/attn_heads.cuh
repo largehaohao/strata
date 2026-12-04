@@ -2,6 +2,7 @@
 // cache head slot p holds this card's single KV head for virtual partition p.
 // The computation and reduction order match the original kernels in kernels.cu
 // and attn_prompt.cuh; only the head and page addresses differ.
+#if FNX_KPART == 5 || FNX_KPART == 99
 template<bool FixedQ8 = false>
 __global__ void __launch_bounds__(HD) k_attn_part_head(const float* qg, const __half* kc, const __half* vc, KvPages g, float* acc_out,
                                                   AttPart* mz_out, int nq, int q0, int nkv, int kv0, const int* pos0p,
@@ -155,6 +156,51 @@ __global__ void k_attn_merge_head(const float* qg, const float* part, float* out
     float m = a0[HD], z = a0[HD + 1], a = a0[i];
     att_merge(m, z, a, a1[HD], a1[HD + 1], a1[i]);
     out[((size_t)t * ATT_OWN + hl) * HD + i] = a / z * sigm(qg[((size_t)t * ATT_OWN + hl) * 2 * HD + HD + i]);
+}
+
+__global__ void __launch_bounds__(HD) k_attn_local_merge_q8(const float* __restrict__ acc_in, const AttPart* __restrict__ mz_in,
+                                                             const float* __restrict__ qg, float* __restrict__ out,
+                                                             block_q8_1* __restrict__ q8, int8_t* __restrict__ tq,
+                                                             float* __restrict__ td, int T, int first) {
+    const int hl = blockIdx.x, t = blockIdx.y, i = threadIdx.x;
+    const size_t card_acc = (size_t) T * ATT_OWN * ATT_SPLITS * HD;
+    const size_t card_mz = (size_t) T * ATT_OWN * ATT_SPLITS;
+    const size_t base = ((size_t) t * ATT_OWN + hl) * ATT_SPLITS;
+    auto red_card = [&](int c, float& mx, float& z, float& a) {
+        const AttPart* mp = mz_in + (size_t) c * card_mz;
+        const float* ap = acc_in + (size_t) c * card_acc;
+        mx = -INFINITY;
+#pragma unroll
+        for (int s = 0; s < ATT_SPLITS; ++s) mx = fmaxf(mx, mp[base + s].m);
+        z = 0.f;
+        a = 0.f;
+#pragma unroll
+        for (int s = 0; s < ATT_SPLITS; ++s) {
+            const AttPart p = mp[base + s];
+            if (p.m == -INFINITY) continue;
+            const float w = __expf(p.m - mx);
+            z = fmaf(w, p.z, z);
+            a = fmaf(w, ap[(base + s) * HD + i], a);
+        }
+    };
+    float m0, z0, a0, m1, z1, a1;
+    red_card(first, m0, z0, a0);
+    red_card(1 - first, m1, z1, a1);
+    att_merge(m0, z0, a0, m1, z1, a1);
+    const float xi = a0 / z0 * sigm(qg[((size_t) t * ATT_OWN + hl) * 2 * HD + HD + i]);
+    out[((size_t) t * ATT_OWN + hl) * HD + i] = xi;
+    if (!q8) return;
+    const int warp = i >> 5, lane = i & 31;
+    const size_t b_idx = (size_t) t * (ATT_OWN * HD / 32) + (size_t) hl * (HD / 32) + warp;
+    const float amax = wmax(fabsf(xi)), sm = wsum(xi);
+    const float dq = amax / 127.0f;
+    const int8_t qv = amax == 0.0f ? 0 : (int8_t) roundf(xi / dq);
+    q8[b_idx].qs[lane] = qv;
+    if (lane == 0) q8[b_idx].ds = make_half2(__float2half(dq), __float2half(sm));
+    if (tq) {
+        tq[b_idx * 32 + lane] = qv;
+        if (lane == 0) td[b_idx] = __half2float(__float2half(dq));
+    }
 }
 __global__ void __launch_bounds__(AP_THREADS) k_pf_attn_head(const float* __restrict__ qg, const __half* __restrict__ kc,
                                                         const __half* __restrict__ vc, KvPages g, const int* __restrict__ pos0p,
@@ -341,7 +387,9 @@ __global__ void __launch_bounds__(HD) k_pf_attn_merge_head(const float* __restri
     const int hg = hl;
     out[((size_t) t * ATT_OWN + hl) * HD + i] = a / z * sigm(qg[((size_t) t * ATT_OWN + hg) * 2 * HD + HD + i]);
 }
+#endif
 
+#if FNX_KPART == 0 || FNX_KPART == 99
 __global__ void k_kv_append_head(const float* k, const float* v, __half* kc, __half* vc, KvPages g, int card, const int* pos0p) {
     const int t = blockIdx.y, p = *pos0p + t, j = p / 4;
     const int partition = kv_card(j);
@@ -400,3 +448,4 @@ __global__ void __launch_bounds__(HD) k_attn_prep_append_head(float* qg, float* 
     }
     cache[kvp_row(g, r) + ce] = __float2half_rn(x);
 }
+#endif

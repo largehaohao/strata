@@ -526,6 +526,15 @@ Finish Session::generate(int max_new, const Sampling& s, const std::function<voi
     const double decay = env_num("FNX_DRAFT_DECAY", 0.97);
     if (!(decay > 0.0 && decay < 1.0))
         throw std::runtime_error("FNX_DRAFT_DECAY: expected a number in (0, 1)");
+    const double draft_conf = env_num("FNX_DRAFT_CONF", 0.0);
+    const double draft_step_conf = env_num("FNX_DRAFT_STEP_CONF", 0.0);
+    const double drop_d1_conf = env_num("FNX_DRAFT_DROP_D1_CONF", 0.0);
+    const bool draft_conf_rate = env_flag("FNX_DRAFT_CONF_RATE");
+    const bool lookup_mid = env_flag("FNX_LOOKUP_MID_CHAIN");
+    const bool use_conf = !sample && (draft_conf > 0.0 || draft_step_conf > 0.0 || drop_d1_conf > 0.0 || draft_conf_rate);
+    std::vector<double> step_probs;
+    double conf_alpha = 0.90;
+    double est_rate = 0.30;
     std::vector<double> tried(MAXT, 1.0), stood(MAXT, prior);
     auto chain_len = [&](double call_ms) {
         int best = K_;
@@ -656,6 +665,16 @@ Finish Session::generate(int max_new, const Sampling& s, const std::function<voi
                 tried[(size_t) j] = tried[(size_t) j] * decay + 1.0;
                 stood[(size_t) j] = stood[(size_t) j] * decay + (j < acc ? 1.0 : 0.0);
             }
+            if (draft_conf_rate && !step_probs.empty()) {
+                for (int j = 0; j < (int) step_probs.size() && j <= acc; ++j) {
+                    const double pred = std::max(0.02, step_probs[(size_t) j]);
+                    const double obs = j < acc ? 1.0 : 0.0;
+                    conf_alpha = std::clamp(conf_alpha * 0.96 + 0.04 * (obs / pred), 0.30, 1.50);
+                }
+                const double rcost = round_ms + (double) drafts.size() * row_ms + std::max(0, (int) drafts.size() - 1) * call_ms;
+                const double inst_rate = (double) n / std::max(1.0, rcost);
+                est_rate = est_rate * 0.90 + inst_rate * 0.10;
+            }
         }
         // emit the accepted drafts' successors in order until a stop: the window keeps the rows before the last emitted
         int used = 0;
@@ -784,19 +803,60 @@ Finish Session::generate(int max_new, const Sampling& s, const std::function<voi
         // the MTP chain: each draft from the draft layer's own row for the one before
         // every 4th chain one draft longer, so the position past the chosen length stays measured (the full K every 4th
         // chain cost prose ~0.9 ms a round)
-        const int k = !adapt ? K_ : std::min(K_, chain_len(call_ms) + (++mtp_chains % 4 ? 0 : 1));   // every 16th: code stuck at ~3
-        mtp_round = true;
-        drafts = {d1}, qs = {std::move(q1)};
-        // d1 also catches up committed MTP cells. Additional drafts need positions in the next verify window.
-        // At the context edge only, shorten the chain to the remaining output as well. Else retain the
-        // original RNG draws and verify shape for seeded requests.
         const int next_room = e_.max_ctx() - e_.pos() - 1;
-        const int chain = k > next_room ? std::min(next_room, max_new - produced - 1) : k;
-        for (int j = 1; j < chain; ++j) {
-            if (pen_drafts) window->append_draft(drafts.back());
-            Dist q;
-            drafts.push_back(draft_one(1, false, j == 1 ? used - 1 : 0, {drafts.back()}, p + used - 1 + j, draft_pen, q));
-            qs.push_back(std::move(q));
+        auto try_lookup_mid = [&](int j, int chain) {
+            if (!lookup_mid || !LK_ || ctx.size() <= 3 || j + 1 >= chain) return false;
+            const int room_left = std::min(LK_, next_room - (int) drafts.size());
+            if (room_left <= 0) return false;
+            std::vector<int> tmp = ctx;
+            tmp.insert(tmp.end(), drafts.begin(), drafts.end());
+            std::vector<int> lk = lookup_drafts(tmp, room_left, -1, lookup_search(), Engine::IMAGE_TOK, nullptr);
+            if (lk.empty()) return false;
+            drafts.insert(drafts.end(), lk.begin(), lk.end());
+            qs.resize(drafts.size());
+            return true;
+        };
+        if (use_conf) {
+            const double p1 = (double) e_.last_draft_prob;
+            if (drop_d1_conf > 0.0 && p1 < drop_d1_conf) {
+                drafts.clear(), qs.clear();
+                mtp_round = false;
+                continue;
+            }
+            mtp_round = true;
+            drafts = {d1}, qs = {std::move(q1)};
+            step_probs.assign(1, p1);
+            double last_p = p1, cum_p = p1;
+            const int k = !adapt ? K_ : std::min(K_, chain_len(call_ms) + (++mtp_chains % 4 ? 0 : 1));
+            const int chain = k > next_room ? std::min(next_room, max_new - produced - 1) : k;
+            for (int j = 1; j < chain; ++j) {
+                if ((draft_conf > 0.0 && cum_p < draft_conf) || (draft_step_conf > 0.0 && last_p < draft_step_conf) ||
+                    (draft_conf_rate && cum_p * conf_alpha < est_rate * (row_ms + call_ms)))
+                    break;
+                if (pen_drafts) window->append_draft(drafts.back());
+                Dist q;
+                drafts.push_back(draft_one(1, false, j == 1 ? used - 1 : 0, {drafts.back()}, p + used - 1 + j, draft_pen, q));
+                qs.push_back(std::move(q));
+                last_p = (double) e_.last_draft_prob;
+                cum_p *= last_p;
+                step_probs.push_back(last_p);
+                if (try_lookup_mid(j, chain)) break;
+            }
+        } else {
+            const int k = !adapt ? K_ : std::min(K_, chain_len(call_ms) + (++mtp_chains % 4 ? 0 : 1));   // every 16th: code stuck at ~3
+            mtp_round = true;
+            drafts = {d1}, qs = {std::move(q1)};
+            // d1 also catches up committed MTP cells. Additional drafts need positions in the next verify window.
+            // At the context edge only, shorten the chain to the remaining output as well. Else retain the
+            // original RNG draws and verify shape for seeded requests.
+            const int chain = k > next_room ? std::min(next_room, max_new - produced - 1) : k;
+            for (int j = 1; j < chain; ++j) {
+                if (pen_drafts) window->append_draft(drafts.back());
+                Dist q;
+                drafts.push_back(draft_one(1, false, j == 1 ? used - 1 : 0, {drafts.back()}, p + used - 1 + j, draft_pen, q));
+                qs.push_back(std::move(q));
+                if (try_lookup_mid(j, chain)) break;
+            }
         }
         if (pen_drafts) window->discard_drafts();
     }

@@ -17,7 +17,11 @@ namespace df2 {
 constexpr int kRows = 8;      // block rows: the anchor + 7 masks; also the most context rows a draft() takes
 constexpr int kDrafts = 7;
 constexpr int kTaps = 5;      // tapped layers
+#if defined(FNX_QWEN4_35B) && FNX_QWEN4_35B
+constexpr int kNEmbd = 2048;
+#else
 constexpr int kNEmbd = 2560;
+#endif
 constexpr int kRing = 2048;   // positions of taps the drafter looks back over
 
 class Bridge {
@@ -40,6 +44,8 @@ public:
     // window taps: R (stride D = 4 N), bo (stride N) and inj (stride 4) of the card the drafter sits on, `rows` rows -> out rows (stride out_stride)
     // for tap slot `slot`. Enqueued on `stream`, so it can be captured into a graph
     static void tap(const float* R, const float* bo, const float* inj, int rows, int slot, float* out, int64_t out_stride, void* stream);
+    // block-input window taps (--draft-tap block-input): `mixed` [rows][kNEmbd] (the next layer's attention input) -> out slot
+    static void tap_rows(const float* mixed, int rows, int slot, float* out, int64_t out_stride, void* stream);
 
     float* landing(int lane) const;   // [kRows][kTaps][kNEmbd] on the drafter's card: the rows a draft() reads (its graphs are captured on it)
     void* stream(int lane) const;

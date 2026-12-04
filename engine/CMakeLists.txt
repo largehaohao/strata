@@ -88,6 +88,21 @@ if(NOT CMAKE_BUILD_TYPE AND NOT CMAKE_CONFIGURATION_TYPES)
   set(CMAKE_BUILD_TYPE Release CACHE STRING "" FORCE)
 endif()
 
+option(STRATA_USE_CCACHE "Use ccache as C/CXX/HIP/CUDA compiler launcher when found" OFF)
+if(STRATA_USE_CCACHE)
+  find_program(STRATA_CCACHE_PROGRAM ccache)
+  if(STRATA_CCACHE_PROGRAM)
+    foreach(_ccache_lang C CXX HIP CUDA)
+      if(NOT CMAKE_${_ccache_lang}_COMPILER_LAUNCHER)
+        set(CMAKE_${_ccache_lang}_COMPILER_LAUNCHER "${STRATA_CCACHE_PROGRAM}" CACHE STRING "Compiler launcher for ${_ccache_lang}" FORCE)
+      endif()
+    endforeach()
+    message(STATUS "Strata: ccache enabled (${STRATA_CCACHE_PROGRAM})")
+  else()
+    message(WARNING "STRATA_USE_CCACHE=ON, but ccache was not found on PATH")
+  endif()
+endif()
+
 option(STRATA_ENABLE_CUDA "Build the CUDA targets (Phase 2+)" OFF)
 # AMD gfx906 (MI50, wave64): the same .cu sources compiled as HIP through the gfx906 compat layer.  The CUDA runtime and
 # cuBLAS names are mapped by the headers in include/strata/platform/hip_compat/, which go first on the include path,
