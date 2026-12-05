@@ -1,0 +1,1054 @@
+diff --git a/engine/CMakeLists.txt b/engine/CMakeLists.txt
+index 981f6e879..7201fe39d 100644
+--- a/engine/CMakeLists.txt
++++ b/engine/CMakeLists.txt
+@@ -490,6 +490,10 @@ if(STRATA_BUILD_TESTS)
+   add_executable(qsa_batch_check_test tests/prefill/qsa_batch_check_test.cpp)
+   target_include_directories(qsa_batch_check_test PRIVATE include)
+   add_test(NAME qsa_batch_check_test COMMAND qsa_batch_check_test)
++  # Unfused prompt query/gate rows, including a padded output projection (host arithmetic, no GPU).
++  add_executable(qsa_query_rows_test tests/prefill/qsa_query_rows_test.cpp)
++  target_include_directories(qsa_query_rows_test PRIVATE include)
++  add_test(NAME qsa_query_rows_test COMMAND qsa_query_rows_test)
+ 
+   # #5715: strata-q36's one-session context check (the reporter's 12 GB card from its log): header-only, no GPU
+   add_executable(q36_context_fit_test tests/program/q36_context_fit_test.cpp)
+diff --git a/engine/include/strata/prefill/kernels.hpp b/engine/include/strata/prefill/kernels.hpp
+index c47cb277c..7dc9c9018 100644
+--- a/engine/include/strata/prefill/kernels.hpp
++++ b/engine/include/strata/prefill/kernels.hpp
+@@ -159,9 +159,9 @@ void rope(float* x, int64_t T, int64_t heads, int64_t dim, int64_t ld, int64_t p
+ void rms_rope_rows(const float* in, int64_t in_ts, int64_t in_hs, float* out, int64_t out_ts, const float* w, int64_t T,
+                    int64_t heads, int64_t dim, float eps, int64_t pos0, const strata::kernels::RopeScaling& scaling,
+                    void* stream);
+-/// q_full [T, 24, 512] (q | gate per head) -> q [T, 24, 256]
++/// q_full [T, n_head, 2 * head_dim] (q | gate per head) -> q [T, n_head, head_dim]
+ void split_q(const float* q_full, float* q, int64_t T, void* stream);
+-/// attn[t, h, d] *= sigmoid(q_full[t, h, 256 + d]) -> out16 (fp16 bits: the o-projection is quantized)
++/// out16[t, h, d] = fp16(attn[t, h, d] * sigmoid(q_full[t, h, head_dim + d])). ld16 = 0 selects packed rows.
+ void gate_attn(const float* attn, const float* q_full, uint16_t* out16, int64_t T, void* stream, int64_t ld16 = 0);
+ 
+ /// K and V of T consecutive cells (positions pos0..pos0+T-1; K normed and rotated) into the paged pools: FP16
+diff --git a/engine/include/strata/prefill/qsa_query_rows.hpp b/engine/include/strata/prefill/qsa_query_rows.hpp
+new file mode 100644
+index 000000000..33b3463c7
+--- /dev/null
++++ b/engine/include/strata/prefill/qsa_query_rows.hpp
+@@ -0,0 +1,35 @@
++#pragma once
++
++#include "strata/core/geometry.hpp"
++
++#if defined(__CUDACC__) || defined(__HIPCC__)
++#define STRATA_QSA_ROWS_HD __host__ __device__
++#else
++#define STRATA_QSA_ROWS_HD
++#endif
++
++namespace strata::prefill {
++
++// i indexes packed [token, query head, lane]. Each projected head stores Q followed by its gate.
++template<int64_t Heads, int64_t HeadDim>
++struct QsaQueryRows {
++    static constexpr int64_t width = Heads * HeadDim;
++    static constexpr int64_t head_dim = HeadDim;
++    static constexpr int64_t elements(int64_t tokens) { return tokens * width; }
++
++    STRATA_QSA_ROWS_HD static constexpr int64_t query_offset(int64_t i) {
++        return (i / HeadDim) * (2 * HeadDim) + i % HeadDim;
++    }
++
++    STRATA_QSA_ROWS_HD static constexpr int64_t output_offset(int64_t i, int64_t stride) {
++        return (i / width) * stride + i % width;
++    }
++
++    static constexpr int64_t output_stride(int64_t ld16) { return ld16 > 0 ? ld16 : width; }
++};
++
++using CompiledQsaQueryRows = QsaQueryRows<core::kCompiledGeometry.n_head, core::kCompiledGeometry.head_dim>;
++
++}  // namespace strata::prefill
++
++#undef STRATA_QSA_ROWS_HD
+diff --git a/engine/src/kernels/cuda/fused_gr.cu b/engine/src/kernels/cuda/fused_gr.cu
+index dcc147373..3fba624e5 100644
+--- a/engine/src/kernels/cuda/fused_gr.cu
++++ b/engine/src/kernels/cuda/fused_gr.cu
+@@ -36,6 +36,7 @@ bool rdna_gr_enabled();
+ void rdna_gr_read_multi(const FusedGrArgs* a, int n_tok, float* scratch, void* stream,
+                         unsigned long long* sb = nullptr, int si = 0);
+ void rdna_gr_init();
++void rdna_gr_mark_bad(int dev);
+ }  // namespace strata::kernels
+ 
+ namespace strata::kernels {
+@@ -4729,6 +4730,175 @@ bool fused_gr_selftest(bool ok_variant[4], std::string why[4], int* v70 = nullpt
+ 
+ }  // namespace
+ 
++namespace {
++
++// HIP, the rdna read enabled (STRATA_GR_RDNA=1 / STRATA_HIP_FAST_DEC=1 on gfx11/gfx12): its down is split-K and folded in
++// another order than the plain read, so it cannot be checked bit for bit like the split/staged variants. Checked here with a
++// tolerance on 1..4 tokens, the pending write off and on: a direct call, and the same call replayed from a captured graph
++// (the way the decode loop runs it), each against the plain read on the same inputs. Returns 2 = passed, 1 = could not run
++// (the read stays on, as before), 0 = disagrees (the caller marks the card: the default read runs).
++int rdna_gr_check(int dev, std::string* why) {
++    constexpr int TM = 4;
++    std::mt19937 rng(20261204u);
++    std::normal_distribution<float> nd(0.0f, 1.0f);
++    std::vector<uint16_t> h_down((size_t) LR * D), h_up((size_t) D * LR), h_inj((size_t) HC * D);
++    std::vector<float> h_norm(D), h_R((size_t) TM * D), h_bo((size_t) TM * N), h_ip((size_t) TM * HC);
++    for (auto& w : h_down) w = bf16_from_f32(0.02f * nd(rng));
++    for (auto& w : h_up) w = bf16_from_f32(0.05f * nd(rng));
++    for (auto& w : h_inj) w = bf16_from_f32(0.02f * nd(rng));
++    for (auto& w : h_norm) w = 1.0f + 0.1f * nd(rng);
++    for (auto& x : h_R) x = nd(rng);
++    for (auto& x : h_bo) x = 0.5f * nd(rng);
++    for (auto& x : h_ip) x = 2.0f * nd(rng);
++
++    const size_t n_set = (size_t) TM * (D + D + LR + HC + HC + N);   // R_out, xn, lo, rs, inject, mixed (floats)
++    const size_t bytes = h_down.size() * 2 + h_up.size() * 2 + h_inj.size() * 2 +
++                         (h_norm.size() + h_R.size() + h_bo.size() + h_ip.size() + 2 * n_set) * 4 + 32 * 256;
++    uint8_t* base = nullptr;
++    if (cudaMalloc((void**) &base, bytes) != cudaSuccess) {
++        cudaGetLastError();
++        return 1;
++    }
++    size_t off = 0;
++    auto take = [&](size_t b) { void* p = base + off; off += (b + 255) / 256 * 256; return p; };
++    uint16_t* d_down = (uint16_t*) take(h_down.size() * 2);
++    uint16_t* d_up = (uint16_t*) take(h_up.size() * 2);
++    uint16_t* d_inj = (uint16_t*) take(h_inj.size() * 2);
++    float* d_norm = (float*) take(h_norm.size() * 4);
++    float* d_R = (float*) take(h_R.size() * 4);
++    float* d_bo = (float*) take(h_bo.size() * 4);
++    float* d_ip = (float*) take(h_ip.size() * 4);
++    struct Set { float *R_out, *xn, *lo, *rs, *inj, *mixed; } set[2] = {};
++    for (int v = 0; v < 2; ++v) {
++        Set& x = set[v];
++        x.R_out = (float*) take((size_t) TM * D * 4); x.xn = (float*) take((size_t) TM * D * 4);
++        x.lo = (float*) take((size_t) TM * LR * 4); x.rs = (float*) take((size_t) TM * HC * 4);
++        x.inj = (float*) take((size_t) TM * HC * 4); x.mixed = (float*) take((size_t) TM * N * 4);
++    }
++    cudaStream_t st = nullptr;
++    const bool setup = off <= bytes && cudaStreamCreateWithFlags(&st, cudaStreamNonBlocking) == cudaSuccess &&
++                       cudaMemcpyAsync(d_down, h_down.data(), h_down.size() * 2, cudaMemcpyHostToDevice, st) == cudaSuccess &&
++                       cudaMemcpyAsync(d_up, h_up.data(), h_up.size() * 2, cudaMemcpyHostToDevice, st) == cudaSuccess &&
++                       cudaMemcpyAsync(d_inj, h_inj.data(), h_inj.size() * 2, cudaMemcpyHostToDevice, st) == cudaSuccess &&
++                       cudaMemcpyAsync(d_norm, h_norm.data(), h_norm.size() * 4, cudaMemcpyHostToDevice, st) == cudaSuccess &&
++                       cudaMemcpyAsync(d_R, h_R.data(), h_R.size() * 4, cudaMemcpyHostToDevice, st) == cudaSuccess &&
++                       cudaMemcpyAsync(d_bo, h_bo.data(), h_bo.size() * 4, cudaMemcpyHostToDevice, st) == cudaSuccess &&
++                       cudaMemcpyAsync(d_ip, h_ip.data(), h_ip.size() * 4, cudaMemcpyHostToDevice, st) == cudaSuccess;
++    int verdict = setup ? 2 : 1;
++    if (!setup) *why = "setting up the check failed";
++    std::vector<float> h1, h2;
++    float worst = 0.0f;
++    // 1e-4 relative (1e-4 absolute near zero) on every output; NaN/inf on either side fails
++    auto close = [&](const float* d1, const float* d2, size_t n, const char* what, int T, int apply, const char* how) {
++        if (!setup) return false;
++        h1.resize(n);
++        h2.resize(n);
++        if (cudaMemcpyAsync(h1.data(), d1, n * 4, cudaMemcpyDeviceToHost, st) != cudaSuccess ||
++            cudaMemcpyAsync(h2.data(), d2, n * 4, cudaMemcpyDeviceToHost, st) != cudaSuccess ||
++            cudaStreamSynchronize(st) != cudaSuccess) {
++            *why = "reading back the check failed";
++            return false;
++        }
++        float m = 0.0f;
++        for (size_t i = 0; i < n; ++i) {
++            const float r = h1[i], p = h2[i];
++            if (!std::isfinite(r) || !std::isfinite(p)) {
++                char buf[192];
++                std::snprintf(buf, sizeof buf, "%s is not finite for %d token(s)%s at %zu (%.9g, not %.9g)%s", what, T,
++                              apply ? " with the pending write" : "", i, r, p, how);
++                *why = buf;
++                return false;
++            }
++            const float diff = std::fabs(r - p);
++            if (diff > m) m = diff;
++            if (diff > 1e-4f * std::fmax(1.0f, std::fabs(p))) {
++                char buf[192];
++                std::snprintf(buf, sizeof buf, "%s differs for %d token(s)%s at %zu (%.9g, not %.9g)%s", what, T,
++                              apply ? " with the pending write" : "", i, r, p, how);
++                *why = buf;
++                return false;
++            }
++        }
++        if (m > worst) worst = m;
++        return true;
++    };
++    for (int apply = 0; apply < 2 && verdict == 2; ++apply) {
++        for (int T = 1; T <= TM && verdict == 2; ++T) {
++            FusedGrArgs a[2][TM];
++            size_t span = 0;
++            for (int v = 0; v < 2; ++v) {
++                span = (size_t) ((uint8_t*) (set[v].mixed + (size_t) TM * N) - (uint8_t*) set[v].R_out);
++                if (cudaMemsetAsync(set[v].R_out, 0xFF, span, st) != cudaSuccess) verdict = 0;   // the whole set
++                for (int k = 0; k < T; ++k) {
++                    FusedGrArgs& x = a[v][k];
++                    x.R = d_R + (size_t) k * D; x.R_out = set[v].R_out + (size_t) k * D; x.apply = apply != 0;
++                    x.bo_prev = d_bo + (size_t) k * N; x.inj_prev = d_ip + (size_t) k * HC;
++                    x.w_norm = d_norm; x.w_down = d_down; x.w_up = d_up; x.w_inject = d_inj; x.eps = 1e-6f;
++                    x.lo = set[v].lo + (size_t) k * LR; x.rs = set[v].rs + (size_t) k * HC;
++                    x.inject_out = set[v].inj + (size_t) k * HC; x.mixed = set[v].mixed + (size_t) k * N;
++                }
++            }
++            GrMulti m;
++            for (int k = 0; k < T; ++k) m.a[k] = a[0][k];
++            m.xn = set[0].xn;
++            m.T = T;
++            launch_multi(m, kHcPlain, st, nullptr, 0, false);
++            rdna_gr_read_multi(a[1], T, set[1].xn, st, nullptr, 0);
++            if (cudaGetLastError() != cudaSuccess || cudaStreamSynchronize(st) != cudaSuccess) {
++                if (verdict == 2) *why = "a kernel of the check failed";
++                verdict = 0;
++                break;
++            }
++            if (!close(set[1].lo, set[0].lo, (size_t) T * LR, "lo", T, apply, "") ||
++                !close(set[1].rs, set[0].rs, (size_t) T * HC, "rs", T, apply, "") ||
++                !close(set[1].inj, set[0].inj, (size_t) T * HC, "inject", T, apply, "") ||
++                !close(set[1].mixed, set[0].mixed, (size_t) T * N, "mixed", T, apply, "") ||
++                (apply != 0 && !close(set[1].R_out, set[0].R_out, (size_t) T * D, "R", T, apply, ""))) {
++                verdict = 0;
++                break;
++            }
++            // the same call from a captured graph, the way the decode loop replays it
++            cudaGraph_t g = nullptr;
++            cudaGraphExec_t ge = nullptr;
++            bool gok = cudaMemsetAsync(set[1].R_out, 0xFF, span, st) == cudaSuccess &&
++                       cudaStreamBeginCapture(st, cudaStreamCaptureModeThreadLocal) == cudaSuccess;
++            if (gok) {
++                rdna_gr_read_multi(a[1], T, set[1].xn, st, nullptr, 0);
++                gok = cudaStreamEndCapture(st, &g) == cudaSuccess;
++            }
++            if (gok) gok = cudaGraphInstantiate(&ge, g, 0) == cudaSuccess;
++            if (gok) gok = cudaGraphLaunch(ge, st) == cudaSuccess && cudaStreamSynchronize(st) == cudaSuccess;
++            if (verdict == 2 && !gok) {
++                *why = "capturing the read into a graph failed";
++                verdict = 0;
++            }
++            if (verdict == 2 &&
++                (!close(set[1].lo, set[0].lo, (size_t) T * LR, "lo", T, apply, " under the captured graph") ||
++                 !close(set[1].rs, set[0].rs, (size_t) T * HC, "rs", T, apply, " under the captured graph") ||
++                 !close(set[1].inj, set[0].inj, (size_t) T * HC, "inject", T, apply, " under the captured graph") ||
++                 !close(set[1].mixed, set[0].mixed, (size_t) T * N, "mixed", T, apply, " under the captured graph") ||
++                 (apply != 0 &&
++                  !close(set[1].R_out, set[0].R_out, (size_t) T * D, "R", T, apply, " under the captured graph"))))
++                verdict = 0;
++            if (ge != nullptr) cudaGraphExecDestroy(ge);
++            if (g != nullptr) cudaGraphDestroy(g);
++            cudaGetLastError();
++        }
++    }
++    if (st != nullptr) {
++        cudaStreamSynchronize(st);
++        cudaStreamDestroy(st);
++    }
++    cudaFree(base);
++    cudaGetLastError();
++    if (verdict == 2)
++        std::fprintf(stderr, "strata hc: CUDA%d: the rdna read matches the plain read (1-%d tokens, the pending write off "
++                             "and on, a direct call and a captured graph; max diff %.2e)\n", dev, TM, (double) worst);
++    return verdict;
++}
++
++}  // namespace
++
+ int fused_gr_variant() {
+     int dev = 0;
+     cudaGetDevice(&dev);
+@@ -4744,6 +4914,17 @@ void fused_gr_check() {
+     cudaGetDevice(&dev);
+     (void) gr_v3_default_on(dev);   // decided here, before any graph capture asks
+     rdna_gr_init();                 // HIP, STRATA_GR_FUSED=1: the fused read's barrier word, allocated outside any capture (#6730 / #6760)
++    if (dev >= 0 && dev < 64 && rdna_gr_enabled()) {   // the rdna read (STRATA_GR_RDNA / STRATA_HIP_FAST_DEC on gfx11+)
++        std::string why;
++        const int r = rdna_gr_check(dev, &why);
++        if (r == 0) {
++            rdna_gr_mark_bad(dev);
++            std::fprintf(stderr, "strata hc: CUDA%d: the rdna read differs from the plain read on this card - not used: %s\n",
++                         dev, why.c_str());
++        } else if (r == 1) {
++            std::fprintf(stderr, "strata hc: CUDA%d: the check of the rdna read could not run\n", dev);
++        }
++    }
+ #if !defined(__HIPCC__)
+     {
+         static bool q8_carve_done[64] = {};
+diff --git a/engine/src/kernels/cuda/rdna_gr.cu b/engine/src/kernels/cuda/rdna_gr.cu
+index e568ac388..f438868fd 100644
+--- a/engine/src/kernels/cuda/rdna_gr.cu
++++ b/engine/src/kernels/cuda/rdna_gr.cu
+@@ -5,6 +5,7 @@
+ // split-K down + partial-folding up (opt-in via STRATA_GR_RDNA=1 or STRATA_HIP_FAST_DEC=1 on gfx11).
+ // Ported from MIT Strata-rdna3 with CU-count-safe persistent fusion gating and WDDM-safe wall_clock64() spin guards
+ // (rdna3_wddm_guard.hpp), operating directly on 0.2.18 FusedGrArgs (BF16 and s_down/s_up per-32 FP32-scale int8).
++#include "strata/core/geometry.hpp"
+ #include "strata/kernels/fused_gr.hpp"
+ #include "strata/kernels/gfx_arch.hpp"
+ #include "strata/kernels/q8_1_finite.hpp"
+@@ -22,19 +23,30 @@ bool rdna_gr_enabled();
+ void rdna_gr_read_multi(const FusedGrArgs* a, int n_tok, float* scratch, void* stream,
+                         unsigned long long* sb = nullptr, int si = 0);
+ void rdna_gr_init();
++void rdna_gr_mark_bad(int dev);
+ 
+ #if defined(__HIP_PLATFORM_AMD__) && !defined(STRATA_HIP_GFX906)
+ namespace {
+ 
+-constexpr int N = 2560, HC = 4, D = N * HC, LR = 320, PR = LR + HC;
++constexpr int N = strata::core::kCompiledGeometry.n_embd;
++constexpr int HC = strata::core::kCompiledGeometry.hc;
++constexpr int D = N * HC, LR = strata::core::kCompiledGeometry.hc_lr, PR = LR + HC;
++static_assert(N == strata::core::kCompiledGeometry.n_embd && HC == strata::core::kCompiledGeometry.hc && LR == strata::core::kCompiledGeometry.hc_lr, "rdna_gr is compiled for core/geometry.hpp");
+ constexpr int H = N / 2;
+ constexpr int TH = 256, WV = TH / 32;
+ constexpr int HQ = H / 8 / 32;
+ constexpr int UC = 16;
+ constexpr int UB = N / UC;
++static_assert(HQ >= 1 && 32 * HQ * 8 == H, "the down read needs whole 32x8 blocks per half stream");
++static_assert(H % 4 == 0, "the down read loads float4");
++static_assert(LR % 32 == 0, "up reads LR / 8 uint4 per lane pair");
++static_assert(LR % (2 * WV) == 0, "the a8 inject row is rg = LR / (RW * WV)");
++static_assert(N % UC == 0, "up covers N in UC columns");
++static_assert(8 * UC <= TH, "T * UC lanes fit a block, the threads read one token each up to 8");
+ 
+ unsigned* g_gr_bar[64] = {};
+ int g_gr_can_fuse[64] = {};   // 0 unknown, 1 no, 2 yes
++int g_gr_off[64] = {};        // set by the verifier's check (fused_gr_check): the read disagreed, the default one runs
+ 
+ struct RdnaGr {
+     FusedGrArgs a[kFusedGrMaxT];
+@@ -375,22 +387,22 @@ __device__ __forceinline__ void up_body(const RdnaGr& m, const int bx) {
+     const int t = threadIdx.x;
+     const int rr = t >> 2, q = t & 3;
+     const int c = rr / UC, dd = rr - c * UC, d = bx * UC + dd, i = c * N + d;
+-    uint4 w[10];
+-    uint2 w8[10];
+-    float d8[10];
++    uint4 w[LR / 32];
++    uint2 w8[LR / 32];
++    float d8[LR / 32];
+     if constexpr (Q8) {
+         const int8_t* qu = reinterpret_cast<const int8_t*>(m.a[0].w_up);
+         const float* su = m.a[0].s_up;
+         const uint2* w2 = reinterpret_cast<const uint2*>(qu + (size_t) i * LR);
+ #pragma unroll
+-        for (int u = 0; u < 10; ++u) {
++        for (int u = 0; u < LR / 32; ++u) {
+             w8[u] = ntload2(w2 + q + 4 * u);
+             d8[u] = su[(size_t) i * (LR / 32) + ((q + 4 * u) >> 2)];
+         }
+     } else {
+         const uint4* w4 = reinterpret_cast<const uint4*>(m.a[0].w_up + (size_t) i * LR);
+ #pragma unroll
+-        for (int u = 0; u < 10; ++u) w[u] = ntload(w4 + q + 4 * u);
++        for (int u = 0; u < LR / 32; ++u) w[u] = ntload(w4 + q + 4 * u);
+     }
+     float rv[T], wn = m.a[0].w_norm[i];
+ #pragma unroll
+@@ -430,7 +442,7 @@ __device__ __forceinline__ void up_body(const RdnaGr& m, const int bx) {
+     for (int k = 0; k < T; ++k) {
+         float a = 0.0f;
+ #pragma unroll
+-        for (int u = 0; u < 10; ++u) {
++        for (int u = 0; u < LR / 32; ++u) {
+             const int j = (q + 4 * u) * 8;
+             if constexpr (A8) a = fmaf(d8[u] * lod[k][j >> 5], (float) dot8i(w8[u], *reinterpret_cast<const uint2*>(&loq[k][j >> 2])), a);
+             else if constexpr (Q8) a = dot8q(w8[u], d8[u], *reinterpret_cast<const float4*>(&lo[k][j]), *reinterpret_cast<const float4*>(&lo[k][j + 4]), a);
+@@ -521,7 +533,7 @@ void launch_gr(const RdnaGr& m, cudaStream_t st, unsigned long long* sb, int si,
+     if (sb) gpu_stamp(sb, si, st);
+     if (m.a[0].s_down != nullptr && m.a[0].s_up != nullptr) {
+         const bool fused_req = gr_fused_requested();
+-        constexpr int kFusedBlocks = (LR / (2 * WV) + 1) * 2 * HC;  // 168 blocks
++        constexpr int kFusedBlocks = (LR / (2 * WV) + 1) * 2 * HC;  // 136 on q4_lite, 168 on Flash-Next
+         if (fused_req && m.bar != nullptr && sb == nullptr && dev >= 0 && dev < 64) {
+             if (g_gr_can_fuse[dev] == 0) {
+                 int cus = 0, per = 0;
+@@ -559,10 +571,11 @@ bool rdna_gr_enabled() {
+         return 0;
+     }();
+     if (env == 0) return false;
++    int dev = 0;
++    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) return env == 1;
++    if (g_gr_off[dev]) return false;
+     if (env == 1) return true;
+     static int arch_ok[64] = {};
+-    int dev = 0;
+-    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) return false;
+     if (arch_ok[dev] == 0) {
+         cudaDeviceProp p{};
+         arch_ok[dev] = (cudaGetDeviceProperties(&p, dev) == cudaSuccess &&
+@@ -583,6 +596,11 @@ void rdna_gr_init() {
+     }
+ }
+ 
++// fused_gr_check found the rdna read disagreeing with the plain read on this card: the default read runs instead.
++void rdna_gr_mark_bad(int dev) {
++    if (dev >= 0 && dev < 64) g_gr_off[dev] = 1;
++}
++
+ void rdna_gr_read_multi(const FusedGrArgs* a, int n_tok, float* scratch, void* stream,
+                         unsigned long long* sb, int si) {
+     RdnaGr m;
+@@ -613,6 +631,7 @@ void rdna_gr_read_multi(const FusedGrArgs* a, int n_tok, float* scratch, void* s
+ bool rdna_gr_enabled() { return false; }
+ void rdna_gr_read_multi(const FusedGrArgs*, int, float*, void*, unsigned long long*, int) {}
+ void rdna_gr_init() {}
++void rdna_gr_mark_bad(int) {}
+ 
+ #endif
+ 
+diff --git a/engine/src/prefill/kernels.cu b/engine/src/prefill/kernels.cu
+index dabf28bbc..add4bc3b4 100644
+--- a/engine/src/prefill/kernels.cu
++++ b/engine/src/prefill/kernels.cu
+@@ -1,5 +1,6 @@
+ // src/prefill/kernels.cu - see include/strata/prefill/kernels.hpp.
+ #include "strata/prefill/kernels.hpp"
++#include "strata/prefill/qsa_query_rows.hpp"
+ #include "strata/prefill/gdn_chunk.hpp"
+ #include "strata/prefill/gdn_probe.hpp"
+ #include "strata/kernels/mrope.hpp"
+@@ -2532,7 +2533,7 @@ __global__ void rope_kernel(float* __restrict__ x, int64_t heads, int64_t dim, i
+ // the query) in ONE pass over a head's row.  The same arithmetic in the same order as the pair: the sum of squares goes
+ // through the same block_sum, the scaled value is (s * x) * w as a float (the pair stored it and reloaded it), and a
+ // rotated pair is rotated with rope_kernel's own expressions.  What changes is the traffic: the q chain read and wrote
+-// the 24 heads' rows four times (split, norm read, norm write, rope read/write), this reads the source once and writes
++// the query heads' rows four times (split, norm read, norm write, rope read/write), this reads the source once and writes
+ // the result once, and the rope runs in the block that already holds the row instead of 32-thread blocks.
+ // Idea: halo-box/strix-llama.cpp #213 ("fused RMS norm + multi-section RoPE", MIT, The ggml authors); the kernel is ours.
+ // in[t * in_ts + h * in_hs + d] -> out[t * out_ts + h * dim + d]; in and out may be the same buffer (a block reads its whole
+@@ -2579,18 +2580,17 @@ __global__ void __launch_bounds__(256) rms_rope_rows_kernel(const float* in, int
+         o[tid] = sv[tid];
+     }
+ }
+-__global__ void split_q_kernel(const float* __restrict__ qf, float* __restrict__ q, int64_t T) {
++__global__ void split_q_kernel(const float* __restrict__ qf, float* __restrict__ q, int64_t n) {
+     const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+-    if (i >= T * 24 * 256) return;
+-    const int64_t t = i / (24 * 256), h = (i / 256) % 24, d = i % 256;
+-    q[i] = qf[t * 24 * 512 + h * 512 + d];
++    if (i >= n) return;
++    q[i] = qf[CompiledQsaQueryRows::query_offset(i)];
+ }
+ __global__ void gate_attn_kernel(const float* __restrict__ a, const float* __restrict__ qf, uint16_t* __restrict__ o16,
+-                                 int64_t T, int64_t ld16) {
++                                 int64_t n, int64_t ld16) {
+     const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+-    if (i >= T * 24 * 256) return;
+-    const int64_t t = i / (24 * 256), h = (i / 256) % 24, d = i % 256;
+-    o16[t * ld16 + h * 256 + d] = hf(a[i] * (1.0f / (1.0f + expf(-qf[t * 24 * 512 + h * 512 + 256 + d]))));
++    if (i >= n) return;
++    const float gate = qf[CompiledQsaQueryRows::query_offset(i) + CompiledQsaQueryRows::head_dim];
++    o16[CompiledQsaQueryRows::output_offset(i, ld16)] = hf(a[i] * (1.0f / (1.0f + expf(-gate))));
+ }
+ 
+ // one block per (token, kv head, 64-value group); 64 threads. KV streaming: the pool page only if the block is
+@@ -3578,12 +3578,14 @@ void rms_rope_rows(const float* in, int64_t in_ts, int64_t in_hs, float* out, in
+     check("rms_rope_rows");
+ }
+ void split_q(const float* q_full, float* q, int64_t T, void* stream) {
+-    split_q_kernel<<<blocks_for(T * 24 * 256), 256, 0, (cudaStream_t) stream>>>(q_full, q, T);
++    const int64_t n = CompiledQsaQueryRows::elements(T);
++    split_q_kernel<<<blocks_for(n), 256, 0, (cudaStream_t) stream>>>(q_full, q, n);
+     check("split_q");
+ }
+ void gate_attn(const float* attn, const float* q_full, uint16_t* out16, int64_t T, void* stream, int64_t ld16) {
+-    gate_attn_kernel<<<blocks_for(T * 24 * 256), 256, 0, (cudaStream_t) stream>>>(attn, q_full, out16, T,
+-                                                                                ld16 > 0 ? ld16 : 24 * 256);
++    const int64_t n = CompiledQsaQueryRows::elements(T);
++    gate_attn_kernel<<<blocks_for(n), 256, 0, (cudaStream_t) stream>>>(attn, q_full, out16, n,
++                                                                      CompiledQsaQueryRows::output_stride(ld16));
+     check("gate_attn");
+ }
+ 
+diff --git a/engine/src/prefill/qsa_nr_parity.cu b/engine/src/prefill/qsa_nr_parity.cu
+index 3bfeb223c..dae920d26 100644
+--- a/engine/src/prefill/qsa_nr_parity.cu
++++ b/engine/src/prefill/qsa_nr_parity.cu
+@@ -1,6 +1,6 @@
+ // src/prefill/qsa_nr_parity.cu - the QSA layer's fused norm + rope (rms_rope_rows, STRATA_QSA_FUSE_NR) against the chain it
+ // replaces (split_q + rms_rows + rope), compared BIT FOR BIT over the whole output, for the three uses in the prompt path:
+-//   query   Qf [T, 24, 512] -> q [T, 24, 256]            (split, norm, rotate)
++//   query   Qf [T, heads, 512] -> q [T, heads, 256]            (split, norm, rotate)
+ //   key     Kc [T, 2, 256] in place                        (norm, rotate)
+ //   indexer q_idx [T, 4, 128] with row stride 512, in place (norm, rotate)
+ // Every output element is checked (not a sample), the output buffers are poisoned with NaN first, and T runs through
+@@ -8,6 +8,7 @@
+ //   qsa_nr_parity           the checks;   qsa_nr_parity --bench   and the timings at T = 2048 / 8191
+ #include "strata/kernels/rope_scaling.hpp"
+ #include "strata/prefill/kernels.hpp"
++#include "strata/core/geometry.hpp"
+ 
+ #include <cuda_runtime.h>
+ 
+@@ -66,9 +67,11 @@ int main(int argc, char** argv) {
+     }
+     const bool bench = argc > 1 && std::string(argv[1]) == "--bench";
+     const strata::kernels::RopeScaling& rs = strata::kernels::rope_scaling();
++    constexpr int64_t heads = strata::core::kCompiledGeometry.n_head;
++    constexpr int64_t width = heads * strata::core::kCompiledGeometry.head_dim;
+     const int64_t TMAX = 8191;
+     std::mt19937 rng(12345);
+-    std::vector<float> hqf((size_t) TMAX * 24 * 512), hk((size_t) TMAX * 512), hqi((size_t) TMAX * 512), wq(256), wk(256), wi(128);
++    std::vector<float> hqf((size_t) TMAX * (2 * width)), hk((size_t) TMAX * 512), hqi((size_t) TMAX * 512), wq(256), wk(256), wi(128);
+     fill(hqf, rng, 2.0f);
+     fill(hk, rng, 3.0f);
+     fill(hqi, rng, 1.5f);
+@@ -76,9 +79,9 @@ int main(int argc, char** argv) {
+     for (float& x : wk) x = 0.5f + std::abs(std::normal_distribution<float>(0.0f, 1.0f)(rng));
+     for (float& x : wi) x = 0.5f + std::abs(std::normal_distribution<float>(0.0f, 1.0f)(rng));
+     // a few rows with large and tiny magnitudes, and an all-zero row (rsqrt(eps))
+-    for (int d = 0; d < 256; ++d) { hqf[(size_t) 3 * 24 * 512 + 512 * 5 + d] = 0.0f; hqf[(size_t) 4 * 24 * 512 + d] *= 1e4f; hk[(size_t) 7 * 512 + d] *= 1e-6f; }
++    for (int d = 0; d < 256; ++d) { hqf[(size_t) 3 * (2 * width) + 512 * 5 + d] = 0.0f; hqf[(size_t) 4 * (2 * width) + d] *= 1e4f; hk[(size_t) 7 * 512 + d] *= 1e-6f; }
+     float *dqf = dalloc<float>(hqf.size()), *dk0 = dalloc<float>(hk.size()), *dk1 = dalloc<float>(hk.size()),
+-          *dq0 = dalloc<float>((size_t) TMAX * 24 * 256), *dq1 = dalloc<float>((size_t) TMAX * 24 * 256),
++          *dq0 = dalloc<float>((size_t) TMAX * width), *dq1 = dalloc<float>((size_t) TMAX * width),
+           *di0 = dalloc<float>(hqi.size()), *di1 = dalloc<float>(hqi.size()), *dwq = dalloc<float>(256), *dwk = dalloc<float>(256),
+           *dwi = dalloc<float>(128);
+     ck(cudaMemcpy(dqf, hqf.data(), hqf.size() * 4, cudaMemcpyHostToDevice), "up");
+@@ -92,30 +95,30 @@ int main(int argc, char** argv) {
+     for (int64_t T : Ts) {
+         for (int64_t p0 : P0s) {
+             // old chain
+-            ck(cudaMemset(dq0, 0xff, (size_t) T * 24 * 256 * 4), "poison");
+-            ck(cudaMemset(dq1, 0xff, (size_t) T * 24 * 256 * 4), "poison");
++            ck(cudaMemset(dq0, 0xff, (size_t) T * width * 4), "poison");
++            ck(cudaMemset(dq1, 0xff, (size_t) T * width * 4), "poison");
+             ck(cudaMemcpy(dk0, hk.data(), (size_t) T * 512 * 4, cudaMemcpyHostToDevice), "up");
+             ck(cudaMemcpy(dk1, hk.data(), (size_t) T * 512 * 4, cudaMemcpyHostToDevice), "up");
+             ck(cudaMemcpy(di0, hqi.data(), (size_t) T * 512 * 4, cudaMemcpyHostToDevice), "up");
+             ck(cudaMemcpy(di1, hqi.data(), (size_t) T * 512 * 4, cudaMemcpyHostToDevice), "up");
+             split_q(dqf, dq0, T, nullptr);
+-            rms_rows(dq0, dwq, T * 24, 256, 256, eps, nullptr);
+-            rope(dq0, T, 24, 256, 6144, p0, rs, nullptr);
++            rms_rows(dq0, dwq, T * heads, 256, 256, eps, nullptr);
++            rope(dq0, T, heads, 256, width, p0, rs, nullptr);
+             rms_rows(dk0, dwk, T * 2, 256, 256, eps, nullptr);
+             rope(dk0, T, 2, 256, 512, p0, rs, nullptr);
+             rms_rows(di0, dwi, T * 4, 128, 128, eps, nullptr);
+             rope(di0, T, 4, 128, 512, p0, rs, nullptr);
+             // fused
+-            rms_rope_rows(dqf, 24 * 512, 512, dq1, 6144, dwq, T, 24, 256, eps, p0, rs, nullptr);
++            rms_rope_rows(dqf, 2 * width, 512, dq1, width, dwq, T, heads, 256, eps, p0, rs, nullptr);
+             rms_rope_rows(dk1, 512, 256, dk1, 512, dwk, T, 2, 256, eps, p0, rs, nullptr);
+             rms_rope_rows(di1, 512, 128, di1, 512, dwi, T, 4, 128, eps, p0, rs, nullptr);
+             if (!ck(cudaDeviceSynchronize(), "sync")) return 1;
+             size_t f0 = 0, f1 = 0, f2 = 0;
+-            const size_t nq = diffs(download(dq0, (size_t) T * 24 * 256), download(dq1, (size_t) T * 24 * 256), f0);
++            const size_t nq = diffs(download(dq0, (size_t) T * width), download(dq1, (size_t) T * width), f0);
+             const size_t nk = diffs(download(dk0, (size_t) T * 512), download(dk1, (size_t) T * 512), f1);
+             const size_t ni = diffs(download(di0, (size_t) T * 512), download(di1, (size_t) T * 512), f2);
+             // the poison must be gone everywhere in the fused query output
+-            const std::vector<float> q1 = download(dq1, (size_t) T * 24 * 256);
++            const std::vector<float> q1 = download(dq1, (size_t) T * width);
+             size_t nan = 0;
+             for (float x : q1) nan += x != x;
+             const bool ok = nq == 0 && nk == 0 && ni == 0 && nan == 0;
+@@ -141,15 +144,15 @@ int main(int argc, char** argv) {
+             };
+             const float old_ms = time([&] {
+                 split_q(dqf, dq0, T, nullptr);
+-                rms_rows(dq0, dwq, T * 24, 256, 256, eps, nullptr);
+-                rope(dq0, T, 24, 256, 6144, 100, rs, nullptr);
++                rms_rows(dq0, dwq, T * heads, 256, 256, eps, nullptr);
++                rope(dq0, T, heads, 256, width, 100, rs, nullptr);
+                 rms_rows(dk0, dwk, T * 2, 256, 256, eps, nullptr);
+                 rope(dk0, T, 2, 256, 512, 100, rs, nullptr);
+                 rms_rows(di0, dwi, T * 4, 128, 128, eps, nullptr);
+                 rope(di0, T, 4, 128, 512, 100, rs, nullptr);
+             });
+             const float new_ms = time([&] {
+-                rms_rope_rows(dqf, 24 * 512, 512, dq1, 6144, dwq, T, 24, 256, eps, 100, rs, nullptr);
++                rms_rope_rows(dqf, 2 * width, 512, dq1, width, dwq, T, heads, 256, eps, 100, rs, nullptr);
+                 rms_rope_rows(dk1, 512, 256, dk1, 512, dwk, T, 2, 256, eps, 100, rs, nullptr);
+                 rms_rope_rows(di1, 512, 128, di1, 512, dwi, T, 4, 128, eps, 100, rs, nullptr);
+             });
+diff --git a/engine/tests/prefill/qsa_query_rows_test.cpp b/engine/tests/prefill/qsa_query_rows_test.cpp
+new file mode 100644
+index 000000000..8469b1cf5
+--- /dev/null
++++ b/engine/tests/prefill/qsa_query_rows_test.cpp
+@@ -0,0 +1,55 @@
++// Exercise the split/gate kernels' launch span and offsets. Distinct signed tags identify both
++// halves of every projected head without depending on float16 or sigmoid rounding.
++#include "strata/prefill/qsa_query_rows.hpp"
++
++#include <cstdio>
++#include <vector>
++
++using strata::prefill::QsaQueryRows;
++
++template<class Rows>
++bool check(int heads, int padding) {
++    constexpr int tokens = 65, dim = 256;
++    const int width = heads * dim, stride = width + padding;
++    const int count = tokens * width;
++    const int64_t ld16 = Rows::output_stride(padding ? stride : 0);
++    if (Rows::elements(tokens) != count || ld16 != stride) {
++        std::fprintf(stderr, "wrong launch span or stride (heads %d, padding %d)\n", heads, padding);
++        return false;
++    }
++
++    std::vector<int> projected(2 * count);
++    std::vector<int> want_gate(tokens * stride, 0), got_gate(tokens * stride, 0);
++    for (int t = 0; t < tokens; ++t) {
++        for (int h = 0; h < heads; ++h) {
++            for (int d = 0; d < dim; ++d) {
++                const int tag = t * width + h * dim + d + 1;
++                const int head_start = t * (2 * width) + h * (2 * dim);
++                projected[head_start + d] = tag;
++                projected[head_start + dim + d] = -tag;
++                want_gate[t * stride + h * dim + d] = -tag;
++            }
++        }
++    }
++    for (int64_t i = 0; i < Rows::elements(tokens); ++i) {
++        const int64_t q = Rows::query_offset(i);
++        if (projected.at(q) != i + 1) {
++            std::fprintf(stderr, "wrong Q at lane %lld (heads %d)\n", (long long) i, heads);
++            return false;
++        }
++        got_gate.at(Rows::output_offset(i, ld16)) = projected.at(q + Rows::head_dim);
++    }
++    if (got_gate != want_gate) {   // includes every padding slot
++        std::fprintf(stderr, "wrong gate rows (heads %d, padding %d)\n", heads, padding);
++        return false;
++    }
++    return true;
++}
++
++int main() {
++    for (int pad : {0, 64}) {
++        if (!check<QsaQueryRows<16, 256>>(16, pad) || !check<QsaQueryRows<24, 256>>(24, pad) ||
++            !check<strata::prefill::CompiledQsaQueryRows>(strata::core::kCompiledGeometry.n_head, pad)) return 1;
++    }
++    return 0;
++}
+diff --git a/terminal/serve/frontend.py b/terminal/serve/frontend.py
+index e1c2b5174..0e6297edb 100644
+--- a/terminal/serve/frontend.py
++++ b/terminal/serve/frontend.py
+@@ -65,6 +65,8 @@ class ChatTemplate:
+         self.source = Path(path).read_text(encoding="utf-8")
+         self._is_hy4 = "<tool_calls{}>" in self.source or "<\uff5creasoning_mode" in self.source
+         self._is_inkling2 = "<|content_invoke_tool_json|>" in self.source or "tool_declare<|content_xml|>" in self.source
++        from serve import qwen4_dialect as _qwen4_dialect
++        self._is_qwen4 = _qwen4_dialect.is_qwen4_template(self.source)           # Qwen4-35B-A3B (serve/qwen4_dialect.py): `Reasoning effort is set to X.`, levels off / low / high / xhigh
+         self.template = env.from_string(self.source)
+         self.caps = self._detect_caps()
+ 
+@@ -199,6 +201,10 @@ def use_family(family: str | None) -> None:
+         from serve import inkling_dialect
+         EFFORT.update(inkling_dialect.EFFORT)
+         return
++    if family == "qwen4":                                    # Qwen4-35B-A3B: high is high (not xhigh), medium is high, max is xhigh
++        from serve import qwen4_dialect
++        EFFORT.update(qwen4_dialect.EFFORT)
++        return
+     EFFORT.update(_EFFORT_QWEN)
+ 
+ 
+@@ -215,6 +221,9 @@ def effort_kwargs(value) -> dict:
+     if _FAMILY == "inkling2":
+         from serve import inkling_dialect
+         return {"reasoning_effort": inkling_dialect.normalize_effort(value)}
++    if _FAMILY == "qwen4":
++        from serve import qwen4_dialect
++        return qwen4_dialect.effort_kwargs(value)
+     key = str(value).strip().lower()
+     if key not in EFFORT:
+         raise ValueError(f"unknown reasoning effort {value!r}: use none, low, medium or high")
+diff --git a/terminal/serve/qwen4_dialect.py b/terminal/serve/qwen4_dialect.py
+new file mode 100644
+index 000000000..3c1e1a9bd
+--- /dev/null
++++ b/terminal/serve/qwen4_dialect.py
+@@ -0,0 +1,72 @@
++"""Qwen4-35B-A3B's chat protocol, as serve needs it (the template is tests/data/qwen4/chat_template.jinja = tokenizer-compat/chat_template.jinja of the HF repo).
++
++What differs from the Qwen3.8-Flash-Next template serve already knows (checked by tools/qwen4_tok_intake.py against the reference encoder and the owner's BF16
++transcripts: every prompt token count equal, 8 turns up to 55,708 tokens):
++
++  * Effort words are `xhigh`, `high`, `low`, `off` (default `high`).  The template writes `Reasoning effort is set to <word>.` as the whole system header and raises on
++    anything else: `medium` and `max` are errors, and `enable_thinking=false` with a level other than `off` (or `enable_thinking=true` with `off`) is an error.
++    Flash-Next's map sends `high` to `xhigh` and `medium` to `medium`: both are wrong here (`EFFORT` below is the Qwen4 map).
++  * Thinking ON ends the generation prompt with `<think>` (no newline), OFF with `<think></think>`.  History turns are `<think>REASONING</think>CONTENT` with no newlines;
++    with `reasoning_effort` off and no reasoning the turn is `<think></think>CONTENT`.
++  * `preserve_thinking` (default true) keeps the reasoning of earlier turns; false keeps only the reasoning on and after the last user turn.
++  * Tool calls are the Qwen3-coder XML serve's OutputParser already reads (`<tool_call>\n<function=NAME>\n<parameter=K>\nV\n</parameter>\n</function>\n</tool_call>`);
++    a tool result is its own turn `<|im_start|>tool\n...\n<|im_end|>`, not a user turn with `<tool_response>`.
++  * Stop ids: <|im_end|> 248046 and <|endoftext|> 248044.  Sampling defaults: thinking temperature 1.0 / top_p 0.95 / top_k 20; non-thinking 0.7 / 0.8 / 20 with presence penalty 1.5.
++"""
++from __future__ import annotations
++
++SIGNATURE = "Reasoning effort is set to"            # the system header every Qwen4 prompt starts with (template source)
++EFFORTS = ("xhigh", "high", "low", "off")
++EOS_IDS = (248046, 248044)                          # <|im_end|>, <|endoftext|>
++THINK_ID, THINK_END_ID = 248068, 248069
++TOOL_CALL_ID, TOOL_CALL_END_ID = 248058, 248059
++SAMPLING_THINKING = {"temperature": 1.0, "top_p": 0.95, "top_k": 20, "min_p": 0.0, "presence_penalty": 0.0, "repetition_penalty": 1.0}
++SAMPLING_NON_THINKING = {"temperature": 0.7, "top_p": 0.8, "top_k": 20, "min_p": 0.0, "presence_penalty": 1.5, "repetition_penalty": 1.0}
++
++#: a client's word -> the template's `reasoning_effort` (None: thinking off)
++EFFORT = {"none": None, "off": None, "minimal": None, "disabled": None, "false": None,
++          "low": "low", "medium": "high", "high": "high", "xhigh": "xhigh", "max": "xhigh", "maximum": "xhigh"}
++
++
++def is_qwen4_template(source: str) -> bool:
++    """True for the Qwen4 template: the effort header and the Qwen3-coder tool-call form together."""
++    return SIGNATURE in source and "<function={function-name}>" in source
++
++
++def effort_kwargs(value) -> dict:
++    """A client's reasoning effort -> the template kwargs.  Off is `enable_thinking=False` (the template maps it to `off`)."""
++    if value is None or value == "":
++        return {}
++    if value is False:
++        return {"enable_thinking": False}
++    key = str(value).strip().lower()
++    if key not in EFFORT:
++        raise ValueError(f"unknown reasoning effort {value!r}: use off, low, high or xhigh")
++    level = EFFORT[key]
++    return {"enable_thinking": False} if level is None else {"reasoning_effort": level}
++
++
++def template_kwargs(kwargs: dict) -> dict:
++    """Request kwargs (possibly raw `chat_template_kwargs`) made safe for the template: an unknown or conflicting pair would make it raise.
++    `reasoning_effort: off` becomes `enable_thinking: False`; `enable_thinking: False` wins over a level; `medium` / `max` are mapped like a client word."""
++    out = dict(kwargs or {})
++    eff = out.get("reasoning_effort")
++    if eff is not None:
++        key = str(eff).strip().lower()
++        level = EFFORT.get(key, "high")
++        if level is None:
++            out.pop("reasoning_effort")
++            out["enable_thinking"] = False
++        else:
++            out["reasoning_effort"] = level
++    if out.get("enable_thinking") is False:
++        out.pop("reasoning_effort", None)
++    elif out.get("enable_thinking") is True and out.get("reasoning_effort") == "off":
++        out.pop("reasoning_effort")
++    return out
++
++
++def thinking_enabled(kwargs: dict) -> bool:
++    """Does the rendered generation prompt end inside `<think>` (the parser then starts in reasoning)?  Off is `enable_thinking=False` or `reasoning_effort='off'`."""
++    kw = kwargs or {}
++    return kw.get("enable_thinking") is not False and str(kw.get("reasoning_effort")).lower() != "off"
+diff --git a/terminal/serve/server.py b/terminal/serve/server.py
+index 962db563e..b23135371 100644
+--- a/terminal/serve/server.py
++++ b/terminal/serve/server.py
+@@ -297,6 +297,7 @@ from serve.server_parts.http_api import (  # noqa: F401  (moved unchanged, file
+     origins_of,
+     parse_config_text,
+     read_config,
++    mtp_greedy_default,
+     request_asks_sampling,
+     sampling_defaults_from_config,
+     split_joined_args,
+@@ -334,6 +335,7 @@ from serve import hy4_kind  # noqa: E402
+ from serve import hy4_dialect  # noqa: E402
+ from serve import inkling_kind  # noqa: E402
+ from serve import inkling_dialect  # noqa: E402
++from serve import qwen4_dialect  # noqa: E402
+ from serve.webfiles import subtree_file as web_subtree_file  # noqa: E402
+ from strata_control import engine_component  # noqa: E402
+ from strata_control import tls  # noqa: E402
+@@ -3559,6 +3561,19 @@ class Vision:
+         shutil.rmtree(self.dir, ignore_errors=True)
+ 
+ 
++def _is_qwen4_cfg(cfg: dict) -> bool:
++    """True when the run config is for Qwen4-35B-A3B (q4_lite arch or model name)."""
++    if not isinstance(cfg, dict):
++        return False
++    if cfg.get("arch") == "qwen4exp_q4_lite":
++        return True
++    for key in ("model", "model_name"):
++        val = cfg.get(key)
++        if isinstance(val, str) and "qwen4-35b" in val.lower():
++            return True
++    return False
++
++
+ def effort_end_args(cfg: dict, exe: str, tok) -> list[str] | None:
+     """#458 (opt-in): the engine arguments for "effort_position": "end" - the id of "system" as --tail-role-token, so
+     the engine checkpoints in front of the trailing effort turn - or None when the config leaves it at the top (the
+@@ -3569,6 +3584,8 @@ def effort_end_args(cfg: dict, exe: str, tok) -> list[str] | None:
+         raise ValueError(f'"effort_position" must be "start" (the default) or "end", not {pos!r}')
+     if pos == "start":
+         return None
++    if _is_qwen4_cfg(cfg):                     # Qwen4-35B-A3B: its template writes the level as the first system turn (`Reasoning effort is set to X.`, every level, default high), so the level never moves to the end
++        return None
+     try:
+         with open(engine_binary(exe, cfg), "rb") as f:
+             known = b"--tail-role-token" in f.read()
+@@ -4314,6 +4331,8 @@ class Service:
+     def set_family(self, family: str | None) -> None:
+         """The model family (None: the Qwen form this server was written for)."""
+         self.family = family
++        if family == "qwen4":                                 # <|im_end|> 248046 and <|endoftext|> 248044 end a turn (serve/qwen4_dialect.py)
++            self.stop_ids = set(self.stop_ids) | set(qwen4_dialect.EOS_IDS)
+         import serve.frontend as _frontend
+         _frontend.use_family(family)
+ 
+@@ -5434,6 +5453,8 @@ class Service:
+             on = bool(tk["enable_thinking"])
+             rendered = self.template.render(inkling_dialect.prepare_messages(messages, has_tools=bool(tools), thinking=on), tools=tools, **tk)
+             return inkling_dialect.finish_prompt(rendered, has_tools=bool(tools), thinking=on)
++        if getattr(self, "family", None) == "qwen4":   # Qwen4-35B-A3B: its own levels (serve/qwen4_dialect.py); the history is at the request's level, no effort-end rewrite
++            return self.template.render(messages, tools=tools, **qwen4_dialect.template_kwargs(kwargs))
+         effort = kwargs.get("reasoning_effort")
+         off = kwargs.get("enable_thinking") is False
+         if not self.effort_end or (not off and effort in (None, "", "xhigh", "high")):
+@@ -5704,7 +5725,10 @@ class Service:
+             if isinstance(req, dict):
+                 req["strata_effort"] = word      # (the default budget of this level: reasoning_budget)
+             return ids, level > 0.0 and not force, max_new
+-        return ids, kwargs.get("enable_thinking", True) is not False, max_new
++        thinking_on = (qwen4_dialect.thinking_enabled(qwen4_dialect.template_kwargs(kwargs))
++                       if getattr(self, "family", None) == "qwen4"
++                       else kwargs.get("enable_thinking", True) is not False)
++        return ids, thinking_on, max_new
+ 
+     PREFIX_END = "\u0001strata-prefix-end\u0001"          # marks where a message's shared part ends in the rendered prompt
+ 
+@@ -5749,6 +5773,8 @@ class Service:
+             if self.inkling:
+                 marked = inkling_dialect.prepare_messages(marked)
+                 kw = inkling_dialect.template_kwargs(kw)
++            elif getattr(self, "family", None) == "qwen4":
++                kw = qwen4_dialect.template_kwargs(kw)
+             text = self.template.render(marked, tools=marked_tools, **kw)
+             cut = text.find(self.PREFIX_END)
+             if cut >= 0:
+@@ -5872,9 +5898,14 @@ class Service:
+         `force` (forced_call): the opening of the call the reply must make - see prepare()."""
+         # the model card's sampling for this thinking state, then the config's block, then the Chat settings shared with
+         # apps; the request's own fields win over all of them
+-        # #3354: when MTP drafting is active (has_mtp) and the request does not explicitly ask for sampling,
+-        # omitted sampling parameters remain greedy so MTP drafts are not silently disabled by model card defaults.
+-        mtp_greedy = self.has_mtp and not request_asks_sampling(sampling, self.shared, self.sampling_defaults)
++        # #3354: when MTP drafting is active (has_mtp) and the request does not explicitly ask for sampling, a family whose engine drafts only
++        # greedy requests (Qwen3.6, http_api.GREEDY_FOR_DRAFTS) stays greedy, so the MTP drafts are not silently disabled by the model card.
++        # Every other family keeps the card (#7070: Flash-Next / Gyro drafts sampled requests fine).
++        mtp_greedy = mtp_greedy_default(self.model_arch, self.has_mtp, sampling, self.shared, self.sampling_defaults)
++        if mtp_greedy and not getattr(self, "_mtp_greedy_said", False):
++            self._mtp_greedy_said = True
++            print("[strata] a request that names no sampling runs greedy on this model so its MTP drafts can run; send temperature / top_p / top_k "
++                  "with the request, or a \"sampling\" block in the run config, for the model card's sampling", flush=True)
+         card = {} if mtp_greedy else model_card_sampling(
+             self.model_arch, thinking,
+             greedy=asks_greedy(sampling, self.shared, self.sampling_defaults),
+@@ -8000,7 +8031,7 @@ def make_handler(svc: Service):
+             if not svc.loaded() and not getattr(svc.engine, "unloaded", False):
+                 self._json(503, {"error": {"message": "the engine is not running"}})
+                 return
+-            card_defaults = {} if (svc.has_mtp and not request_asks_sampling(svc.shared, svc.sampling_defaults)) else \
++            card_defaults = {} if mtp_greedy_default(svc.model_arch, svc.has_mtp, svc.shared, svc.sampling_defaults) else \
+                 model_card_sampling(svc.model_arch, True, greedy=asks_greedy(svc.shared, svc.sampling_defaults))
+             defaults = {**card_defaults,
+                         **svc.sampling_defaults, **svc.shared}
+@@ -9514,7 +9545,7 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
+     svc.queue_timeout_s = float(queue_timeout) if queue_timeout is not None else None
+     if a.engine == "strata":                            # the model card's sampling when nothing else is said (see MODEL_CARD_SAMPLING)
+         svc.model_arch = cfg.get("arch") or "qwen4exp"
+-        svc.set_family("hy4" if svc.hy4 else "inkling2" if svc.inkling else None)
++        svc.set_family("hy4" if svc.hy4 else "inkling2" if svc.inkling else "qwen4" if (_is_qwen4_cfg(cfg) or getattr(svc.template, "_is_qwen4", False)) else None)
+         if svc.hy4:
+             svc._force_text = hy4_dialect.force_text
+         elif svc.inkling:
+@@ -9564,7 +9595,7 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
+     svc.keep_awake = KeepAwake.create(cfg.get("prevent_sleep") is True)      # #1727: opt-in, Windows only
+     if cfg.get("reasoning_effort") is not None:         # #1641: the thinking level of requests that name none
+         try:
+-            svc.config_effort = clean_shared_defaults({"reasoning_effort": cfg["reasoning_effort"]}, hy4=hy4_kind.is_hy4(cfg)).get("reasoning_effort")
++            svc.config_effort = clean_shared_defaults({"reasoning_effort": cfg["reasoning_effort"]}, hy4=hy4_kind.is_hy4(cfg), qwen4=(svc.family == "qwen4")).get("reasoning_effort")
+         except ValueError as e:
+             raise SystemExit(f"[strata] config {e}")
+         if svc.config_effort:
+diff --git a/terminal/serve/server_parts/http_api.py b/terminal/serve/server_parts/http_api.py
+index c7d248756..d372c4d47 100644
+--- a/terminal/serve/server_parts/http_api.py
++++ b/terminal/serve/server_parts/http_api.py
+@@ -332,7 +332,7 @@ SHARED_KEYS = ("reasoning_effort", "reasoning_budget_tokens", "temperature", "to
+                "experimental_speed_projection")
+ 
+ 
+-def load_shared_settings(path, warn=print, *, hy4: bool = False) -> dict:
++def load_shared_settings(path, warn=print, *, hy4: bool = False, qwen4: bool = False) -> dict:
+     """The Chat settings kept next to a config between starts, read so that one bad key cannot erase the others.
+ 
+     The strict reader below belongs to POST /settings, where a client is there to be told which key is wrong and can
+@@ -363,7 +363,7 @@ def load_shared_settings(path, warn=print, *, hy4: bool = False) -> dict:
+     return out
+ 
+ 
+-def clean_shared_defaults(d, hy4: bool = False) -> dict:
++def clean_shared_defaults(d, hy4: bool = False, qwen4: bool = False) -> dict:
+     """The Chat settings other apps get (POST /settings): only known keys, each checked; ValueError names a bad one."""
+     if d is None:
+         return {}
+@@ -379,8 +379,9 @@ def clean_shared_defaults(d, hy4: bool = False) -> dict:
+                 value = "max"
+             elif hy4 and value == "no_think":
+                 value = "none"
+-            if value not in ("none", "low", "medium", "high") + (("max",) if hy4 else ()):    # Hy4's template also has max
++            if value not in ("none", "low", "medium", "high") + (("max",) if hy4 else ()) + (("xhigh",) if qwen4 else ()):    # Hy4's template also has max, Qwen4-35B-A3B's thinking effort has xhigh
+                 raise ValueError("reasoning_effort: none, low, medium, high or max" if hy4
++                                 else "reasoning_effort: none, low, medium, high or xhigh" if qwen4
+                                  else "reasoning_effort: none, low, medium or high")
+         elif key == "temperature":
+             if not number or not 0 <= value <= 2:
+@@ -640,6 +641,9 @@ MODEL_CARD_SAMPLING = {
+     "hy4flash": {"thinking": {"temperature": 0.9, "top_p": 1.0},
+                  "instruct": {"temperature": 0.9, "top_p": 1.0}},
+ }
++# Qwen4-35B-A3B (arch qwen4exp_q4_lite; serve/qwen4_dialect.py SAMPLING_THINKING / SAMPLING_NON_THINKING): thinking 1.0 / 0.95 / 20, non-thinking 0.7 / 0.8 / 20 with presence penalty 1.5
++MODEL_CARD_SAMPLING["qwen4exp_q4_lite"] = {"thinking": {"temperature": 1.0, "top_p": 0.95, "top_k": 20},
++                                           "instruct": {"temperature": 0.7, "top_p": 0.8, "top_k": 20, "presence_penalty": 1.5}}
+ 
+ 
+ # The card's penalties: a greedy request must not get them (see model_card_sampling)
+@@ -660,6 +664,18 @@ def request_asks_sampling(*layers) -> bool:
+     return False
+ 
+ 
++# #3354: the families whose engine drafts only for a strictly greedy request, so the model card's sampling (Qwen3.6's presence_penalty 1.5)
++# switches the MTP drafts off ("drafts accepted 0 of 0").  Flash-Next (qwen4exp: Qwen3.8, Gyro) and Hy4-Flash verify the drafts of sampled
++# requests, so for them the card stays the default of a request that names no sampling (#7070: Gyro-S solved far fewer tasks when it ran greedy).
++GREEDY_FOR_DRAFTS = frozenset({"qwen35moe"})
++
++
++def mtp_greedy_default(arch, has_mtp, *layers) -> bool:
++    """True when a request that names no sampling should run greedy instead of with the model card's sampling: the engine has an MTP
++    drafter, its family drafts only greedy requests (GREEDY_FOR_DRAFTS), and no layer (request, Chat settings, config block) names any."""
++    return bool(has_mtp) and arch in GREEDY_FOR_DRAFTS and not request_asks_sampling(*layers)
++
++
+ def model_card_sampling(arch, thinking, greedy=False) -> dict:
+     """The model card's sampling for the family `arch` and the thinking state ({} for an unknown or unset family).
+     `greedy` (temperature 0 asked for, see asks_greedy): without the card's penalties, so a greedy request stays greedy.
+diff --git a/terminal/serve/test_model_card_sampling.py b/terminal/serve/test_model_card_sampling.py
+index 1337aa31a..775f4c318 100644
+--- a/terminal/serve/test_model_card_sampling.py
++++ b/terminal/serve/test_model_card_sampling.py
+@@ -165,6 +165,29 @@ class ModelCardSampling(unittest.TestCase):
+         self.assertNotIn("temperature", k)
+         self.assertNotIn("penalty_present", k)
+ 
++    def test_flash_next_keeps_the_card_with_mtp(self):
++        # #7070: Flash-Next (Qwen3.8, Gyro) verifies the drafts of sampled requests, so a request that names no sampling keeps the card's
++        # thinking sampling on an MTP / DFlash2 setup (0.2.20 and 0.2.21 sent it greedy).  Only Qwen3.6 (the #3354 case) stays greedy.
++        self.svc.model_arch = "qwen4exp"
++        self.svc.has_mtp = True
++        k = self.keys(reasoning_effort="medium")
++        for want in ("temperature=1.0", "top_p=0.95", "top_k=20"):
++            self.assertIn(want, k)
++        self.assertNotIn("penalty_present", k)
++        self.assertIn("penalty_present=1.5", self.keys(reasoning_effort="none"))     # the instruct card, as before
++        self.svc.has_mtp = False
++        self.assertIn("temperature=1.0", self.keys(reasoning_effort="medium"))
++
++    def test_mtp_greedy_default_table(self):
++        from serve.server_parts.http_api import GREEDY_FOR_DRAFTS, mtp_greedy_default
++        self.assertEqual(GREEDY_FOR_DRAFTS, frozenset({"qwen35moe"}))
++        self.assertTrue(mtp_greedy_default("qwen35moe", True, {}, {}, {}))
++        self.assertFalse(mtp_greedy_default("qwen35moe", False, {}, {}, {}))
++        self.assertFalse(mtp_greedy_default("qwen35moe", True, {"temperature": 0.6}, {}, {}))
++        self.assertFalse(mtp_greedy_default("qwen35moe", True, {}, {}, {"top_k": 20}))
++        for arch in ("qwen4exp", "hy4flash", "deepseek41", None):
++            self.assertFalse(mtp_greedy_default(arch, True, {}, {}, {}), arch)
++
+     def test_request_asks_sampling(self):
+         self.assertFalse(request_asks_sampling())
+         self.assertFalse(request_asks_sampling({}))
+diff --git a/terminal/serve/test_qwen4_dialect.py b/terminal/serve/test_qwen4_dialect.py
+new file mode 100644
+index 000000000..7bb32707d
+--- /dev/null
++++ b/terminal/serve/test_qwen4_dialect.py
+@@ -0,0 +1,78 @@
++"""Unit tests for Qwen4-35B-A3B dialect, effort mapping, sampling defaults, and server/frontend wiring."""
++from __future__ import annotations
++
++import sys
++import unittest
++from pathlib import Path
++
++TERMINAL = Path(__file__).resolve().parents[1]
++for p in (TERMINAL, TERMINAL / "tools"):
++    if str(p) not in sys.path:
++        sys.path.insert(0, str(p))
++
++from serve import frontend as F
++from serve import qwen4_dialect as D
++from serve import server as S
++from serve.server_parts.http_api import clean_shared_defaults, model_card_sampling, mtp_greedy_default
++
++
++class Qwen4Dialect(unittest.TestCase):
++    def test_template_detection(self):
++        qwen4_src = "Reasoning effort is set to high. <tool_call>\n<function={function-name}>\n</tool_call>"
++        self.assertTrue(D.is_qwen4_template(qwen4_src))
++        self.assertFalse(D.is_qwen4_template((TERMINAL / "serve" / "chat_template.jinja").read_text(encoding="utf-8")))
++
++    def test_effort_kwargs_mapping(self):
++        self.assertEqual(D.effort_kwargs(None), {})
++        self.assertEqual(D.effort_kwargs(""), {})
++        self.assertEqual(D.effort_kwargs(False), {"enable_thinking": False})
++        for off in ("none", "off", "minimal", "disabled", "false"):
++            self.assertEqual(D.effort_kwargs(off), {"enable_thinking": False})
++        self.assertEqual(D.effort_kwargs("low"), {"reasoning_effort": "low"})
++        self.assertEqual(D.effort_kwargs("medium"), {"reasoning_effort": "high"})
++        self.assertEqual(D.effort_kwargs("high"), {"reasoning_effort": "high"})
++        self.assertEqual(D.effort_kwargs("xhigh"), {"reasoning_effort": "xhigh"})
++        self.assertEqual(D.effort_kwargs("max"), {"reasoning_effort": "xhigh"})
++        with self.assertRaises(ValueError):
++            D.effort_kwargs("ultra")
++
++    def test_template_kwargs_sanitization(self):
++        self.assertEqual(D.template_kwargs({"reasoning_effort": "medium"}), {"reasoning_effort": "high"})
++        self.assertEqual(D.template_kwargs({"reasoning_effort": "max"}), {"reasoning_effort": "xhigh"})
++        self.assertEqual(D.template_kwargs({"reasoning_effort": "off"}), {"enable_thinking": False})
++        self.assertEqual(D.template_kwargs({"enable_thinking": False, "reasoning_effort": "low"}), {"enable_thinking": False})
++        self.assertEqual(D.template_kwargs({"enable_thinking": True, "reasoning_effort": "off"}), {"enable_thinking": False})
++
++    def test_thinking_enabled(self):
++        self.assertTrue(D.thinking_enabled({}))
++        self.assertTrue(D.thinking_enabled({"reasoning_effort": "high"}))
++        self.assertFalse(D.thinking_enabled({"enable_thinking": False}))
++        self.assertFalse(D.thinking_enabled({"reasoning_effort": "off"}))
++
++    def test_server_and_frontend_wiring(self):
++        cfg = {"model": "Qwen4-35B-A3B-UD-Q4_K_XL", "effort_position": "end"}
++        self.assertTrue(S._is_qwen4_cfg(cfg))
++        self.assertIsNone(S.effort_end_args(cfg, "nonexistent", None))
++        with self.assertRaises(ValueError):
++            S.effort_end_args({"model": "Qwen4-35B-A3B-UD-Q4_K_XL", "effort_position": "bogus"}, "nonexistent", None)
++
++        try:
++            F.use_family("qwen4")
++            self.assertEqual(F.effort_kwargs("high"), {"reasoning_effort": "high"})
++            self.assertEqual(F.effort_kwargs("medium"), {"reasoning_effort": "high"})
++            self.assertEqual(F.effort_kwargs("max"), {"reasoning_effort": "xhigh"})
++            self.assertEqual(F.effort_kwargs("off"), {"enable_thinking": False})
++        finally:
++            F.use_family(None)
++
++        self.assertEqual(clean_shared_defaults({"reasoning_effort": "xhigh"}, qwen4=True), {"reasoning_effort": "xhigh"})
++        self.assertEqual(model_card_sampling("qwen4exp_q4_lite", True), {"temperature": 1.0, "top_p": 0.95, "top_k": 20})
++        self.assertEqual(model_card_sampling("qwen4exp_q4_lite", False),
++                         {"temperature": 0.7, "top_p": 0.8, "top_k": 20, "presence_penalty": 1.5})
++        self.assertFalse(mtp_greedy_default("qwen4exp_q4_lite", True, {}, {}, {}))
++        self.assertFalse(mtp_greedy_default("qwen4exp", True, {}, {}, {}))
++        self.assertTrue(mtp_greedy_default("qwen35moe", True, {}, {}, {}))
++
++
++if __name__ == "__main__":
++    unittest.main()
