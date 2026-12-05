@@ -11,12 +11,13 @@ bool hcs_enabled() {
 }
 }
 void hc_row_split_prepare(int card, bool peer, int lanes, unsigned* errors) {
-    if (!hcs_enabled()) {
-        if (env_flag("FNX_PF_HC_DOWN_Q8")) throw std::runtime_error("FNX_PF_HC_DOWN_Q8 requires FNX_PF_HC_ROW_SPLIT");
+    if (!hcs_enabled()) return;
+    if (lanes != 1) {
+        if (card == 0) std::fprintf(stderr, "fnx: HC row split disabled for %d lanes (single-lane only)\n", lanes);
         return;
     }
-    if (!peer || lanes != 1 || card < 0 || card > 1 || !attn_head_split())
-        throw std::runtime_error("HC row split requires two probed peers, one lane and head split");
+    if (!peer || card < 0 || card > 1 || !attn_head_split())
+        throw std::runtime_error("HC row split requires two probed peers and head split");
     int dev = -1; ckc(cudaGetDevice(&dev), "HC split device");
     hipDeviceProp_t prop{}; ckc(hipGetDeviceProperties(&prop, dev), "HC split properties");
     if (std::string(prop.gcnArchName).find("gfx1100") != 0)
@@ -49,7 +50,7 @@ bool hcs_down(Engine::Pf& p, const Q8S& w, int rows, cudaStream_t stream) {
     int card = -1;
     for (int c = 0; c < 2; ++c) if (hcs_states[c].dev == p.dev) card = c;
     if (card < 0 || !hcs_states[card].mail.data || !hcs_states[1-card].mail.data)
-        throw std::runtime_error("HC split mailboxes not initialized");
+        return false;
     const auto own = hcs_states[card].mail, peer = hcs_states[1-card].mail;
     const int boundary = ((rows + 127) / 128) * 64;
     const int first = card ? boundary : 0, count = card ? rows - boundary : boundary;

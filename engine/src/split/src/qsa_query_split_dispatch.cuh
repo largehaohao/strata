@@ -19,8 +19,12 @@ void qsx_check(cudaError_t error, const char* what) {
 
 void qsa_query_split_prepare(int card, bool peer_on, int lanes, unsigned* errors) {
     if (!qsx_enabled()) return;
-    if (!peer_on || lanes != 1 || !attn_head_split() || card < 0 || card > 1)
-        throw std::runtime_error("QSA query split needs the probed peer link, head split and one lane");
+    if (lanes != 1) {
+        if (card == 0) std::fprintf(stderr, "fnx: QSA query split disabled for %d lanes (single-lane only)\n", lanes);
+        return;
+    }
+    if (!peer_on || !attn_head_split() || card < 0 || card > 1)
+        throw std::runtime_error("QSA query split needs the probed peer link and head split");
     for (const char* key : {"FNX_PF_QSA_WIDE", "FNX_QSA_PAIRED", "FNX_QSA_SAMPLE_PIVOT",
                             "FNX_PF_QSA_SAMPLE", "FNX_PF_QSA_SAMPLE_LONG", "FNX_QSA_COALESCED"})
         if (!env_flag(key)) throw std::runtime_error(std::string("QSA query split requires ") + key);
@@ -87,7 +91,7 @@ bool qsa_query_split(const float* q, const uint16_t* pooled, const KvPages& page
     if (!qsx_enabled() || stride < qsx_min_stride() || rows < qsx_min_rows() || rows > 512 ||
         host_position < qsx_min_pos() || max_pools > QSA_PAIR_MAX_POOLS) return false;
     if (card < 0 || card > 1 || !qsx_mail[card].data || !qsx_mail[1-card].data)
-        throw std::runtime_error("QSA query split mailbox not initialized");
+        return false;
     const auto s = (cudaStream_t)stream;
     const auto own = qsx_mail[card], peer = qsx_mail[1-card];
     k_idx_score_tc_wide<true><<<dim3((max_pools + 255) / 256, (rows + 3) / 4), 256, 0, s>>>(

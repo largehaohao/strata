@@ -649,6 +649,10 @@ void pf_hc_read(Engine::Pf& p, float* R, const float* bo, const float* inj_prev,
 #if FNX_HIP
         if (p.q8_gsu3) fused_down = strata_pf_q8_gsu3_f16(reinterpret_cast<const uint16_t*>(p.xh),
             w_down.q, w_down.d, p.lo32, C, LR, D, LR, LR, 0, s);
+        static const bool hcdown_q8 = env_flag("FNX_PF_HC_DOWN_Q8");
+        if (!fused_down && hcdown_q8 && p.native_gemm && !p.f16acc && C >= 64 && C <= 4096)
+            fused_down = strata_pf_hcdown_q8_f16_nk(reinterpret_cast<const uint16_t*>(p.xh),
+                w_down.q, w_down.d, p.lo32, C, LR, D, s);
 #endif
         if (!fused_down) {
             k_q8s_f16<<<grid_for((size_t) LR * D), 256, 0, s>>>(w_down.q, w_down.d, (size_t) LR * D, p.wh);

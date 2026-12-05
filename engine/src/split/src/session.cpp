@@ -806,7 +806,8 @@ Finish Session::generate(int max_new, const Sampling& s, const std::function<voi
         const int next_room = e_.max_ctx() - e_.pos() - 1;
         auto try_lookup_mid = [&](int j, int chain) {
             if (!lookup_mid || !LK_ || ctx.size() <= 3 || j + 1 >= chain) return false;
-            const int room_left = std::min(LK_, next_room - (int) drafts.size());
+            const int max_drafts = std::min({MAXT - 1, next_room, max_new - produced - 1});
+            const int room_left = std::min(LK_, max_drafts - (int) drafts.size());
             if (room_left <= 0) return false;
             std::vector<int> tmp = ctx;
             tmp.insert(tmp.end(), drafts.begin(), drafts.end());
@@ -814,6 +815,7 @@ Finish Session::generate(int max_new, const Sampling& s, const std::function<voi
             if (lk.empty()) return false;
             drafts.insert(drafts.end(), lk.begin(), lk.end());
             qs.resize(drafts.size());
+            mtp_round = false;
             return true;
         };
         if (use_conf) {
