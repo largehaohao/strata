@@ -1041,6 +1041,8 @@ int Engine::add_lane() {
     attn_head_check_runtime(2, batch_drafts() != BatchDrafts::off);
     if (gdn_replay_ || cb_[0]->static_cache.n_slots)
         throw std::runtime_error("add_lane: GDN replay and static expert caching require one lane");
+    if (loop_passes_ > 1)
+        throw std::runtime_error("add_lane: loop adapter with passes > 1 requires one lane (--batch 1)");
     if (!pending_.empty() || !rows_pending_.lanes.empty()) throw std::runtime_error("add_lane: a window is not committed");
     const size_t ring_bytes = (size_t) qsa_ring_rows() * 128 * sizeof(uint16_t);
     auto page_bytes = [](int c) { return kvp_page(c) * sizeof(uint16_t); };
@@ -1181,10 +1183,22 @@ std::vector<std::pair<char*, size_t>> state_pieces(CardBuf& b, const CardW& w, b
     }
     v.emplace_back((char*) b.ple_hist, (size_t) 9 * D * sizeof(float));
     if (mtp) v.emplace_back((char*) b.mtp_qsa_ring, ring_bytes);
+    for (size_t es = 0; es < b.loop_S.size(); ++es) {
+        if (b.loop_qsa_ring[es]) {
+            v.emplace_back((char*) b.loop_qsa_ring[es], ring_bytes);
+        } else if (b.loop_S[es]) {
+            v.emplace_back((char*) b.loop_S[es], (size_t) w.nv() * HS * HS * sizeof(float));
+            v.emplace_back((char*) (b.loop_chist[es] + (size_t) hist_half * 3 * w.conv_ch()), (size_t) 3 * w.conv_ch() * sizeof(float));
+        }
+    }
     // the pages holding positions 0 .. pos (every layer's K/V rows and pooled keys, the draft layer's too)
-    if (kv)
+    if (kv) {
         for (int i = 0; i <= pos / KVP_POS && i < (int) pages.size(); ++i)
             v.emplace_back((char*) (b.pool + (size_t) pages[(size_t) i] * b.pg.page), b.pg.page * sizeof(uint16_t));
+        if (b.loop_pool && b.loop_pg.page > 0)
+            for (int i = 0; i <= pos / KVP_POS && i < (int) pages.size(); ++i)
+                v.emplace_back((char*) (b.loop_pool + (size_t) pages[(size_t) i] * b.loop_pg.page), b.loop_pg.page * sizeof(uint16_t));
+    }
     return v;
 }
 
@@ -1199,7 +1213,8 @@ void Engine::dense(const DW& W, const void* y, float* out, CardBuf& b, int T) {
 // attention, the output projection into b.bo_a
 void Engine::attention(int T, CardBuf& b, const CardW& w, const LayerW& L, uint16_t* kc, uint16_t* vc, const int* ctl,
                        uint16_t* qsa_ring, uint16_t* qsa_pooled, int call, bool cache_only, bool prof,
-                       bool fuse_ring, int ring_call) {
+                       bool fuse_ring, int ring_call, const KvPages* pg_override) {
+    const KvPages& pg = pg_override ? *pg_override : b.pg;
     // the indexer first (it reads mixed / its q8 copy, which the projections below leave as they are)
     if (!L.idx_wq) {
         if (cache_only && L.idx_qk.s.q) {
@@ -1210,7 +1225,7 @@ void Engine::attention(int T, CardBuf& b, const CardW& w, const LayerW& L, uint1
         } else dense(L.idx_qk, b.xq, b.qsa_y, b, T);
     }
     if (prof) vp_stamp(5);
-    qsa(L.idx_wq, L.idx_wk, b.mixed, b.qsa_y, L.idx_qn, L.idx_kn, qsa_ring, qsa_pooled, b.pg, b.qsa_q, b.qsa_scores, b.qsa_cells,
+    qsa(L.idx_wq, L.idx_wk, b.mixed, b.qsa_y, L.idx_qn, L.idx_kn, qsa_ring, qsa_pooled, pg, b.qsa_q, b.qsa_scores, b.qsa_cells,
         b.qsa_ncells, max_ctx_ / 4, ctl, T, m_.eps, rope_of(b.mrope), b.att_ring.card, b.st, !cache_only);
     if (prof) vp_stamp(6);
     if (cache_only) {
@@ -1228,12 +1243,12 @@ void Engine::attention(int T, CardBuf& b, const CardW& w, const LayerW& L, uint1
         dense(L.wv, b.xq, b.v, b, T);
     }
     if (prof) vp_stamp(7);
-    attn_prep_append(cache_only ? nullptr : b.qg, b.k, b.v, L.q_norm, L.k_norm, kc, vc, b.pg, b.att_ring.card, T, ctl, m_.eps, rope_of(b.mrope), b.st);
+    attn_prep_append(cache_only ? nullptr : b.qg, b.k, b.v, L.q_norm, L.k_norm, kc, vc, pg, b.att_ring.card, T, ctl, m_.eps, rope_of(b.mrope), b.st);
     if (prof) vp_stamp(8);
     if (cache_only) return;
     static const bool attn_fuse_q8 = env_flag("FNX_ATTN_FUSE_Q8");
     const bool fuse_q8 = !cache_only && attn_head_split() && attn_fuse_q8 && w.nq == NQH / NCARD && ((NQH / NCARD) * HD) % 32 == 0;
-    attn(b.qg, kc, vc, b.pg, b.att, b.att_ring, (const unsigned*) (ctl + 1), call, ctl, T, b.att_part, b.st, b.qsa_cells, b.qsa_ncells,
+    attn(b.qg, kc, vc, pg, b.att, b.att_ring, (const unsigned*) (ctl + 1), call, ctl, T, b.att_part, b.st, b.qsa_cells, b.qsa_ncells,
          0, fuse_q8 ? b.xq : nullptr);
     if (prof) vp_stamp(9);
     if (!fuse_q8) quantize_q8_1(b.att, b.xq, w.nq * HD, T, b.st);
@@ -1388,8 +1403,7 @@ void Engine::enqueue(int T, bool dumps, bool greedy, bool compute_head) {
     auto dd = [&](const std::string& name, int layer, const float* p, int n) {
         if (dumps) dump_dev(name, layer, p, T, n);
     };
-    for (int l = 0; l < NL; ++l) {
-        const bool pending = l > 0;
+    auto run_layer = [&](int l, int pass, bool pending) {
         // ---- attention half
         each([&](int c, CardBuf& b, const CardW& w) {
             const LayerW& L = w.L[l];
@@ -1426,8 +1440,14 @@ void Engine::enqueue(int T, bool dumps, bool greedy, bool compute_head) {
                     ck(cudaStreamWaitEvent(b.st, b.join, 0), "join wait");
                 }
                 if (p0) vp_stamp(2);
-                gdn_core(b.qkvz, b.ab, b.chist[l], L.conv, L.dt_bias, L.ssm_a, L.ssm_norm, b.S[l], b.xq, b.ctl, b.gdn_scratch, b.snap[l],
-                         b.hsnap[l], w.nk, nv, w.vmap, T, eps, b.st, nullptr, b.gdn_updates[l]);
+                const int es = pass > 0 ? (pass - 1) * (loop_core_end_ - loop_core_start_) + (l - loop_core_start_) : -1;
+                float* st_S = es >= 0 ? b.loop_S[(size_t) es] : b.S[l];
+                float* st_chist = es >= 0 ? b.loop_chist[(size_t) es] : b.chist[l];
+                float* st_snap = es >= 0 ? b.loop_snap[(size_t) es] : b.snap[l];
+                float* st_hsnap = es >= 0 ? b.loop_hsnap[(size_t) es] : b.hsnap[l];
+                float* st_upd = es >= 0 ? b.loop_gdn_updates[(size_t) es] : b.gdn_updates[l];
+                gdn_core(b.qkvz, b.ab, st_chist, L.conv, L.dt_bias, L.ssm_a, L.ssm_norm, st_S, b.xq, b.ctl, b.gdn_scratch, st_snap,
+                         st_hsnap, w.nk, nv, w.vmap, T, eps, b.st, nullptr, st_upd);
                 if (p0) vp_stamp(3);
                 if (!dumps && q8s_gemv_ring_can(b.ring, L.ssm_out.s, L.ssm_out.n_out, L.ssm_out.n_in, T)) {
                     q8s_gemv_ring_sum(L.ssm_out.s, L.ssm_out.n_out, L.ssm_out.n_in, b.xq, b.bo_a, b.ring, T, (const unsigned*) (b.ctl + 1), call, b.st);
@@ -1438,7 +1458,15 @@ void Engine::enqueue(int T, bool dumps, bool greedy, bool compute_head) {
                 if (p0) vp_stamp(4);
             } else {
                 const bool fr = !dumps && q8s_gemv_ring_can(b.ring, L.wo.s, L.wo.n_out, L.wo.n_in, T);
-                attention(T, b, w, L, b.kc[l], b.vc[l], b.ctl, b.qsa_ring[l], b.qsa_pooled[l], 128 + l, false, p0, fr, call);
+                const int es = pass > 0 ? (pass - 1) * (loop_core_end_ - loop_core_start_) + (l - loop_core_start_) : -1;
+                const int att_tag = 128 + (es >= 0 ? (NL + es) : l);
+                attention(T, b, w, L,
+                          es >= 0 ? b.loop_kc[(size_t) es] : b.kc[l],
+                          es >= 0 ? b.loop_vc[(size_t) es] : b.vc[l],
+                          b.ctl,
+                          es >= 0 ? b.loop_qsa_ring[(size_t) es] : b.qsa_ring[l],
+                          es >= 0 ? b.loop_qsa_pooled[(size_t) es] : b.qsa_pooled[l],
+                          att_tag, false, p0, fr, call, es >= 0 ? &b.loop_pg : nullptr);
                 did_ring = fr;
             }
             if (!did_ring) ring_sum(b.ring, b.bo_a, T, (const unsigned*) (b.ctl + 1), call, b.st);
@@ -1455,6 +1483,43 @@ void Engine::enqueue(int T, bool dumps, bool greedy, bool compute_head) {
         dd("ffn_out", l, cb_[0]->bo_f, N);
         dd("R_pending", l, cb_[0]->R, D);
         dd("inj_ffn", l, cb_[0]->inj_f, HC);
+        };
+    if (loop_passes_ <= 1) {
+        for (int l = 0; l < NL; ++l) run_layer(l, 0, l > 0);
+    } else {
+        for (int l = 0; l < loop_core_start_; ++l) run_layer(l, 0, l > 0);
+        // Flush prelude HcPending into R and save anchor for all extra passes
+        each([&](int, CardBuf& b, const CardW&) {
+            hc_write(b.R, b.bo_f, b.inj_f, T, b.st);
+            ck(cudaMemcpyAsync(b.loop_anchor, b.R, (size_t) T * D * sizeof(float), cudaMemcpyDeviceToDevice, b.st), "loop anchor");
+        });
+        for (int p = 0; p < loop_passes_; ++p) {
+            if (p > 0) {
+                each([&](int, CardBuf& b, const CardW&) {
+                    b.loop_dev.launch_entry(b.loop_anchor, b.loop_mprev, b.R, p, T, b.loop_sc, b.st);
+                });
+            }
+            bool pend = false;
+            for (int l = loop_core_start_; l < loop_core_end_; ++l) {
+                if (p > 0) {
+                    const int mi = cb_[0]->loop_dev.cfg.mixer_slot(l);
+                    if (mi >= 0) {
+                        each([&](int, CardBuf& b, const CardW&) {
+                            if (pend) hc_write(b.R, b.bo_f, b.inj_f, T, b.st);
+                            b.loop_dev.launch_mixer(b.R, b.loop_mprev, b.R, p, mi, T, b.loop_sc, b.st);
+                        });
+                        pend = false;
+                    }
+                }
+                run_layer(l, p, pend);
+                pend = true;
+            }
+            each([&](int, CardBuf& b, const CardW&) {
+                hc_write(b.R, b.bo_f, b.inj_f, T, b.st);
+                ck(cudaMemcpyAsync(b.loop_mprev, b.R, (size_t) T * D * sizeof(float), cudaMemcpyDeviceToDevice, b.st), "loop mprev");
+            });
+        }
+        for (int l = loop_core_end_; l < NL; ++l) run_layer(l, 0, l > loop_core_end_);
     }
     // ---- head: the final mixer (no injection) with the last write folded in, then this card's vocabulary
     if (compute_head) {
@@ -1945,6 +2010,106 @@ void Engine::mtp_enqueue_lanes(const std::vector<DraftReq>& reqs, int T) {
                                 b.mtp_pen_par_l + 3 * i, b.mtp_tk_v_l + (size_t) i * TOPK_N, b.mtp_tk_i_l + (size_t) i * TOPK_N, b.mtp_tk_err_l + i, b.st, true);
             }
     }
+}
+
+
+void Engine::loop_attach(const LoopAdapterHost& la, int passes) {
+    if (passes < 1) throw std::runtime_error("loop_attach: passes must be >= 1");
+    if (la.cfg.core_start < 0 || la.cfg.core_end > NL || la.cfg.core_start >= la.cfg.core_end)
+        throw std::runtime_error("loop_attach: core range out of bounds for model NL");
+    if (la.cfg.hc != HC || la.cfg.hidden != N)
+        throw std::runtime_error("loop_attach: adapter hc/hidden mismatch with compiled split geometry");
+    loop_core_start_ = la.cfg.core_start;
+    loop_core_end_ = la.cfg.core_end;
+    if (passes == 1) {
+        loop_passes_ = 1;
+        return;
+    }
+    if (lanes_.size() > 1)
+        throw std::runtime_error("loop_attach: loop adapter with passes > 1 requires one lane (--batch 1)");
+    const int extra = passes - 1;
+    const int clen = loop_core_end_ - loop_core_start_;
+    const int max_ring_call = 2 * (NL + extra * clen) - 1;
+    const int max_att_tag = 128 + NL + extra * clen - 1;
+    if (max_ring_call >= RING_CALLS || max_att_tag >= RING_CALLS)
+        throw std::runtime_error("loop_attach: passes=" + std::to_string(passes) + " exceeds RING_CALLS (" + std::to_string(RING_CALLS) + ")");
+    if (passes > la.loaded_extra_passes + 1)
+        std::fprintf(stderr, "fnx: loop_attach: warning: passes=%d exceeds adapter's %d trained passes; extra passes reuse pass %d gates\n",
+                     passes, la.loaded_extra_passes + 1, la.loaded_extra_passes);
+    const int total_slots = extra * clen;
+    int core_attn = 0, core_rec = 0;
+    for (int l = loop_core_start_; l < loop_core_end_; ++l) {
+        if (is_attn(l)) ++core_attn;
+        else ++core_rec;
+    }
+    for (int c = 0; c < NCARD; ++c) {
+        CardBuf& b = *cb_[c];
+        const CardW& w = m_.cards[c];
+        ck(cudaSetDevice(b.dev), "loop set");
+        std::string err;
+        if (!b.loop_dev.upload(la, b.dev, err)) throw std::runtime_error(err);
+        b.loop_dev.alloc_scratch(b.loop_sc, MAXT);
+        own([&b] { b.loop_dev.free_scratch(b.loop_sc); b.loop_dev.destroy(); });
+
+        b.loop_anchor = dalloc<float>((size_t) MAXT * D);
+        b.loop_mprev = dalloc<float>((size_t) MAXT * D);
+
+        b.loop_S.assign((size_t) total_slots, nullptr);
+        b.loop_chist.assign((size_t) total_slots, nullptr);
+        b.loop_snap.assign((size_t) total_slots, nullptr);
+        b.loop_hsnap.assign((size_t) total_slots, nullptr);
+        b.loop_gdn_updates.assign((size_t) total_slots, nullptr);
+        b.loop_kc.assign((size_t) total_slots, nullptr);
+        b.loop_vc.assign((size_t) total_slots, nullptr);
+        b.loop_qsa_ring.assign((size_t) total_slots, nullptr);
+        b.loop_qsa_pooled.assign((size_t) total_slots, nullptr);
+
+        // Dedicated side KV pool sharing b.pt (zero impact on T=1 KVP_SLOTS or FNX_ARENA)
+        const int extra_attn_slots = extra * core_attn;
+        const size_t kv_halves = kvp_rows_halves(c, kv_q8());
+        b.loop_pg = b.pg;
+        b.loop_pg.page = (size_t) extra_attn_slots * kvp_slot(c);
+        b.loop_pool = dalloc<uint16_t>((size_t) b.n_pages * b.loop_pg.page);
+
+        const size_t snap_floats = (size_t) (gdn_replay_ ? 1 : MAXT - 1) * w.nv() * HS * HS;
+        const size_t update_floats = gdn_replay_ ? (size_t) (MAXT - 2) * w.nv() * GDN_REPLAY_STRIDE : 0;
+        const int extra_rec_slots = extra * core_rec;
+        float* extra_snap_block = extra_rec_slots > 0 ? dalloc<float>((snap_floats + update_floats) * (size_t) extra_rec_slots) : nullptr;
+
+        std::vector<GdnReplayJob> rjobs;
+        int aslot = 0, rslot = 0;
+        for (int p = 1; p < passes; ++p) {
+            for (int l = loop_core_start_; l < loop_core_end_; ++l) {
+                const size_t es = (size_t) ((p - 1) * clen + (l - loop_core_start_));
+                if (is_attn(l)) {
+                    b.loop_kc[es] = b.loop_pool + (size_t) aslot * kvp_slot(c);
+                    b.loop_vc[es] = b.loop_kc[es] + kv_halves;
+                    b.loop_qsa_pooled[es] = b.loop_kc[es] + 2 * kv_halves;
+                    b.loop_qsa_ring[es] = dalloc<uint16_t>((size_t) qsa_ring_rows() * 128);
+                    ++aslot;
+                } else {
+                    b.loop_S[es] = dalloc<float>((size_t) w.nv() * HS * HS);
+                    b.loop_chist[es] = dalloc<float>((size_t) 2 * 3 * w.conv_ch());
+                    b.loop_snap[es] = extra_snap_block + snap_floats * (size_t) rslot;
+                    if (gdn_replay_) {
+                        b.loop_gdn_updates[es] = extra_snap_block + snap_floats * (size_t) extra_rec_slots + update_floats * (size_t) rslot;
+                        rjobs.push_back({b.loop_S[es], b.loop_snap[es], b.loop_gdn_updates[es]});
+                    }
+                    b.loop_hsnap[es] = dalloc<float>((size_t) MAXT * 3 * w.conv_ch());
+                    ++rslot;
+                }
+            }
+        }
+        if (gdn_replay_ && !rjobs.empty()) {
+            b.loop_gdn_replay_layers = (int) rjobs.size();
+            b.loop_gdn_replay_jobs = dalloc<GdnReplayJob>(rjobs.size());
+            ck(cudaMemcpy(b.loop_gdn_replay_jobs, rjobs.data(), rjobs.size() * sizeof(GdnReplayJob), cudaMemcpyHostToDevice), "loop GDN replay jobs");
+        }
+        ck(cudaDeviceSynchronize(), "loop attach sync");
+    }
+    loop_passes_ = passes;
+    std::fprintf(stderr, "fnx: loop adapter attached (passes=%d, core=%d..%d, rank=%d, delta_rms_match=%d)\n",
+                 passes, loop_core_start_, loop_core_end_, la.cfg.rank, la.cfg.delta_rms_match ? 1 : 0);
 }
 
 }  // namespace fnx

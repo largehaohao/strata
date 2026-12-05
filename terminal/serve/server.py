@@ -3763,7 +3763,54 @@ def engine_args(cfg: dict, exe: str | None = None, *, announce: bool = True) -> 
         if announce:
             print("[strata] This engine does not support spreading prompt cache checkpoints, so it uses its usual checkpoint policy.", flush=True)
     args = conversation_cache_min_tokens_args(args, exe or cfg.get("exe"))
+    args = loop_adapter_args(cfg, args)
     return draft_costs_args(cfg, learned_profile_args(cfg, args), exe or cfg.get("exe"))
+
+
+def _has_cli_flag(args: list[str], flag: str) -> bool:
+    prefix = flag + "="
+    return any(x == flag or x.startswith(prefix) for x in args)
+
+
+def _strip_cli_flag(args: list[str], flag: str) -> list[str]:
+    out: list[str] = []
+    prefix = flag + "="
+    skip_next = False
+    for item in args:
+        if skip_next:
+            skip_next = False
+            continue
+        if item == flag:
+            skip_next = True
+            continue
+        if item.startswith(prefix):
+            continue
+        out.append(item)
+    return out
+
+
+def loop_adapter_args(cfg: dict, args: list[str]) -> list[str]:
+    """Opt-in loop adapter flags from config (`loop_adapter` / `loop_passes`) appended after saved engine args."""
+    out = list(args)
+    adapter = cfg.get("loop_adapter")
+    passes = cfg.get("loop_passes")
+    has_adapter = _has_cli_flag(out, "--loop-adapter")
+    has_passes = _has_cli_flag(out, "--loop-passes")
+    if adapter is not None:
+        if not isinstance(adapter, str) or not adapter.strip():
+            raise ValueError(f"\"loop_adapter\" must be a non-empty path string, not {adapter!r}")
+        resolved = adapter if os.path.isabs(adapter) else os.path.abspath(os.path.join(cfg.get("cwd") or ".", adapter))
+        if not has_adapter:
+            out += ["--loop-adapter", resolved]
+            has_adapter = True
+    if passes is not None:
+        if isinstance(passes, bool) or not isinstance(passes, int) or passes < 1:
+            raise ValueError(f"\"loop_passes\" must be a whole number >= 1, not {passes!r}")
+        if not has_adapter:
+            raise ValueError("loop_passes / --loop-passes requires loop_adapter / --loop-adapter")
+        if not has_passes:
+            out += ["--loop-passes", str(passes)]
+    return out
 
 
 CONVERSATION_CACHE_MIN_TOKENS_DEFAULT = 1024
@@ -9250,6 +9297,10 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
                     help="split serving (opt-in): one engine on card PREFILL reads the prompt, a second on card DECODE makes "
                          "the answer, the session handed over in RAM (also \"split_serve\" in the config: "
                          "{\"prefill_gpu\": 0, \"decode_gpu\": 1}; docs/SPLIT_SERVE.md)")
+    ap.add_argument("--loop-adapter", default=None, metavar="PATH",
+                    help="opt-in Open-Channel v4 pure-recurrence loop adapter safetensors path (also \"loop_adapter\" in the config)")
+    ap.add_argument("--loop-passes", type=int, default=None, metavar="N",
+                    help="number of loop passes when --loop-adapter is active (1..3; also \"loop_passes\" in the config)")
     launch_args = list(sys.argv[1:] if argv is None else argv)
     a = ap.parse_args(launch_args)
     if a.engine == "strata" and (_rt := rttime_limit_note()):   # #3238: say it before the first unexplained -9
@@ -9336,6 +9387,25 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
                               "prefill_gpu": int(pair[0]), "decode_gpu": int(pair[1])}
     if a.gpu is not None:
         cfg["gpu"] = int(a.gpu) if a.gpu.strip().isdigit() else a.gpu
+    if a.loop_passes is not None and a.loop_passes < 1:
+        ap.error("--loop-passes must be >= 1")
+    if a.loop_adapter is not None:
+        if not a.loop_adapter.strip():
+            ap.error("--loop-adapter must be a non-empty path")
+        if isinstance(cfg.get("args"), list):
+            cfg["args"] = _strip_cli_flag(cfg["args"], "--loop-adapter")
+        if isinstance(cfg.get("user_args"), list):
+            cfg["user_args"] = _strip_cli_flag(cfg["user_args"], "--loop-adapter")
+        cfg["loop_adapter"] = a.loop_adapter
+    if a.loop_passes is not None:
+        has_cfg_adapter = bool(cfg.get("loop_adapter")) or _has_cli_flag(cfg.get("args") or [], "--loop-adapter")
+        if not has_cfg_adapter:
+            ap.error("--loop-passes requires --loop-adapter (or \"loop_adapter\" in the config)")
+        if isinstance(cfg.get("args"), list):
+            cfg["args"] = _strip_cli_flag(cfg["args"], "--loop-passes")
+        if isinstance(cfg.get("user_args"), list):
+            cfg["user_args"] = _strip_cli_flag(cfg["user_args"], "--loop-passes")
+        cfg["loop_passes"] = a.loop_passes
     a.host = a.host or cfg.get("host") or "127.0.0.1"   # issue #26: the run scripts pass no --host, the config can
     supplied_args = argv if argv is not None else sys.argv[1:]
     if ("STRATA_API_KEY" in os.environ and not os.environ["STRATA_API_KEY"].strip()) or \
@@ -9401,6 +9471,10 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
     if a.engine == "strata":
         if not cfg:
             ap.error("--engine strata needs --config")
+        try:
+            loop_adapter_args(cfg, list(cfg.get("args") or []))
+        except ValueError as e:
+            raise SystemExit(f"[strata] config {e}")
         cfg = apply_vision_defaults(with_component_engine(cfg))
         vision = None
         # The engine's own environment. It carries the offline policy too: an engine that fetched a

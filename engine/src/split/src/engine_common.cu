@@ -796,6 +796,11 @@ void Engine::reset() {
             ck(cudaMemsetAsync(b.S[l], 0, (size_t) w.nv() * HS * HS * 4, b.st), "reset state");
             ck(cudaMemsetAsync(b.chist[l], 0, (size_t) 2 * 3 * w.conv_ch() * 4, b.st), "reset conv history");
         }
+        for (size_t es = 0; es < b.loop_S.size(); ++es) {
+            if (!b.loop_S[es]) continue;
+            ck(cudaMemsetAsync(b.loop_S[es], 0, (size_t) w.nv() * HS * HS * 4, b.st), "reset loop state");
+            ck(cudaMemsetAsync(b.loop_chist[es], 0, (size_t) 2 * 3 * w.conv_ch() * 4, b.st), "reset loop conv");
+        }
         ck(reset_hists(b), "reset histories");
         ck(cudaStreamSynchronize(b.st), "reset sync");
     }
@@ -815,7 +820,7 @@ void Engine::commit(int n) {
         // kept row's states and histories in one copy_many per card (Flash-Next's as cudaMemcpyAsync calls: 73 a card,
         // ~0.5 ms of host time a commit)
         const unsigned wrote = (tag_ & 1u) ^ 1u;
-        constexpr int CJ = 2 * NL + HIST_JOBS;
+        const int CJ = 2 * (NL + (int) cb_[0]->loop_S.size()) + HIST_JOBS;
         if (!h_.commit_jobs) h_.commit_jobs = halloc<CopyJob>((size_t) NCARD * CJ);
         for (CardBuf* b : cb_)
             if (!b->commit_jobs) {
@@ -837,6 +842,11 @@ void Engine::commit(int n) {
                 if (!gdn_replay_) jobs[k++] = {b.S[l], b.snap[l] + (size_t) (n - 1) * w.nv() * HS * HS, sbytes};
                 jobs[k++] = {b.chist[l] + wrote * hfloats, b.hsnap[l] + (size_t) (n - 1) * hfloats, hfloats * 4};
             }
+            for (size_t es = 0; es < b.loop_S.size(); ++es) {
+                if (!b.loop_S[es]) continue;
+                if (!gdn_replay_) jobs[k++] = {b.loop_S[es], b.loop_snap[es] + (size_t) (n - 1) * w.nv() * HS * HS, sbytes};
+                jobs[k++] = {b.loop_chist[es] + wrote * hfloats, b.loop_hsnap[es] + (size_t) (n - 1) * hfloats, hfloats * 4};
+            }
             k += hist_jobs(jobs + k, b, nullptr, (size_t) (n - 1));
             for (int i = 0; i < k; ++i)
                 if (((uintptr_t) jobs[i].dst | (uintptr_t) jobs[i].src | jobs[i].bytes) & 15u)
@@ -844,6 +854,8 @@ void Engine::commit(int n) {
             ck(cudaMemcpyAsync(b.commit_jobs, jobs, (size_t) k * sizeof(CopyJob), cudaMemcpyHostToDevice, b.st), "commit jobs");
             ck(cudaEventRecord(b.commit_ev, b.st), "commit event");
             if (gdn_replay_) gdn_replay(b.gdn_replay_jobs, b.gdn_replay_layers, w.nv(), n, b.st);
+            if (gdn_replay_ && b.loop_gdn_replay_layers > 0)
+                gdn_replay(b.loop_gdn_replay_jobs, b.loop_gdn_replay_layers, w.nv(), n, b.st);
             copy_many(b.commit_jobs, k, b.st);
         });
     }

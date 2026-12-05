@@ -15,7 +15,7 @@ __device__ __forceinline__ float loop_block_sum(float v, float* sm) {
     const int lane = threadIdx.x & 31, w = threadIdx.x >> 5;
     if (lane == 0) sm[w] = v;
     __syncthreads();
-    float t = lane < (blockDim.x >> 5) ? sm[lane] : 0.0f;
+    float t = lane < (int) (blockDim.x >> 5) ? sm[lane] : 0.0f;
     for (int o = 16; o > 0; o >>= 1) t += __shfl_down_sync(0xffffffffu, t, o);
     t = __shfl_sync(0xffffffffu, t, 0);
     __syncthreads();
@@ -241,8 +241,8 @@ bool LoopAdapterDev::upload(const LoopAdapterHost& host, int device, std::string
 }
 
 void LoopAdapterDev::destroy() {
-    if (dev >= 0) cudaSetDevice(dev);
-    for (void* p : allocs) cudaFree(p);
+    if (dev >= 0) (void) cudaSetDevice(dev);
+    for (void* p : allocs) (void) cudaFree(p);
     allocs.clear();
     gs_eff.clear();
     gm_eff.clear();
@@ -254,21 +254,30 @@ void LoopAdapterDev::destroy() {
 
 void LoopAdapterDev::alloc_scratch(Scratch& sc, int max_rows) {
     free_scratch(sc);
-    if (dev >= 0) cudaSetDevice(dev);
+    if (dev >= 0) {
+        const cudaError_t e = cudaSetDevice(dev);
+        if (e != cudaSuccess) throw std::runtime_error(std::string("loop_adapter: alloc_scratch cudaSetDevice: ") + cudaGetErrorString(e));
+    }
     const int D = cfg.D();
     sc.max_rows = max_rows;
-    cudaMalloc(&sc.cat, (size_t) max_rows * (2 * D) * sizeof(float));
-    cudaMalloc(&sc.tmp, (size_t) max_rows * cfg.rank * sizeof(float));
-    cudaMalloc(&sc.delta, (size_t) max_rows * D * sizeof(float));
-    cudaMalloc(&sc.stats, (size_t) max_rows * (cfg.hc * 2) * sizeof(float));
+    auto chk = [&](cudaError_t e) {
+        if (e != cudaSuccess) {
+            free_scratch(sc);
+            throw std::runtime_error(std::string("loop_adapter: alloc_scratch: ") + cudaGetErrorString(e));
+        }
+    };
+    chk(cudaMalloc(&sc.cat, (size_t) max_rows * (2 * D) * sizeof(float)));
+    chk(cudaMalloc(&sc.tmp, (size_t) max_rows * cfg.rank * sizeof(float)));
+    chk(cudaMalloc(&sc.delta, (size_t) max_rows * D * sizeof(float)));
+    chk(cudaMalloc(&sc.stats, (size_t) max_rows * (cfg.hc * 2) * sizeof(float)));
 }
 
 void LoopAdapterDev::free_scratch(Scratch& sc) {
-    if (dev >= 0) cudaSetDevice(dev);
-    if (sc.cat) cudaFree(sc.cat);
-    if (sc.tmp) cudaFree(sc.tmp);
-    if (sc.delta) cudaFree(sc.delta);
-    if (sc.stats) cudaFree(sc.stats);
+    if (dev >= 0) (void) cudaSetDevice(dev);
+    if (sc.cat) (void) cudaFree(sc.cat);
+    if (sc.tmp) (void) cudaFree(sc.tmp);
+    if (sc.delta) (void) cudaFree(sc.delta);
+    if (sc.stats) (void) cudaFree(sc.stats);
     sc = Scratch{};
 }
 

@@ -43,6 +43,7 @@
 
 #include "../src/batch.hpp"
 #include "../src/engine.hpp"
+#include "../src/loop_adapter.hpp"
 #include "../src/env.hpp"
 #include "../src/session.hpp"
 #include "sfnx_input.hpp"
@@ -73,6 +74,8 @@ struct Args {
     int max_ctx = 262144, K = 6, lookup = 15, batch = 1;
     long cache_mib = 0;   // checkpoints and parked conversations in host memory (0: none)
     bool vision = false;  // GENI / BGENI: prompts with images (embeddings from sfnx-vision)
+    std::string loop_adapter;   // --loop-adapter PATH: Open-Channel v4 pure-recurrence safetensors
+    int loop_passes = 0;        // --loop-passes 1|2|3 (default 3 when --loop-adapter is given)
 };
 
 Args parse_args(int argc, char** argv) {
@@ -112,6 +115,11 @@ Args parse_args(int argc, char** argv) {
 #endif
         }
         else if (k == "--vision") a.vision = true;
+        else if (k == "--loop-adapter") a.loop_adapter = val();
+        else if (k == "--loop-passes") {
+            a.loop_passes = std::stoi(val());
+            if (a.loop_passes < 1) throw std::runtime_error("--loop-passes must be >= 1");
+        }
         else throw std::runtime_error("unknown argument " + k);
     }
     if (!serve) throw std::runtime_error("sfnx runs as --serve");
@@ -123,6 +131,8 @@ Args parse_args(int argc, char** argv) {
         if (a.draft_vocab.empty()) a.draft_vocab = a.mtp_dir + "/draft_vocab.bin";
     } else if (a.gguf.empty() || a.mtp_dir.empty()) throw std::runtime_error("--native and --mtp are required");
     if (a.batch < 1 || a.batch > MAX_SLOTS) throw std::runtime_error("--batch must be 1.." + std::to_string(MAX_SLOTS));
+    if (!a.loop_adapter.empty() && a.loop_passes != 1 && a.batch > 1)
+        throw std::runtime_error("--loop-adapter with passes > 1 requires --batch 1");
     fnx::rope_scale();   // a bad scale stops here, not after the minute of loading (the context's limit needs the model)
     return a;
 }
@@ -1164,6 +1174,13 @@ int main(int argc, char** argv) {
         e.emplace(*m, a.max_ctx, a.batch);
         if (mtp) e->mtp_attach(*mtp);
         else e->df2_attach(*df2, a.draft_tap_block);
+        if (!a.loop_adapter.empty()) {
+            fnx::LoopAdapterHost la;
+            std::string lerr;
+            if (!la.load(a.loop_adapter, lerr)) throw std::runtime_error(lerr);
+            const int lp = a.loop_passes > 0 ? a.loop_passes : la.cfg.max_trained_passes;
+            e->loop_attach(la, lp);
+        }
     } catch (const std::exception& ex) {
         fail(ex);
     }
@@ -1186,7 +1203,8 @@ int main(int argc, char** argv) {
             std::fprintf(stderr, "sfnx: %d cards builds and passes the CPU checks but has not been validated on hardware "
                                  "(docs/verification.md, \"Other card counts\")\n", fnx::NCARD);
         say("INFO engine=sfnx version=0.2 spec=" + std::to_string(a.K) + " conversation_cache_mib=" + std::to_string(a.cache_mib) +
-            (a.batch > 1 ? " batch_slots=" + std::to_string(a.batch) + " slot_cache=1" : ""));
+            (a.batch > 1 ? " batch_slots=" + std::to_string(a.batch) + " slot_cache=1" : "") +
+            (e->loop_passes() > 1 ? " loop_passes=" + std::to_string(e->loop_passes()) : ""));
         say("READY " + std::to_string(a.max_ctx) + " stop");
         std::thread reader([&] { in.run(); });
         reader.detach();

@@ -1587,6 +1587,10 @@ void Engine::prefill_draft(int C, int set) {
 void Engine::prefill(const std::vector<int>& tokens, int after) {
     if (!pending_.empty() || !rows_pending_.lanes.empty()) throw std::runtime_error("prefill: a window is not committed");
     if (mtp_ && after < 0) throw std::runtime_error("prefill: the draft layer needs the token after the last row");
+    if (loop_passes_ > 1) {
+        prefill_via_decode(tokens, after);
+        return;
+    }
     static const int max_decode_rows = [] {
         const long long n = env_int("FNX_PF_DECODE_MAX_ROWS", 0);
         if (n < 0) throw std::runtime_error("FNX_PF_DECODE_MAX_ROWS: expected >= 0");

@@ -9,6 +9,7 @@
 
 #include "kernels.hpp"
 #include "draft_sample_packet.hpp"
+#include "loop_adapter.hpp"
 #include "model.hpp"
 #include "owned.hpp"
 
@@ -76,6 +77,16 @@ struct CardBuf {
     std::vector<float*> gdn_updates;
     GdnReplayJob* gdn_replay_jobs = nullptr;
     int gdn_replay_layers = 0;
+    // Open-Channel v4 pure-recurrence loop adapter (allocated only when loop_attach() enables passes >= 2)
+    LoopAdapterDev loop_dev;
+    LoopAdapterDev::Scratch loop_sc;
+    float *loop_anchor = nullptr, *loop_mprev = nullptr;
+    uint16_t* loop_pool = nullptr;
+    KvPages loop_pg{};
+    std::vector<float*> loop_S, loop_chist, loop_snap, loop_hsnap, loop_gdn_updates;
+    std::vector<uint16_t*> loop_kc, loop_vc, loop_qsa_ring, loop_qsa_pooled;
+    GdnReplayJob* loop_gdn_replay_jobs = nullptr;
+    int loop_gdn_replay_layers = 0;
     // every recurrent layer's snap in one block: between a commit and the next verify nothing reads it, so the prompt
     // path borrows it for scratch
     float* snap_block = nullptr;
