@@ -48,7 +48,7 @@ void df2_attention(const float* q, const float* kring, const float* vring, const
 
 /// The Q8 GEMM the drafter's matrices run on.  A weight matrix is TILED (see the layout note in dflash2.cu; df2_q8_tile makes it from GGUF Q8_0 blocks):
 /// the int8 plane at `w` (n_out * n_in bytes) then the fp16 scale plane.  Activations are planar (df2_quant_rows and the fused quantizers below):
-/// xq is int8 [col][n_in] (8 columns of n_in bytes), xd float [col][n_in / 32].  Up to 3 matrices that share the input run in one launch; y (matrix i)
+/// xq is int8 [col][n_in] (8 columns of n_in bytes), xd float [col][n_in / 32].  Up to 4 matrices that share the input run in one launch; y (matrix i)
 /// is [ncols][n_out].  n_in a multiple of 512 (or 256 for Qwen4-DMTP low-rank up projections), n_out of 16, ncols 1..8 (or >8 chunked).
 /// Bench only: pick a GEMM kernel variant (0 = the default).
 /// df2_rope_table with the inverse frequencies computed once (df2_rope_inv: the same double-precision pow per i), so a round pays no pow: the same table, bitwise.
@@ -108,13 +108,17 @@ void df2_attention_hd256(const float* q, const float* kring, const float* vring,
                          const int64_t* tag = nullptr, const int32_t* epoch = nullptr);
 /// Replicate single-stream embeddings h[rows][N] across hc streams into R[rows][hc][N].
 void df2_hc_expand(const float* h, float* R, int rows, int N, int hc, void* stream);
-/// Per-branch RMSNorm of R[rows][hc][N] with hc_norm[hc*N] -> xn[rows][hc*N], planar quantize xn -> xq/xd, and optionally compute inj[rows][hc] = xn @ w_inj^T (w_inj [hc][hc*N] f32).
+/// Per-branch RMSNorm of R[rows][hc][N] with hc_norm[hc*N] -> xn[rows][hc*N], planar quantize xn -> xq/xd, and optionally compute per-branch partial dot products inj_out[rows][hc][hc] for w_inj[hc][hc*N] (summed in df2_conv_hc_write).
 void df2_hc_norm_inj_quant(const float* R, const float* hc_norm, const float* w_inj, float* xn, float* inj_out, int rows, int N, int hc, float eps,
                            void* xq, float* xd, void* stream);
 /// silu(lo_raw / hc) of [rows][lr] -> planar quantized xq/xd.
 void df2_hc_silu_quant(const float* lo_raw, int rows, int lr, int hc, void* xq, float* xd, void* stream);
 /// mixed[r][i] = (1/hc) * sum_c (sigmoid(up[r][c*N+i]) * xn[r][c*N+i]); if xq != nullptr, also planar quantize mixed -> xq/xd.
 void df2_hc_mix(const float* xn, const float* up, float* mixed, int rows, int N, int hc, void* xq, float* xd, void* stream);
+/// Fused input_mix_weight_up (K=256, Q4_0 or Q8_0 tiled) + hc_mix + optional planar quantization of mixed.
+/// xq_in / xd_in MUST NOT alias xq_out / xd_out.
+void df2_hc_up_mix(const void* w_up, bool q4, const void* xq_in, const float* xd_in, const float* xn,
+                   float* mixed, int rows, int N, int hc, void* xq_out, float* xd_out, void* stream);
 /// Finish conv bo = conv(x, dyn, base), optionally clamp bo to [-clip, clip] if clip > 0, and write R[r][c][i] += bo[r][i] * 2 * sigmoid(inj[r][c] / hc).
 void df2_conv_hc_write(const float* x, const float* dyn, int dyn_stride, const float* base, const float* inj, float* R, int rows, int H, int group,
                        int hc, float clip, void* stream);

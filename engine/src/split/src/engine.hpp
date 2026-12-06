@@ -97,6 +97,7 @@ public:
     // the draft layer: its buffers and K/V on every card. Make the Mtp before this Engine: the Engine sizes its arena
     // from the VRAM left after the draft layer's weights are already on the cards
     void mtp_attach(const Mtp& mtp);
+    bool mtp_on() const { return mtp_ != nullptr; }
     // Open-Channel v4 pure-recurrence loop adapter (0-LoRA, passes = 1..3; passes == 1 is zero-overhead stock)
     void loop_attach(const LoopAdapterHost& la, int passes);
     int loop_passes() const { return loop_passes_; }
@@ -134,8 +135,13 @@ public:
     // segment into a host ring per lane that the drafter takes at its first round
     void df2_attach(df2::Bridge& br, bool tap_block_input = false);
     bool df2_on() const { return df2_ != nullptr; }
+    bool df2_is_dmtp() const;
     struct Df2Req {
         int lane = 0, row0 = 0, used = 1, pos0 = 0, anchor = 0;   // rows row0 .. row0 + used - 1 of the last window were kept, the first at position pos0
+        int t1 = -1;                                               // DMTP: MTP-predicted first token (or -1 for Flash-Next)
+        bool use_hmtp = false;                                     // DMTP: pass card 0's saved h_MTP to drafter
+        bool ctx_started = false;                                  // DMTP: context update already launched via df2_context_start
+        int n_tokens = df2::kDrafts;                               // output: number of scored draft tokens written to tokens[]
         bool sample = false;
         float temp = 1.0f, top_p = 1.0f, min_p = 0.0f;
         int top_k = 0;
@@ -145,6 +151,8 @@ public:
         int cand_tokens[df2::kDrafts * 16] = {};
         float cand_scores[df2::kDrafts * 16] = {};
     };
+    // start DFlash2's context update graph asynchronously before running MTP T1 (returns false if deferred rows or used > kRows)
+    bool df2_context_start(int lane, int row0, int used, int pos0);
     // one round for each lane in turn (launched together, finished together). Throws on a failure of the drafter
     void df2_draft(std::vector<Df2Req>& reqs);
     // the kept rows' taps (as df2_draft takes them) put by without a drafter round: they wait in the lane's host ring and the next round replays them

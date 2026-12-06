@@ -240,6 +240,27 @@ inline void quantize_q8_0(const float* x, size_t n, uint8_t* dst) {
     }
 }
 
+// Q4_0 as ggml's quantize_row_q4_0_ref: per 32 values d = signed_amax / -8 (stored as f16), q = clamp(int(x / d + 8.5), 0, 15)
+inline void quantize_q4_0(const float* x, size_t n, uint8_t* dst) {
+    for (size_t b = 0; b < n / 32; ++b) {
+        const float* xb = x + b * 32;
+        float amax = 0.f, vmax = 0.f;
+        for (int j = 0; j < 32; ++j) {
+            const float a = std::fabs(xb[j]);
+            if (a > amax) { amax = a; vmax = xb[j]; }
+        }
+        const float d = vmax / -8.0f, id = d != 0.f ? 1.0f / d : 0.f;
+        const uint16_t dh = f2h(d);
+        uint8_t* o = dst + b * 18;
+        std::memcpy(o, &dh, 2);
+        for (int j = 0; j < 16; ++j) {
+            const int q0 = std::min(15, std::max(0, (int) (xb[j] * id + 8.5f)));
+            const int q1 = std::min(15, std::max(0, (int) (xb[j + 16] * id + 8.5f)));
+            o[2 + j] = (uint8_t) (q0 | (q1 << 4));
+        }
+    }
+}
+
 // the type the engine reads a tensor of this name as (what UD-Q4_K_XL carries), or 0xFFFFFFFF for a tensor that is left alone
 inline uint32_t wanted_type(const std::string& name) {
     auto ends = [&](const char* s) { const size_t l = std::strlen(s); return name.size() >= l && name.compare(name.size() - l, l, s) == 0; };

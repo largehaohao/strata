@@ -144,6 +144,11 @@ public:
         float u[kDrafts] = {};
     };
 
+    /// Launch only the context update graph (n_new in 1..kRows) asynchronously on cs_.
+    bool context_launch_graph(const float* taps_dev, int n_new, int64_t pos0, std::string& err);
+    /// Launch only the block+head+selector graph asynchronously on cs_ (paired with context_launch_graph on the same stream).
+    bool draft_block_launch(int n_new, int64_t pos0, int32_t anchor, std::string& err, const SampleParams& sp,
+                            int32_t t1 = -1, const float* h_mtp_dev = nullptr);
     /// draft() in two halves: draft_launch queues the round's graph and returns, draft_finish waits and reads the picks.  Several drafters (batch slots, each on its
     /// own stream) can launch first and finish after, so their graphs run at the same time.
     bool draft_launch(const float* taps_dev, int n_new, int64_t pos0, int32_t anchor, std::string& err, const SampleParams& sp,
@@ -183,11 +188,13 @@ private:
     const Tensor& find(const std::string& name) const;
     const void* q8(const std::string& name) const { return blob_ + find(name).off; }
     const float* f32(const std::string& name) const { return reinterpret_cast<const float*>(blob_ + find(name).off); }
-    /// planar Q8 matrices (1..3 of them, same input width) times the planar activations in xqp_ / xdp_ (ncols columns)
+    /// planar Q8/Q4 matrices (1..4 of them, same input width) times the planar activations in xqp_ / xdp_ (ncols columns)
     void gemm(std::initializer_list<const char*> names, std::initializer_list<float*> outs, int ncols, cudaStream_t cs, const uint8_t* xq, const float* xd);
     bool record_context(const float* taps, int n, cudaStream_t cs, std::string& err, bool rope = true);
     bool record_block(cudaStream_t cs, std::string& err, bool rope = true);
     bool capture(int n, const float* taps, std::string& err);
+    bool capture_ctx(int n, const float* taps, std::string& err);
+    bool capture_blk(std::string& err);
     bool alloc(std::string& err);
     struct Prof;
     Prof* prof_ = nullptr;
@@ -251,11 +258,15 @@ private:
     float *h_ = nullptr, *xn_ = nullptr, *xc_ = nullptr, *dyn_ = nullptr, *q_ = nullptr, *qn_ = nullptr, *k_ = nullptr, *v_ = nullptr, *kblk_ = nullptr;
     float *ao_ = nullptr, *o_ = nullptr, *gate_ = nullptr, *up_ = nullptr, *mlp_ = nullptr, *part_ = nullptr, *fn_ = nullptr;
     float *hc_R_ = nullptr, *hc_xn_ = nullptr, *hc_lo_ = nullptr, *hc_up_ = nullptr, *hc_inj_ = nullptr;
+    uint8_t* hc_lo_q_ = nullptr;
+    float* hc_lo_d_ = nullptr;
     float *attn_gate_ = nullptr, *dmtp_hmtp_ = nullptr, *dmtp_lo_ = nullptr, *dmtp_res_ = nullptr;
     float *logits_ = nullptr, *topval_ = nullptr, *hsel_ = nullptr, *out_prob_ = nullptr, *out_cand_sc_ = nullptr;
     int32_t *toptok_ = nullptr, *out_tok_ = nullptr, *out_cand_tok_ = nullptr;
     uint32_t* topscratch_ = nullptr;
     cudaGraphExec_t exec_[kRows + 1] = {};
+    cudaGraphExec_t exec_ctx_[kRows + 1] = {};
+    cudaGraphExec_t exec_blk_ = nullptr;
     const float* graph_taps_ = nullptr;
     int ndraft_ = kDrafts;          ///< drafts a window can use (set_max_drafts)
     int64_t have_ctx_ = 0;

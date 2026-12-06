@@ -1788,7 +1788,8 @@ int Engine::draft_rows(const std::vector<const float*>& src, int T, const std::v
     static const bool sample_graph_topk = env_flag("FNX_SAMPLE_GRAPH_TOPK");
     static const bool greedy_io_env = env_flag("FNX_DRAFT_GREEDY_IO");
     static const bool draft_conf_prob_env = env_num("FNX_DRAFT_CONF", 0.0) > 0.0 || env_num("FNX_DRAFT_STEP_CONF", 0.0) > 0.0 ||
-                                            env_num("FNX_DRAFT_DROP_D1_CONF", 0.0) > 0.0 || env_flag("FNX_DRAFT_CONF_RATE");
+                                            env_num("FNX_DRAFT_DROP_D1_CONF", 0.0) > 0.0 || env_flag("FNX_DRAFT_CONF_RATE") ||
+                                            env_num("FNX_DMTP_SKIP_T1_CONF", 0.0) > 0.0;
     static const bool mtp_last_head_env = env_int("FNX_MTP_LAST_HEAD", 0) == 1;
     const bool idle_events = skip_idle_events();
     bool any_pen = false;
@@ -2088,6 +2089,8 @@ void Engine::df2_forget(int lane) {
     df2_lane_[(size_t) lane].lo = df2_lane_[(size_t) lane].hi = 0;
 }
 
+bool Engine::df2_is_dmtp() const { return df2_ && df2_->is_dmtp(); }
+
 Engine::Df2Info Engine::df2_info(int lane) const {
     Df2Info i;
     if (!df2_) return i;
@@ -2145,6 +2148,20 @@ void Engine::df2_defer(const Df2Req& r) {
     else L.lo = r.pos0, L.hi = e;
 }
 
+bool Engine::df2_context_start(int lane, int row0, int used, int pos0) {
+    if (!df2_ || used < 1 || used > df2::kRows || row0 < 0 || row0 + used > MAXT) return false;
+    df2::Bridge& B = *df2_;
+    if (lane < 0 || lane >= B.lanes()) return false;
+    if ((long) B.ring_hi(lane) != pos0) return false;   // drafter ring needs catch-up first: let df2_draft handle it
+    ck(cudaSetDevice(cb_[0]->dev), "set");
+    constexpr size_t rowf = (size_t) df2::kTaps * df2::kNEmbd;
+    const float* src = df2_tapw_ + (size_t) row0 * rowf;
+    ck(cudaMemcpyAsync(B.landing(lane), src, (size_t) used * rowf * 4, cudaMemcpyDeviceToDevice, (cudaStream_t) B.stream(lane)), "df2 ctx taps");
+    std::string err;
+    if (!B.context_start(lane, used, pos0, err)) throw std::runtime_error("dflash2: " + err);
+    return true;
+}
+
 void Engine::df2_draft(std::vector<Df2Req>& reqs) {
     if (!df2_) throw std::runtime_error("df2_draft: no DFlash2 attached");
     const auto t0 = std::chrono::steady_clock::now();
@@ -2155,17 +2172,19 @@ void Engine::df2_draft(std::vector<Df2Req>& reqs) {
     for (Df2Req& r : reqs) {
         if (r.used < 1 || r.row0 < 0 || r.row0 + r.used > MAXT) throw std::runtime_error("df2_draft: rows outside the window");
         if (r.lane < 0 || r.lane >= B.lanes()) throw std::runtime_error("df2_draft: no drafter for this lane");
-        df2_catch_up(r.lane, r.pos0);
-        const float* src = df2_tapw_ + (size_t) r.row0 * rowf;
         int n = r.used;
         long p0 = r.pos0;
-        if (n > df2::kRows) {   // a lookup window kept more rows than a round takes: the first ones only update the ring
-            if (!B.context(r.lane, src, n - df2::kRows, p0, err)) throw std::runtime_error("dflash2: " + err);
-            src += (size_t) (n - df2::kRows) * rowf;
-            p0 += n - df2::kRows;
-            n = df2::kRows;
+        if (!r.ctx_started) {
+            df2_catch_up(r.lane, r.pos0);
+            const float* src = df2_tapw_ + (size_t) r.row0 * rowf;
+            if (n > df2::kRows) {   // a lookup window kept more rows than a round takes: the first ones only update the ring
+                if (!B.context(r.lane, src, n - df2::kRows, p0, err)) throw std::runtime_error("dflash2: " + err);
+                src += (size_t) (n - df2::kRows) * rowf;
+                p0 += n - df2::kRows;
+                n = df2::kRows;
+            }
+            ck(cudaMemcpyAsync(B.landing(r.lane), src, (size_t) n * rowf * 4, cudaMemcpyDeviceToDevice, (cudaStream_t) B.stream(r.lane)), "df2 taps");
         }
-        ck(cudaMemcpyAsync(B.landing(r.lane), src, (size_t) n * rowf * 4, cudaMemcpyDeviceToDevice, (cudaStream_t) B.stream(r.lane)), "df2 taps");
         df2::Bridge::SampleSpec ss;
         ss.enabled = r.sample;
         if (r.sample) {
@@ -2175,7 +2194,9 @@ void Engine::df2_draft(std::vector<Df2Req>& reqs) {
             ss.top_k = r.top_k;
             for (int i = 0; i < df2::kDrafts; ++i) ss.u[i] = r.u[i];
         }
-        if (!B.launch(r.lane, n, p0, r.anchor, err, ss)) throw std::runtime_error("dflash2: " + err);
+        const float* hmtp = (r.use_hmtp && cb_[0]->df2_hmtp) ? cb_[0]->df2_hmtp : nullptr;
+        r.n_tokens = B.scored_slots();
+        if (!B.launch(r.lane, n, p0, r.anchor, err, ss, r.t1, hmtp, r.ctx_started)) throw std::runtime_error("dflash2: " + err);
     }
     for (Df2Req& r : reqs)
         if (!B.finish(r.lane, r.tokens, r.probs, err, r.sample ? r.cand_tokens : nullptr, r.sample ? r.cand_scores : nullptr))
@@ -2197,8 +2218,10 @@ void Engine::df2_draft(std::vector<Df2Req>& reqs) {
 }
 #else
 void Engine::df2_forget(int) {}
+bool Engine::df2_is_dmtp() const { return false; }
 Engine::Df2Info Engine::df2_info(int) const { return {}; }
 void Engine::df2_catch_up(int, int) {}
+bool Engine::df2_context_start(int, int, int, int) { return false; }
 void Engine::df2_draft(std::vector<Df2Req>&) { throw std::runtime_error("this engine was built without DFlash2"); }
 void Engine::df2_defer(const Df2Req&) {}
 #endif

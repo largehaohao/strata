@@ -1544,14 +1544,20 @@ void Engine::enqueue(int T, bool dumps, bool greedy, bool compute_head) {
     if (compute_head) {
         each([&](int c, CardBuf& b, const CardW& w) {
             hc_read(b.R, b.bo_f, b.inj_f, w.head_norm, w.head_down, w.head_up, nullptr, eps, b.mixed, b.inj_a, b.hcs, b.ring.err, T, b.st, b.xq);
+            if (c == 0) df2_tap_block(NL, T);
             dense(w.out, b.xq, b.head_logits, b, T);
             if (prof && c == 0) vp_stamp(17);
             if (greedy) argmax(b.head_logits, w.v1 - w.v0, T, w.v0, b.best_v, b.best_i, b.am_keys, b.ring.err, b.st);
         });
         dd("result_norm", -1, cb_[0]->mixed, N);
     } else {
-        each([&](int, CardBuf& b, const CardW&) {
-            hc_write(b.R, b.bo_f, b.inj_f, T, b.st);
+        each([&](int c, CardBuf& b, const CardW& w) {
+            if (c == 0 && df2_ && df2_tap_block_ && (size_t) NL < df2_slot_.size() && df2_slot_[(size_t) NL] >= 0) {
+                hc_read(b.R, b.bo_f, b.inj_f, w.head_norm, w.head_down, w.head_up, nullptr, eps, b.mixed, b.inj_a, b.hcs, b.ring.err, T, b.st, b.xq);
+                df2_tap_block(NL, T);
+            } else {
+                hc_write(b.R, b.bo_f, b.inj_f, T, b.st);
+            }
         });
     }
 }
@@ -1626,8 +1632,9 @@ void Engine::enqueue_batch(const std::vector<int>& lanes) {
         each([&](int, CardBuf& b, const CardW& w) { ffn_half(T, call, b, w, w.L[l], b.R, b.ctl, l); });
         ++call;
     }
-    each([&](int, CardBuf& b, const CardW& w) {
+    each([&](int c, CardBuf& b, const CardW& w) {
         hc_read(b.R, b.bo_f, b.inj_f, w.head_norm, w.head_down, w.head_up, nullptr, eps, b.mixed, b.inj_a, b.hcs, b.ring.err, T, b.st, b.xq);
+        if (c == 0) df2_tap_block(NL, T);
         dense(w.out, b.xq, b.head_logits, b, T);
         argmax(b.head_logits, w.v1 - w.v0, T, w.v0, b.best_v, b.best_i, b.am_keys, b.ring.err, b.st);
     });
@@ -1713,8 +1720,9 @@ void Engine::enqueue_rows(const std::vector<int>& lanes, const std::vector<int>&
         df2_tap_window(l, T);
         ++call;
     }
-    each([&](int, CardBuf& b, const CardW& w) {
+    each([&](int c, CardBuf& b, const CardW& w) {
         hc_read(b.R, b.bo_f, b.inj_f, w.head_norm, w.head_down, w.head_up, nullptr, eps, b.mixed, b.inj_a, b.hcs, b.ring.err, T, b.st, b.xq);
+        if (c == 0) df2_tap_block(NL, T);
         dense(w.out, b.xq, b.head_logits, b, T);
         argmax(b.head_logits, w.v1 - w.v0, T, w.v0, b.best_v, b.best_i, b.am_keys, b.ring.err, b.st);
     });
@@ -1746,10 +1754,12 @@ void Engine::df2_attach(df2::Bridge& br, bool tap_block_input) {
     if (br.tap_layers().size() != (size_t) df2::kTaps) throw std::runtime_error("df2_attach: the pack taps " + std::to_string(br.tap_layers().size()) + " layers, the engine expects " + std::to_string(df2::kTaps));
     df2_tap_block_ = tap_block_input;
     const auto style = tap_block_input ? strata::core::tap_plan::Style::BlockInput : strata::core::tap_plan::Style::Output;
-    df2_slot_.assign((size_t) NL, -1);
+    df2_slot_.assign((size_t) NL + 1, -1);
     for (size_t i = 0; i < br.tap_layers().size(); ++i) {
         const int r = br.tap_layers()[i];
-        if (!strata::core::tap_plan::requested_ok(r, NL)) throw std::runtime_error("df2_attach: tapped layer " + std::to_string(r) + " is outside the model");
+        const bool last_block_ok = tap_block_input && (r == NL - 1);
+        if (!last_block_ok && !strata::core::tap_plan::requested_ok(r, NL))
+            throw std::runtime_error("df2_attach: tapped layer " + std::to_string(r) + " is outside the model");
         const int l = strata::core::tap_plan::layer_of(r, style);
         df2_slot_[(size_t) l] = (int) i;
     }
@@ -1800,6 +1810,7 @@ void Engine::mtp_attach(const Mtp& mtp) {
         b.mtp_hn = dalloc<float>((size_t) MAXT * D);
         b.mtp_h2 = dalloc<float>((size_t) MAXT * D);
         b.mtp_R = dalloc<float>((size_t) MAXT * D);
+        if (c == 0) { b.df2_hmtp = dalloc<float>(N); ck(cudaMemset(b.df2_hmtp, 0, (size_t) N * sizeof(float)), "df2_hmtp init"); }
         b.mtp_kc = b.pool + (size_t) (KVP_SLOTS - 1) * kvp_slot(c);   // the draft layer: the pool's last slot
         b.mtp_vc = b.mtp_kc + kvp_rows_halves(c, kv_q8());
         b.lanes[0].mtp_ring = dalloc<uint16_t>((size_t) qsa_ring_rows() * 128);   // lanes after 0 carry theirs in their blocks
@@ -1914,6 +1925,8 @@ void Engine::mtp_enqueue(int T, bool head, bool candidates, bool skip_pen, bool 
         const MtpCard& mc = mtp_->cards[c];
         ck(cudaSetDevice(b.dev), "set");
         hc_read(b.mtp_R, b.bo_f, b.inj_f, mc.mix_norm, mc.mix_down, mc.mix_up, nullptr, eps, b.mixed, b.inj_a, b.hcs, b.ring.err, T, b.st, b.xq);
+        if (c == 0 && b.df2_hmtp)
+            ck(cudaMemcpyAsync(b.df2_hmtp, b.mixed + (size_t) (T - 1) * N, (size_t) N * sizeof(float), cudaMemcpyDeviceToDevice, b.st), "df2_hmtp save");
         if (mtp_last_head() && T > 1) {
             // draft_rows consumes only the final row. Keep its original output
             // slot for penalties, argmax, sampled candidates and host readback.
