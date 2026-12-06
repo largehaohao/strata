@@ -100,6 +100,7 @@ public:
     // Open-Channel v4 pure-recurrence loop adapter (0-LoRA, passes = 1..3; passes == 1 is zero-overhead stock)
     void loop_attach(const LoopAdapterHost& la, int passes);
     int loop_passes() const { return loop_passes_; }
+    int loop_core_len() const { return loop_core_end_ - loop_core_start_; }
     // one draft-layer window: T rows of a source residual (from_main: rows src_row.. of the last verify window's final
     // residuals; else the draft layer's own row src_row from the window before), paired with tokens (the token after
     // each row), at cells pos0 .. pos0 + T - 1. Returns the draft for the token after the last row's: the draft head's

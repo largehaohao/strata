@@ -525,22 +525,22 @@ struct LoopAdapterDev {
 
     float* norm_a_w = nullptr;
     float* norm_s_w = nullptr;
-    uint16_t* entry_a_t = nullptr;   // [2*D, rank]
-    uint16_t* entry_b_t = nullptr;   // [rank, D]
+    uint16_t* entry_a = nullptr;     // [rank, 2*D] BF16 (transposed at upload for coalesced loads)
+    uint16_t* entry_b_t = nullptr;   // [rank, D]   BF16
     std::vector<float*> gs_eff;      // [p-1]
     std::vector<float*> gm_eff;      // [p-1]
 
     struct MixerDev {
         float* norm_w = nullptr;
-        uint16_t* mix_a_t = nullptr; // [D, rank]
-        uint16_t* mix_b_t = nullptr; // [rank, D]
+        uint16_t* mix_a = nullptr;   // [rank, D] BF16 (transposed at upload for coalesced loads)
+        uint16_t* mix_b_t = nullptr; // [rank, D] BF16
         std::vector<float*> gamma_eff;
         std::vector<float*> one_plus_dkappa_eff;
     };
     std::vector<MixerDev> mixers;
     std::vector<void*> allocs;
 
-    // Scratch buffers sized for max_rows (MAXT in decode, or C in prefill)
+    // Scratch buffers sized for max_rows (MAXT in decode, or PF_LOOP_SLICE in prefill)
     struct Scratch {
         float* cat = nullptr;        // [max_rows, 2*D]
         float* tmp = nullptr;        // [max_rows, rank]
@@ -555,9 +555,12 @@ struct LoopAdapterDev {
     void free_scratch(Scratch& sc);
 
     void launch_entry(const float* anchor, const float* m_prev, float* out, int pass, int T,
-                      const Scratch& sc, cudaStream_t st) const;
+                      const Scratch& sc, cudaStream_t st,
+                      void* blas = nullptr, float* w_f32 = nullptr, size_t w_f32_floats = 0) const;
     void launch_mixer(const float* x_in, const float* m_prev, float* out, int pass, int mixer_idx, int T,
-                      const Scratch& sc, cudaStream_t st) const;
+                      const Scratch& sc, cudaStream_t st,
+                      const float* bo_f = nullptr, const float* inj_f = nullptr,
+                      void* blas = nullptr, float* w_f32 = nullptr, size_t w_f32_floats = 0) const;
 };
 #endif
 

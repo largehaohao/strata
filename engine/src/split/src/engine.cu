@@ -1505,8 +1505,8 @@ void Engine::enqueue(int T, bool dumps, bool greedy, bool compute_head) {
                     const int mi = cb_[0]->loop_dev.cfg.mixer_slot(l);
                     if (mi >= 0) {
                         each([&](int, CardBuf& b, const CardW&) {
-                            if (pend) hc_write(b.R, b.bo_f, b.inj_f, T, b.st);
-                            b.loop_dev.launch_mixer(b.R, b.loop_mprev, b.R, p, mi, T, b.loop_sc, b.st);
+                            b.loop_dev.launch_mixer(b.R, b.loop_mprev, b.R, p, mi, T, b.loop_sc, b.st,
+                                                    pend ? b.bo_f : nullptr, pend ? b.inj_f : nullptr);
                         });
                         pend = false;
                     }
@@ -1514,12 +1514,14 @@ void Engine::enqueue(int T, bool dumps, bool greedy, bool compute_head) {
                 run_layer(l, p, pend);
                 pend = true;
             }
-            each([&](int, CardBuf& b, const CardW&) {
-                hc_write(b.R, b.bo_f, b.inj_f, T, b.st);
-                ck(cudaMemcpyAsync(b.loop_mprev, b.R, (size_t) T * D * sizeof(float), cudaMemcpyDeviceToDevice, b.st), "loop mprev");
-            });
+            if (p + 1 < loop_passes_) {
+                each([&](int, CardBuf& b, const CardW&) {
+                    hc_write(b.R, b.bo_f, b.inj_f, T, b.st);
+                    ck(cudaMemcpyAsync(b.loop_mprev, b.R, (size_t) T * D * sizeof(float), cudaMemcpyDeviceToDevice, b.st), "loop mprev");
+                });
+            }
         }
-        for (int l = loop_core_end_; l < NL; ++l) run_layer(l, 0, l > loop_core_end_);
+        for (int l = loop_core_end_; l < NL; ++l) run_layer(l, 0, true);
     }
     // ---- head: the final mixer (no injection) with the last write folded in, then this card's vocabulary
     if (compute_head) {

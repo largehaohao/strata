@@ -517,8 +517,11 @@ Finish Session::generate(int max_new, const Sampling& s, const std::function<voi
     // FNX_DRAFT_ROUND_MS / FNX_DRAFT_ROW_MS / FNX_DRAFT_CALL_MS / FNX_DRAFT_PRIOR replace that curve and the 70% prior.
     // Unset, the numbers below stay, so a process that does not set them keeps the same chain lengths.
     const bool adapt = env_int("FNX_DRAFT_ADAPT", 1) != 0;
-    const double round_ms = env_num("FNX_DRAFT_ROUND_MS", 11.2);
-    const double row_ms = env_num("FNX_DRAFT_ROW_MS", 1.3);
+    const double loop_scale = e_.loop_passes() > 1
+        ? (double) (NL + (e_.loop_passes() - 1) * e_.loop_core_len()) / (double) NL
+        : 1.0;
+    const double round_ms = env_num("FNX_DRAFT_ROUND_MS", 11.2) * loop_scale;
+    const double row_ms = env_num("FNX_DRAFT_ROW_MS", 1.3) * loop_scale;
     const double call_ms = env_num("FNX_DRAFT_CALL_MS", 0.65);
     const double prior = env_num("FNX_DRAFT_PRIOR", 0.7);
     if (!(round_ms > 0.0 && row_ms > 0.0 && call_ms >= 0.0 && prior > 0.0 && prior < 1.0))
