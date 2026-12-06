@@ -131,18 +131,52 @@ def pack(st_path, cfg_path, out_path, say=print, q4=False, q4_selector=False):
         add(new or name, "f32", w.shape, np.ascontiguousarray(w, np.float32).tobytes())
 
     L = cfg["num_hidden_layers"]
+    is_qwen4_dmtp = bool(dc.get("use_hc") or dc.get("mtp_t1_residual"))
+    version = 2 if is_qwen4_dmtp else 1
+
     mat("fc.weight")
     vec("hidden_norm.weight")
-    vec("norm.weight")
-    for l in range(L):
-        p = "layers.%d." % l
-        for n in ("self_attn.q_proj", "self_attn.k_proj", "self_attn.v_proj", "self_attn.o_proj", "mlp.gate_proj", "mlp.up_proj",
-                  "mlp.down_proj", "attention_conv.kernel_projection", "mlp_conv.kernel_projection"):
-            mat(p + n + ".weight")
-        for n in ("input_layernorm", "post_attention_layernorm", "self_attn.q_norm", "self_attn.k_norm"):
-            vec(p + n + ".weight")
-        vec(p + "attention_conv.base_kernel")
-        vec(p + "mlp_conv.base_kernel")
+    if is_qwen4_dmtp:
+        if dc.get("use_final_hc_mixer"):
+            vec("hc_mixer.hc_norm.weight")
+            mat("hc_mixer.input_mix_weight_down.weight")
+            mat("hc_mixer.input_mix_weight_up.weight")
+        elif dc.get("has_final_layernorm", True):
+            vec("norm.weight")
+        if dc.get("mtp_t1_residual"):
+            pref = dc.get("hf_residual_prefix", "mtp_prefix_conditioner.")
+            vec(pref + "norm.weight")
+            mat(pref + "down_proj.weight")
+            mat(pref + "proj.weight")
+        for l in range(L):
+            p = "layers.%d." % l
+            for hc_name in ("attn_hc", "mlp_hc"):
+                hp = p + hc_name + "."
+                vec(hp + "hc_norm.weight")
+                vec(hp + "block_inject_weight.weight")
+                mat(hp + "input_mix_weight_down.weight")
+                mat(hp + "input_mix_weight_up.weight")
+            attn_mats = ["self_attn.q_proj", "self_attn.k_proj", "self_attn.v_proj", "self_attn.o_proj"]
+            if dc.get("use_attn_output_gate"):
+                attn_mats.append("self_attn.output_gate_proj")
+            for n in tuple(attn_mats) + ("mlp.gate_proj", "mlp.up_proj", "mlp.down_proj",
+                                         "attention_conv.kernel_projection", "mlp_conv.kernel_projection"):
+                mat(p + n + ".weight")
+            for n in ("self_attn.q_norm", "self_attn.k_norm"):
+                vec(p + n + ".weight")
+            vec(p + "attention_conv.base_kernel")
+            vec(p + "mlp_conv.base_kernel")
+    else:
+        vec("norm.weight")
+        for l in range(L):
+            p = "layers.%d." % l
+            for n in ("self_attn.q_proj", "self_attn.k_proj", "self_attn.v_proj", "self_attn.o_proj", "mlp.gate_proj", "mlp.up_proj",
+                      "mlp.down_proj", "attention_conv.kernel_projection", "mlp_conv.kernel_projection"):
+                mat(p + n + ".weight")
+            for n in ("input_layernorm", "post_attention_layernorm", "self_attn.q_norm", "self_attn.k_norm"):
+                vec(p + n + ".weight")
+            vec(p + "attention_conv.base_kernel")
+            vec(p + "mlp_conv.base_kernel")
     mat("candidate_selector.hidden_projection.weight")
     for n in ("predecessor_codebook", "successor_codebook"):
         if q4_selector:   # --q4_0-selector: ggml Q4_0 rows in block order (NOT tiled): 8 blocks of 18 bytes a row of 256, the community GGUF's selector_* bytes
@@ -152,13 +186,42 @@ def pack(st_path, cfg_path, out_path, say=print, q4=False, q4_selector=False):
         a = raw_bf16(f, "candidate_selector." + n)
         add("candidate_selector." + n, "bf16", a.shape, a.tobytes())
 
-    meta = {
-        "hidden": cfg["hidden_size"], "layers": L, "heads": cfg["num_attention_heads"], "kv_heads": cfg["num_key_value_heads"],
-        "head_dim": cfg["head_dim"], "inter": cfg["intermediate_size"], "window": cfg["sliding_window"], "rope_theta": cfg["rope_parameters"]["rope_theta"],
-        "eps": cfg["rms_norm_eps"], "block": dc["block_size"], "conv_group": dc["conv_group_size"], "conv_kernel": dc["conv_kernel_size"],
-        "mask_token": dc["mask_token_id"], "rank": dc["selector_rank"], "top_k": dc["selector_top_k"], "taps": dc["target_layer_ids"],
-        "vocab": cfg["vocab_size"], "source": "incoai/Qwen3.8-Flash-Next-DFlash2 a22a1744",
-    }
+    rope_theta = cfg["rope_parameters"]["rope_theta"] if "rope_parameters" in cfg else cfg["rope_theta"]
+    if is_qwen4_dmtp:
+        hd = cfg["head_dim"]
+        rot_pct = float(dc.get("rotary_percent", cfg.get("partial_rotary_factor", 1.0)))
+        rotary_dim = int(round(hd * rot_pct))
+        zc = dc.get("zero_centered_gamma") or {}
+        scored = dc.get("scored_query_slots") or list(range(1, dc["block_size"]))
+        full_layers = dc.get("full_attention_layer_ids") or []
+        meta = {
+            "arch": "qwen4_dmtp",
+            "hidden": cfg["hidden_size"], "layers": L, "heads": cfg["num_attention_heads"], "kv_heads": cfg["num_key_value_heads"],
+            "head_dim": hd, "rotary_dim": rotary_dim, "inter": cfg["intermediate_size"],
+            "window": dc.get("swa_window_size", cfg["sliding_window"]), "full_layers": full_layers,
+            "rope_theta": rope_theta, "eps": cfg["rms_norm_eps"], "block": dc["block_size"],
+            "conv_group": dc["conv_group_size"], "conv_kernel": dc["conv_kernel_size"],
+            "mask_token": dc["mask_token_id"], "rank": dc["selector_rank"], "top_k": dc["selector_top_k"],
+            "taps": dc["target_layer_ids"], "feature_source": dc.get("feature_source", "post_next_hc_mix"),
+            "hc_count": dc.get("hc_count", 4), "hc_lowrank": dc.get("hc_lowrank", 256),
+            "use_attn_output_gate": 1 if dc.get("use_attn_output_gate") else 0,
+            "use_final_hc_mixer": 1 if dc.get("use_final_hc_mixer") else 0,
+            "zero_centered_gamma": 1 if zc.get("block_norms", True) else 0,
+            "clip_mlp": dc.get("clip_mlp_output", 0.0) or 0.0,
+            "dmtp_rank": dc.get("mtp_t1_residual_rank", 256) if dc.get("mtp_t1_residual") else 0,
+            "dmtp_eps": dc.get("mtp_t1_residual_eps", cfg["rms_norm_eps"]),
+            "dmtp_norm_zc": 1 if dc.get("mtp_t1_residual_norm_zero_centered_gamma") else 0,
+            "scored_slots": len(scored),
+            "vocab": cfg["vocab_size"], "source": "Piggy12/Qwen4-35B-A3B-dmtp",
+        }
+    else:
+        meta = {
+            "hidden": cfg["hidden_size"], "layers": L, "heads": cfg["num_attention_heads"], "kv_heads": cfg["num_key_value_heads"],
+            "head_dim": cfg["head_dim"], "inter": cfg["intermediate_size"], "window": cfg["sliding_window"], "rope_theta": rope_theta,
+            "eps": cfg["rms_norm_eps"], "block": dc["block_size"], "conv_group": dc["conv_group_size"], "conv_kernel": dc["conv_kernel_size"],
+            "mask_token": dc["mask_token_id"], "rank": dc["selector_rank"], "top_k": dc["selector_top_k"], "taps": dc["target_layer_ids"],
+            "vocab": cfg["vocab_size"], "source": "incoai/Qwen3.8-Flash-Next-DFlash2 a22a1744",
+        }
     # offsets: relative to the end of the (padded) index; 256-byte aligned
     off = 0
     for t in tensors:
@@ -167,7 +230,7 @@ def pack(st_path, cfg_path, out_path, say=print, q4=False, q4_selector=False):
         off += t["bytes"]
     lines = []
     for k, v in meta.items():
-        if k == "taps":
+        if k in ("taps", "full_layers"):
             v = ",".join(str(x) for x in v)
         lines.append("cfg %s %s" % (k, str(v).replace(" ", "_")))
     for t in tensors:
@@ -177,7 +240,7 @@ def pack(st_path, cfg_path, out_path, say=print, q4=False, q4_selector=False):
     js = ("\n".join(lines) + "\n").encode()
     js += b" " * ((-(len(js) + 12)) % 4096)
     with open(out_path, "wb") as o:
-        o.write(b"DF2P" + struct.pack("<II", 1, len(js)) + js)
+        o.write(b"DF2P" + struct.pack("<II", version, len(js)) + js)
         base = o.tell()
         for t, b in zip(tensors, blobs):
             o.seek(base + t["offset"])
@@ -196,7 +259,7 @@ def convert_selector_q4(src_path, dst_path, say=print, rows_per_step=16384):
         if fh.read(4) != b"DF2P":
             raise ValueError("not a DF2P pack")
         version, index_len = struct.unpack("<II", fh.read(8))
-        if version != 1:
+        if version not in (1, 2):
             raise ValueError("unknown DF2P version %d" % version)
         index = fh.read(index_len).decode()
         base = 12 + index_len
@@ -233,7 +296,7 @@ def convert_selector_q4(src_path, dst_path, say=print, rows_per_step=16384):
         js = ("\n".join(lines) + "\n").encode()
         js += b" " * ((-(len(js) + 12)) % 4096)
         with open(dst_path, "wb") as out:
-            out.write(b"DF2P" + struct.pack("<II", 1, len(js)) + js)
+            out.write(b"DF2P" + struct.pack("<II", version, len(js)) + js)
             new_base = out.tell()
             for t in tensors:
                 out.seek(new_base + t["new_offset"])

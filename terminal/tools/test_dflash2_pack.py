@@ -173,5 +173,119 @@ class PackWithoutTorch(unittest.TestCase):
         self.assertEqual(a.read_bytes(), b.read_bytes(), "byte for byte the same file")
 
 
+
+
+class PackQwen4DmtpV2(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.tmp = tempfile.TemporaryDirectory()
+        cls.dir = Path(cls.tmp.name)
+        L2, H2, HC2, LR2, I2, NH2, NKV2, HD2, R2, V2 = 2, 64, 4, 32, 32, 4, 1, 64, 32, 64
+        D2 = H2 * HC2
+        cls.cfg = {
+            "num_hidden_layers": L2, "hidden_size": H2, "intermediate_size": I2,
+            "num_attention_heads": NH2, "num_key_value_heads": NKV2, "head_dim": HD2,
+            "rms_norm_eps": 1e-6, "vocab_size": V2, "rope_theta": 10000000.0,
+            "sliding_window": 2049, "partial_rotary_factor": 0.25,
+            "dflash_config": {
+                "block_size": 8, "mask_token_id": 248280, "swa_window_size": 2048,
+                "full_attention_layer_ids": [1], "target_layer_ids": [0, 10, 20, 30, 39],
+                "feature_source": "post_next_hc_mix", "conv_group_size": 16, "conv_kernel_size": 2,
+                "selector_rank": R2, "selector_top_k": 16, "use_attn_output_gate": True,
+                "rotary_percent": 0.25, "use_hc": True, "hc_count": HC2, "hc_lowrank": LR2,
+                "use_final_hc_mixer": True, "has_final_layernorm": False,
+                "zero_centered_gamma": {"block_norms": True, "hidden_norm": True, "hc_norm": True},
+                "clip_mlp_output": 1000.0, "mtp_t1_residual": True, "mtp_t1_residual_rank": R2,
+                "mtp_t1_residual_eps": 1e-6, "mtp_t1_residual_norm_zero_centered_gamma": False,
+                "scored_query_slots": [1, 2, 3, 4, 5, 6], "hf_residual_prefix": "mtp_prefix_conditioner.",
+            },
+        }
+        rng = np.random.default_rng(42)
+        r = lambda *s: rng.standard_normal(s).astype(np.float32) * 0.1
+        arr = {
+            "fc.weight": r(H2, H2 * 5),
+            "hidden_norm.weight": r(H2),
+            "hc_mixer.hc_norm.weight": r(D2),
+            "hc_mixer.input_mix_weight_down.weight": r(LR2, D2),
+            "hc_mixer.input_mix_weight_up.weight": r(D2, LR2),
+            "mtp_prefix_conditioner.norm.weight": r(H2),
+            "mtp_prefix_conditioner.down_proj.weight": r(R2, H2),
+            "mtp_prefix_conditioner.proj.weight": r(H2, R2),
+            "candidate_selector.hidden_projection.weight": r(R2, H2),
+            "candidate_selector.predecessor_codebook": r(V2, R2),
+            "candidate_selector.successor_codebook": r(V2, R2),
+        }
+        for l in range(L2):
+            p = "layers.%d." % l
+            for hc in ("attn_hc", "mlp_hc"):
+                arr[p + hc + ".hc_norm.weight"] = r(D2)
+                arr[p + hc + ".block_inject_weight.weight"] = r(HC2, D2)
+                arr[p + hc + ".input_mix_weight_down.weight"] = r(LR2, D2)
+                arr[p + hc + ".input_mix_weight_up.weight"] = r(D2, LR2)
+            arr[p + "self_attn.q_proj.weight"] = r(NH2 * HD2, H2)
+            arr[p + "self_attn.output_gate_proj.weight"] = r(NH2 * HD2, H2)
+            arr[p + "self_attn.k_proj.weight"] = r(NKV2 * HD2, H2)
+            arr[p + "self_attn.v_proj.weight"] = r(NKV2 * HD2, H2)
+            arr[p + "self_attn.o_proj.weight"] = r(H2, NH2 * HD2)
+            arr[p + "self_attn.q_norm.weight"] = r(HD2)
+            arr[p + "self_attn.k_norm.weight"] = r(HD2)
+            arr[p + "mlp.gate_proj.weight"] = r(I2, H2)
+            arr[p + "mlp.up_proj.weight"] = r(I2, H2)
+            arr[p + "mlp.down_proj.weight"] = r(H2, I2)
+            arr[p + "attention_conv.kernel_projection.weight"] = r(32, H2)
+            arr[p + "mlp_conv.kernel_projection.weight"] = r(32, H2)
+            arr[p + "attention_conv.base_kernel"] = r(2, 2, H2)
+            arr[p + "mlp_conv.base_kernel"] = r(2, 2, H2)
+        cls.expected_count = len(arr)
+        write_safetensors(cls.dir / "model.safetensors", arr)
+        (cls.dir / "config.json").write_text(json.dumps(cls.cfg))
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.tmp.cleanup()
+
+    def test_v2_header_cfg_and_all_tensors(self):
+        out = self.dir / "qwen4_dmtp.pack"
+        size = new.pack(str(self.dir / "model.safetensors"), str(self.dir / "config.json"), str(out), say=lambda *_: None)
+        data = out.read_bytes()
+        self.assertEqual(len(data), size)
+        self.assertEqual(data[:4], b"DF2P")
+        version, index_len = struct.unpack("<II", data[4:12])
+        self.assertEqual(version, 2)
+        self.assertEqual((12 + index_len) % 4096, 0)
+        lines = data[12:12 + index_len].decode().splitlines()
+        cfgs = dict(l.split()[1:3] for l in lines if l.startswith("cfg "))
+        self.assertEqual(cfgs["arch"], "qwen4_dmtp")
+        self.assertEqual(cfgs["hc_count"], "4")
+        self.assertEqual(cfgs["hc_lowrank"], "32")
+        self.assertEqual(cfgs["rotary_dim"], "16")
+        self.assertEqual(cfgs["use_attn_output_gate"], "1")
+        self.assertEqual(cfgs["use_final_hc_mixer"], "1")
+        self.assertEqual(cfgs["dmtp_rank"], "32")
+        self.assertEqual(cfgs["dmtp_norm_zc"], "0")
+        self.assertEqual(cfgs["scored_slots"], "6")
+        self.assertEqual(cfgs["taps"], "0,10,20,30,39")
+        self.assertEqual(cfgs["full_layers"], "1")
+        t_lines = [l.split() for l in lines if l.startswith("t ")]
+        self.assertEqual(len(t_lines), self.expected_count)
+        tmap = {r[1]: r for r in t_lines}
+        self.assertEqual(tmap["layers.0.attn_hc.block_inject_weight.weight"][2], "f32")
+        self.assertEqual(tmap["layers.0.self_attn.output_gate_proj.weight"][2], "q8_0")
+        self.assertEqual(tmap["mtp_prefix_conditioner.proj.weight"][2], "q8_0")
+        self.assertEqual(tmap["hc_mixer.input_mix_weight_up.weight"][2], "q8_0")
+        for r in t_lines:
+            self.assertEqual(int(r[5]) % 256, 0, r[1])
+
+    def test_v2_convert_selector_matches_direct_q4_selector(self):
+        p_bf16 = self.dir / "q4_bf16.pack"
+        p_conv = self.dir / "q4_conv.pack"
+        p_direct = self.dir / "q4_direct.pack"
+        new.pack(str(self.dir / "model.safetensors"), str(self.dir / "config.json"), str(p_bf16), say=lambda *_: None, q4=True, q4_selector=False)
+        new.convert_selector_q4(str(p_bf16), str(p_conv), say=lambda *_: None, rows_per_step=16)
+        new.pack(str(self.dir / "model.safetensors"), str(self.dir / "config.json"), str(p_direct), say=lambda *_: None, q4=True, q4_selector=True)
+        self.assertEqual(p_conv.read_bytes(), p_direct.read_bytes())
+        self.assertEqual(struct.unpack("<I", p_conv.read_bytes()[4:8])[0], 2)
+
+
 if __name__ == "__main__":
     unittest.main()
