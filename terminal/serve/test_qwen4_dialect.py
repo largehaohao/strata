@@ -143,5 +143,12 @@ class Qwen4Dialect(unittest.TestCase):
             svc.set_family(None)
 
 
+    def test_thinking_enabled_unnormalized_off_words(self):
+        for word in ("off", "none", " off ", "disabled", "false"):
+            self.assertFalse(D.thinking_enabled({"reasoning_effort": word}))
+        self.assertTrue(D.thinking_enabled({"reasoning_effort": "high"}))
+        self.assertTrue(D.thinking_enabled({}))
+
+
 if __name__ == "__main__":
     unittest.main()

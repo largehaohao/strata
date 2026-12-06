@@ -69,9 +69,15 @@ def template_kwargs(kwargs: dict) -> dict:
 
 
 def thinking_enabled(kwargs: dict) -> bool:
-    """Does the rendered generation prompt end inside `<think>` (the parser then starts in reasoning)?  Off is `enable_thinking=False` or `reasoning_effort='off'`."""
+    """Does the rendered generation prompt end inside `<think>` (the parser then starts in reasoning)?  Off is `enable_thinking=False` or any off-mapped `reasoning_effort`."""
     kw = kwargs or {}
-    return kw.get("enable_thinking") is not False and str(kw.get("reasoning_effort")).lower() != "off"
+    if kw.get("enable_thinking") is False:
+        return False
+    eff = kw.get("reasoning_effort")
+    if eff is not None and eff != "":
+        if EFFORT.get(str(eff).strip().lower(), "high") is None:
+            return False
+    return True
 
 
 #: Config-level effort / thinking switch parsing (backported from main ca4837d9 / 36743a2c / c41053f0).

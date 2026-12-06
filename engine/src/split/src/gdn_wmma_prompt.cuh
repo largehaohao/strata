@@ -2,7 +2,7 @@
 // Included by kernels.cu inside fnx::(anonymous namespace) after gdn_prompt.cuh (uses HS, sigm).
 // Controlled at runtime by FNX_PF_GDN_WMMA (0 = off, 1 = on on gfx11 when C >= 64).
 #pragma once
-#if FNX_KPART == 4 && FNX_HIP
+#if (FNX_KPART == 4 || FNX_KPART == 99) && FNX_HIP
 
 #if defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || defined(__gfx1150__) || defined(__gfx1151__)
 #define FNX_GDN_WMMA_G11 1
@@ -340,6 +340,138 @@ static bool gdn_wmma_gfx11_supported() {
     return cache[dev] == 2;
 }
 
+// Multi-tile gfx11 WMMA GDN scan: splits each value head's HS=128 columns across TILES blocks
+// (TILES=4 -> 4*nv blocks of 2 waves = 64 threads, 32 cols/block; TILES=2 -> 2*nv blocks of 4 waves = 128 threads, 64 cols/block).
+// Writes raw scaled o directly to y32 with coalesced stores; caller follows with k_gdn_pf_norm_rows for RMSNorm + z-gate.
+template <int TILES>
+__global__ void __launch_bounds__((HS / 16 / TILES) * 32)
+k_gdn_wmma_scan_tiled(float* __restrict__ S, const float* __restrict__ xc,
+                      const float* __restrict__ ab, const float* __restrict__ dt,
+                      const float* __restrict__ a, const unsigned* __restrict__ tp,
+                      const int* __restrict__ vmap, int nk, int nv, int C,
+                      float* __restrict__ y32) {
+    static_assert(TILES == 2 || TILES == 4, "k_gdn_wmma_scan_tiled: TILES must be 2 or 4");
+    constexpr int NW = (HS / 16) / TILES;
+    constexpr int THREADS = NW * 32;
+    constexpr int COLS = HS / TILES;
+    __shared__ __attribute__((aligned(16))) _Float16 sk[GW_CK * GW_KP], sq[GW_CK * GW_KP], skt[HS * GW_CK],
+        stp[2 * GW_CK * GW_CK];
+    __shared__ __attribute__((aligned(16))) float sv[GW_CK * COLS];
+    __shared__ float sg[GW_CK], sb[GW_CK];
+    const _Float16 *st_ = stp, *sp_ = stp + GW_CK * GW_CK;
+    const int lv = blockIdx.x, tile = blockIdx.y, kh = vmap[lv] & 255;
+    const int col0 = tile * COLS;
+    const int tid = threadIdx.x;
+    const int w = tid >> 5, l = tid & 31, c = l & 15, hi = l >> 4;
+    const int col = col0 + 16 * w + c;
+    const int ch_stride = (2 * nk + nv) * HS;
+    const GwSel ps = gw_sel(hi);
+    float* Shead = S + (size_t) lv * HS * HS;
+    gw_f8 s[HS / 16];
+#pragma unroll
+    for (int j = 0; j < HS / 16; ++j)
+#pragma unroll
+        for (int v = 0; v < 8; ++v) s[j][v] = Shead[(size_t) (16 * j + 2 * v + hi) * HS + col];
+    const float out_scale = rsqrtf((float) HS);
+
+    for (int t0 = 0; t0 < C; t0 += GW_CK) {
+        const size_t tp_base = ((size_t) (t0 / GW_CK) * nv + lv) * (GW_CK * GW_CK);
+#pragma unroll
+        for (int idx = tid; idx < 256; idx += THREADS) {
+            const int st = idx >> 4, sr = (idx & 15) * 8;
+            const float* row = xc + (size_t) min(t0 + st, C - 1) * ch_stride;
+            const gw_f4 k0 = *reinterpret_cast<const gw_f4*>(row + nk * HS + kh * HS + sr);
+            const gw_f4 k1 = *reinterpret_cast<const gw_f4*>(row + nk * HS + kh * HS + sr + 4);
+            const gw_f4 q0 = *reinterpret_cast<const gw_f4*>(row + kh * HS + sr);
+            const gw_f4 q1 = *reinterpret_cast<const gw_f4*>(row + kh * HS + sr + 4);
+            gw_h8 kh8, qq8;
+#pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                kh8[i] = (_Float16) (i < 4 ? k0[i] : k1[i - 4]);
+                qq8[i] = (_Float16) (i < 4 ? q0[i] : q1[i - 4]);
+                skt[(sr + i) * GW_CK + st] = kh8[i];
+            }
+            *reinterpret_cast<uint4*>(&sk[st * GW_KP + sr]) = __builtin_bit_cast(uint4, kh8);
+            *reinterpret_cast<uint4*>(&sq[st * GW_KP + sr]) = __builtin_bit_cast(uint4, qq8);
+            reinterpret_cast<unsigned*>(stp)[idx] = tp[tp_base + idx];
+        }
+        // Load this tile's COLS value columns (16 * COLS floats = 16 * (COLS / 4) float4s).
+        constexpr int V_F4 = GW_CK * (COLS / 4);
+#pragma unroll
+        for (int idx = tid; idx < V_F4; idx += THREADS) {
+            const int st = idx / (COLS / 4), vr = (idx % (COLS / 4)) * 4;
+            const float* row = xc + (size_t) min(t0 + st, C - 1) * ch_stride;
+            *reinterpret_cast<gw_f4*>(&sv[st * COLS + vr]) = *reinterpret_cast<const gw_f4*>(row + 2 * nk * HS + lv * HS + col0 + vr);
+        }
+        if (tid < GW_CK) {
+            const bool ok = t0 + l < C;
+            float g = 0.0f, b = 0.0f;
+            if (ok) {
+                const float* abt = ab + (size_t) (t0 + l) * 2 * nv;
+                const float x = abt[lv] + dt[lv];
+                g = (x > 20.0f ? x : log1pf(__expf(x))) * a[lv];
+                b = 1.0f / (1.0f + __expf(-abt[nv + lv]));
+            }
+#pragma unroll
+            for (int o = 1; o < GW_CK; o <<= 1) {
+                const float u = __shfl_up(g, o, GW_CK);
+                if (l >= o) g += u;
+            }
+            sg[l] = g;
+            sb[l] = b;
+        }
+        gw_lds_barrier();
+        gw_f8 x = {}, qs = {};
+#pragma unroll
+        for (int j = 0; j < HS / 16; ++j) {
+            const gw_h16 b = gw_acc_to_b(s[j], ps);
+            x = gw_mma(gw_ld(sk + c * GW_KP + 16 * j), b, x);
+            qs = gw_mma(gw_ld(sq + c * GW_KP + 16 * j), b, qs);
+        }
+        gw_f8 y;
+#pragma unroll
+        for (int v = 0; v < 8; ++v) {
+            const int t = 2 * v + hi;
+            y[v] = sb[t] * (sv[t * COLS + 16 * w + c] - __expf(sg[t]) * x[v]);
+        }
+        const gw_f8 d = gw_mma(gw_ld(st_ + c * GW_CK), gw_acc_to_b(y, ps), gw_f8{});
+        gw_f8 o;
+#pragma unroll
+        for (int v = 0; v < 8; ++v) o[v] = __expf(sg[2 * v + hi]) * qs[v];
+        o = gw_mma(gw_ld(sp_ + c * GW_CK), gw_acc_to_b(d, ps), o);
+#pragma unroll
+        for (int v = 0; v < 8; ++v) {
+            const int t = 2 * v + hi;
+            if (t0 + t < C) y32[(size_t) (t0 + t) * nv * HS + lv * HS + col] = o[v] * out_scale;
+        }
+        const float gl = sg[GW_CK - 1];
+        gw_f8 dd;
+#pragma unroll
+        for (int v = 0; v < 8; ++v) dd[v] = __expf(gl - sg[2 * v + hi]) * d[v];
+        const gw_h16 db = gw_acc_to_b(dd, ps);
+        const float eg = __expf(gl);
+#pragma unroll
+        for (int j = 0; j < HS / 16; ++j) s[j] = gw_mma(gw_ld(skt + (16 * j + c) * GW_CK), db, s[j] * eg);
+        if (t0 + GW_CK < C) gw_lds_barrier();
+    }
+    __asm__ volatile("" : "+s"(Shead));
+#pragma unroll
+    for (int j = 0; j < HS / 16; ++j)
+#pragma unroll
+        for (int v = 0; v < 8; ++v) Shead[(size_t) (16 * j + 2 * v + hi) * HS + col] = s[j][v];
+}
+
+static int gdn_wmma_tiles(int nv) {
+    static const int env = [] {
+        const char* v = std::getenv("FNX_PF_GDN_WMMA_TILES");
+        if (!v || !v[0]) return 0;
+        const int n = std::atoi(v);
+        return (n == 1 || n == 2 || n == 4) ? n : 0;
+    }();
+    if (env > 0) return env;
+    return nv <= 32 ? 4 : 2;
+}
+
 static bool gdn_wmma_run(const float* qkvz, const float* ab, const float* dt, const float* a, const float* nw,
                          float* S, int nk, int nv, const int* vmap, int C, float eps,
                          const float* xc, float* y32, float* chw, cudaStream_t s) {
@@ -347,7 +479,21 @@ static bool gdn_wmma_run(const float* qkvz, const float* ab, const float* dt, co
     const int nch = (C + GW_CK - 1) / GW_CK;
     _Float16* tp = reinterpret_cast<_Float16*>(chw);
     k_gdn_wmma_prep<<<dim3((unsigned) nv, (unsigned) nch), 32, 0, s>>>(xc, ab, dt, a, vmap, nk, nv, C, tp);
-    k_gdn_wmma_scan<<<(unsigned) nv, GW_NW * 32, 0, s>>>(S, xc, ab, dt, a, qkvz, nw, reinterpret_cast<const unsigned*>(tp), vmap, nk, nv, C, eps, y32);
+    const int tiles = gdn_wmma_tiles(nv);
+    if (tiles == 4) {
+        k_gdn_wmma_scan_tiled<4><<<dim3((unsigned) nv, 4u), (HS / 16 / 4) * 32, 0, s>>>(
+            S, xc, ab, dt, a, reinterpret_cast<const unsigned*>(tp), vmap, nk, nv, C, y32);
+        k_gdn_pf_norm_rows<<<(C * nv + GDN_PF_ROW_WAVES - 1) / GDN_PF_ROW_WAVES, GDN_PF_ROW_THREADS, 0, s>>>(
+            qkvz, nw, y32, nk, nv, eps, C);
+    } else if (tiles == 2) {
+        k_gdn_wmma_scan_tiled<2><<<dim3((unsigned) nv, 2u), (HS / 16 / 2) * 32, 0, s>>>(
+            S, xc, ab, dt, a, reinterpret_cast<const unsigned*>(tp), vmap, nk, nv, C, y32);
+        k_gdn_pf_norm_rows<<<(C * nv + GDN_PF_ROW_WAVES - 1) / GDN_PF_ROW_WAVES, GDN_PF_ROW_THREADS, 0, s>>>(
+            qkvz, nw, y32, nk, nv, eps, C);
+    } else {
+        k_gdn_wmma_scan<<<(unsigned) nv, GW_NW * 32, 0, s>>>(
+            S, xc, ab, dt, a, qkvz, nw, reinterpret_cast<const unsigned*>(tp), vmap, nk, nv, C, eps, y32);
+    }
     return true;
 }
 

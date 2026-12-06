@@ -1,0 +1,174 @@
+diff --git a/engine/src/split/src/kernels.cu b/engine/src/split/src/kernels.cu
+index 34b883e..bd49a95 100644
+--- a/engine/src/split/src/kernels.cu
++++ b/engine/src/split/src/kernels.cu
+@@ -3421,7 +3421,7 @@ static void gdn_prompt_impl(const float* qkvz, const float* ab, float* hist, con
+     // FNX_PF_GDN_WMMA: default on (1) on gfx11 HIP when C >= 64; set FNX_PF_GDN_WMMA=0 to restore the sub-chunk FP32 path.
+     static const bool gdn_wmma = fnx::env_int("FNX_PF_GDN_WMMA", 1) != 0;
+     if (gdn_wmma && C >= 64 && gdn_wmma_gfx11_supported()) {
+-        static const bool check = std::getenv("FNX_PF_GDN_CHECK") != nullptr;
++        static const bool check = env_flag("FNX_PF_GDN_CHECK");
+         std::vector<float> y_ref, s_ref;
+         const size_t ns = (size_t) nv * HS * HS, ny = (size_t) C * nv * HS;
+         if (check) {
+@@ -3476,7 +3476,7 @@ static void gdn_prompt_impl(const float* qkvz, const float* ab, float* hist, con
+         }
+         // FNX_PF_GDN_CHECK=1 (debugging): the row-by-row kernel on the same inputs first, then how far the sub-chunk
+         // path's outputs and end state are from its (largest difference over the largest value)
+-        static const bool check = std::getenv("FNX_PF_GDN_CHECK") != nullptr;
++        static const bool check = env_flag("FNX_PF_GDN_CHECK");
+         std::vector<float> y_ref, s_ref;
+         const size_t ns = (size_t) nv * HS * HS, ny = (size_t) C * nv * HS;
+         if (check) {
+diff --git a/engine/src/split/src/session.cpp b/engine/src/split/src/session.cpp
+index 75eaab6..baeaad7 100644
+--- a/engine/src/split/src/session.cpp
++++ b/engine/src/split/src/session.cpp
+@@ -594,6 +594,7 @@ Finish Session::generate(int max_new, const Sampling& s, const std::function<voi
+     std::vector<Dist> qs;   // per draft, the distribution it was drawn from; empty: a fixed draft (lookup, argmax)
+     bool mtp_round = false;   // the drafts are an MTP chain (its acceptance feeds chain_len)
+     int mtp_chains = 0;
++    int mtp_kv_filled = 0;    // count of positions from next round's p already written into MTP K/V by prior chain
+     auto draft_one = [&](int T, bool from_main, int src_row, const std::vector<int>& toks, int pos0,
+                          const Engine::Penalties::Row* pen, Dist& q) {
+         int d = e_.draft(T, from_main, src_row, toks, pos0, pen, samp_drafts);
+@@ -802,8 +803,11 @@ Finish Session::generate(int max_new, const Sampling& s, const std::function<voi
+         // Opt-in, greedy only: arbitrary fixed context copies are checked by the main model's argmax above.
+         // Sampling keeps the original d1 proposal and its q; penalties also keep their existing path.
+         // FNX_LOOKUP_BEFORE_DRAFT_MIN additionally allows sampled/greedy fixed-length >= L lookup proposals.
+-        const int dt = (mtp_tail > 0 && used > mtp_tail) ? mtp_tail : used;
+-        const int ds = used - dt;
++        // Only skip prefix positions whose MTP K/V cells were already populated by the previous round's MTP chain;
++        // skipping after a lookup round would leave uninitialized K/V holes in the draft layer.
++        const int ds = (mtp_tail > 0 && !sample && used > mtp_tail) ? std::min(used - mtp_tail, mtp_kv_filled) : 0;
++        const int dt = used - ds;
++        mtp_kv_filled = 0;
+         static const bool lookup_first = env_flag("FNX_LOOKUP_BEFORE_DRAFT");
+         if (speculate && (!penalize || lookup_pen) && ((lookup_first && !sample) || lookup_before_min > 0)) {
+             std::vector<int> lk = lookup(-1);
+@@ -814,6 +818,7 @@ Finish Session::generate(int max_new, const Sampling& s, const std::function<voi
+                 drafts = std::move(lk);
+                 st.draft_ms += e_.last_draft_ms, st.draft_gpu_ms += e_.last_draft_gpu_ms, ++st.draft_calls;
+                 qs.assign(drafts.size(), Dist{});
++                mtp_round = false;
+                 ++st.lookup_rounds;
+                 continue;
+             }
+@@ -823,6 +828,7 @@ Finish Session::generate(int max_new, const Sampling& s, const std::function<voi
+         const int d1 = draft_one(dt, true, ds, std::vector<int>(o.begin() + ds, o.begin() + used), p + ds, draft_pen, q1);
+         if (!speculate) {
+             drafts.clear(), qs.clear();
++            mtp_round = false;
+             continue;
+         }
+         drafts = lookup(d1);
+@@ -830,6 +836,7 @@ Finish Session::generate(int max_new, const Sampling& s, const std::function<voi
+         if (!drafts.empty()) {   // the tokens after d1 follow from it and the context: fixed
+             ++st.lookup_rounds;
+             qs[0] = std::move(q1);
++            mtp_round = false;
+             continue;
+         }
+         // the MTP chain: each draft from the draft layer's own row for the one before
+@@ -837,13 +844,21 @@ Finish Session::generate(int max_new, const Sampling& s, const std::function<voi
+         // chain cost prose ~0.9 ms a round)
+         const int next_room = e_.max_ctx() - e_.pos() - 1;
+         auto try_lookup_mid = [&](int j, int chain) {
+-            if (!lookup_mid || !LK_ || ctx.size() <= 3 || j + 1 >= chain) return false;
++            if (!lookup_mid || (!LK_ && num_draft < 0) || ctx.size() <= 3 || j + 1 >= chain) return false;
+             const int max_drafts = std::min({MAXT - 1, next_room, max_new - produced - 1});
+-            const int room_left = std::min(LK_, max_drafts - (int) drafts.size());
++            const int room_left = std::min(max_host, max_drafts - (int) drafts.size());
+             if (room_left <= 0) return false;
+             std::vector<int> tmp = ctx;
+             tmp.insert(tmp.end(), drafts.begin(), drafts.end());
+-            std::vector<int> lk = lookup_drafts(tmp, room_left, -1, lookup_search(), Engine::IMAGE_TOK, nullptr);
++            std::vector<int> num_r;
++            if (num_draft >= 0) num_r = numeric_progression_draft(tmp, num_draft, room_left, Engine::IMAGE_TOK);
++            std::vector<int> lk_r;
++            if (LK_ > 0) {
++                lk_r = lookup_cons > 0
++                    ? lookup_drafts_cons(tmp, room_left, -1, lookup_search(), Engine::IMAGE_TOK, lookup_cons, nullptr)
++                    : lookup_drafts(tmp, room_left, -1, lookup_search(), Engine::IMAGE_TOK, nullptr);
++            }
++            std::vector<int> lk = (!num_r.empty() && num_r.size() >= lk_r.size()) ? std::move(num_r) : std::move(lk_r);
+             if (lk.empty()) return false;
+             drafts.insert(drafts.end(), lk.begin(), lk.end());
+             qs.resize(drafts.size());
+@@ -870,6 +885,7 @@ Finish Session::generate(int max_new, const Sampling& s, const std::function<voi
+                 if (pen_drafts) window->append_draft(drafts.back());
+                 Dist q;
+                 drafts.push_back(draft_one(1, false, j == 1 ? dt - 1 : 0, {drafts.back()}, p + used - 1 + j, draft_pen, q));
++                ++mtp_kv_filled;
+                 qs.push_back(std::move(q));
+                 last_p = (double) e_.last_draft_prob;
+                 cum_p *= last_p;
+@@ -888,6 +904,7 @@ Finish Session::generate(int max_new, const Sampling& s, const std::function<voi
+                 if (pen_drafts) window->append_draft(drafts.back());
+                 Dist q;
+                 drafts.push_back(draft_one(1, false, j == 1 ? dt - 1 : 0, {drafts.back()}, p + used - 1 + j, draft_pen, q));
++                ++mtp_kv_filled;
+                 qs.push_back(std::move(q));
+                 if (try_lookup_mid(j, chain)) break;
+             }
+diff --git a/terminal/serve/server.py b/terminal/serve/server.py
+index d0ff238..e5ab05e 100644
+--- a/terminal/serve/server.py
++++ b/terminal/serve/server.py
+@@ -3754,9 +3754,17 @@ def engine_args(cfg: dict, exe: str | None = None, *, announce: bool = True) ->
+     # that writes --mtp back into the args cannot undo it, because this is applied at every start. (A DFlash2 start keeps its own --mtp DIR, which only names
+     # the vocabulary for an engine that takes it that way.)
+     if (draft_layer.is_off(cfg) or str(cfg.get("qwen4_mtp_mode") or "").lower() == "off") and not decision.flags:
+-        args, removed = draft_layer.strip(args)
+-        if removed:
+-            print(f'[strata] "mtp": false - starting without the draft layer ({" ".join(removed)} left out)', flush=True)
++        exe_name = os.path.basename(str(exe or cfg.get("exe") or ""))
++        if exe_name.startswith("strata-split"):
++            # sfnx requires --mtp when not using --draft dflash2; disable speculative drafting via --spec 0 instead.
++            args = _strip_cli_flag(_strip_cli_flag(args, "--spec"), "--spec-min-p")
++            args.extend(["--spec", "0"])
++            if announce:
++                print('[strata] "mtp": false - split engine keeps --mtp and disables speculation (--spec 0)', flush=True)
++        else:
++            args, removed = draft_layer.strip(args)
++            if removed:
++                print(f'[strata] "mtp": false - starting without the draft layer ({" ".join(removed)} left out)', flush=True)
+     if _is_qwen4_cfg(cfg):
+         on_gguf = (
+             "--native" in args
+diff --git a/terminal/serve/test_qwen4_serve_hardening.py b/terminal/serve/test_qwen4_serve_hardening.py
+index 71b879e..d4640a1 100644
+--- a/terminal/serve/test_qwen4_serve_hardening.py
++++ b/terminal/serve/test_qwen4_serve_hardening.py
+@@ -26,7 +26,7 @@ class LoopAndMtpOffTest(unittest.TestCase):
+ 
+     def test_qwen4_mtp_mode_off_strips_draft_flags(self) -> None:
+         cfg = {
+-            "exe": "/nonexistent/strata-split-qwen4-35b-2",
++            "exe": "/nonexistent/strata",
+             "arch": "qwen4exp",
+             "model_name": "qwen4-35b-a3b-ud-q4_k_xl",
+             "draft_costs": False,
+@@ -40,6 +40,22 @@ class LoopAndMtpOffTest(unittest.TestCase):
+         self.assertNotIn("--spec-min-p", out)
+         self.assertIn("--spec", out)
+ 
++    def test_qwen4_mtp_mode_off_split_engine_keeps_mtp_and_sets_spec_zero(self) -> None:
++        cfg = {
++            "exe": "/nonexistent/strata-split-qwen4-35b-2",
++            "arch": "qwen4exp",
++            "model_name": "qwen4-35b-a3b-ud-q4_k_xl",
++            "draft_costs": False,
++            "qwen4_mtp_mode": "off",
++            "args": ["--native", "m.gguf", "--mtp", "nextn", "--spec", "4", "--spec-min-p", "0.2"],
++        }
++        buf = io.StringIO()
++        with redirect_stdout(buf):
++            out = server.engine_args(cfg, announce=True)
++        self.assertIn("--mtp", out)
++        self.assertNotIn("--spec-min-p", out)
++        self.assertEqual(out[out.index("--spec") + 1], "0")
++
+ 
+ class Qwen4GgufBareVisionTest(unittest.TestCase):
+     def test_gguf_strips_positional_vision_shard_keeps_switch(self) -> None:
