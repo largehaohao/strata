@@ -1019,14 +1019,15 @@ void Engine::prefill_via_decode(const std::vector<int>& tokens, int after) {
     }
     if (df2_) df2_seg_end_ = (int) history_.size() + (int) tokens.size();
 
-    // FNX_PF_DECODE_CHUNK_MAX=8|12|16: the widest window a chunk takes (default 8: {8, 4, 2, 1})
-    static const std::vector<int> chunks = [] {
-        const auto m = env_int("FNX_PF_DECODE_CHUNK_MAX", 8);
-        if (m == 16) return std::vector<int>{16, 8, 4, 2, 1};
-        if (m == 12) return std::vector<int>{12, 8, 4, 2, 1};
-        if (m == 8) return std::vector<int>{8, 4, 2, 1};
-        throw std::runtime_error("FNX_PF_DECODE_CHUNK_MAX: expected 8, 12 or 16");
-    }();
+    // FNX_PF_DECODE_CHUNK_MAX=8|12|16: widest window per chunk (default 8, or 16 when loop_passes_ > 1)
+    const long long chunk_max = std::getenv("FNX_PF_DECODE_CHUNK_MAX")
+                                    ? env_int("FNX_PF_DECODE_CHUNK_MAX", 8)
+                                    : (loop_passes_ > 1 ? 16 : 8);
+    std::vector<int> chunks;
+    if (chunk_max == 16) chunks = {16, 8, 4, 2, 1};
+    else if (chunk_max == 12) chunks = {12, 8, 4, 2, 1};
+    else if (chunk_max == 8) chunks = {8, 4, 2, 1};
+    else throw std::runtime_error("FNX_PF_DECODE_CHUNK_MAX: expected 8, 12 or 16");
     auto key = graph_key({cur_});
     key.push_back(-3);
     for (size_t off = 0; off < tokens.size();) {
@@ -1086,6 +1087,7 @@ void Engine::prefill_via_decode(const std::vector<int>& tokens, int after) {
         history_.insert(history_.end(), tokens.begin() + (long) off, tokens.begin() + (long) (off + (size_t) T));
         pos_ += T;
         off += (size_t) T;
+        if (on_prefill_chunk) on_prefill_chunk((int) off);
     }
     static const bool timing = env_flag("FNX_PF_TIMING");
     if (timing)

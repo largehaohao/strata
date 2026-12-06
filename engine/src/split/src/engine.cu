@@ -93,7 +93,7 @@ int moe_lds_env() {
 } // namespace
 
 
-Engine::Engine(Model& m, int max_ctx, int lanes) : m_(m), max_ctx_(max_ctx) {
+Engine::Engine(Model& m, int max_ctx, int lanes, int loop_extra_attn) : m_(m), max_ctx_(max_ctx) {
     struct Construction {
         std::vector<CardBuf*>& cards;
         size_t mark;
@@ -198,7 +198,7 @@ Engine::Engine(Model& m, int max_ctx, int lanes) : m_(m), max_ctx_(max_ctx) {
     if (context_only && m.arena)
         throw std::runtime_error("FNX_KV_CONTEXT_ONLY requires a plain K/V pool");
     int ctx_pages = max_ctx / KVP_POS + 2;
-    if (kv_q8() && !context_only) {
+    if (kv_q8() && !context_only && loop_extra_attn <= 0) {
         double ratio = 1e9;
         for (int cc = 0; cc < NCARD; ++cc) ratio = std::min(ratio, (double) kvp_page(cc, false) / kvp_page(cc, true));
         ctx_pages = (int) (ctx_pages * ratio);
@@ -227,7 +227,9 @@ Engine::Engine(Model& m, int max_ctx, int lanes) : m_(m), max_ctx_(max_ctx) {
                 const size_t arena_c = pf_arena_unallocated(m.cards[c].ec, m.arena);
                 free_min = std::min(free_min, pf_free_after_arena(fr, arena_c));
                 arena_max = std::max(arena_max, arena_c);
-                kv_max = std::max(kv_max, (size_t) n_pages * kvp_page(c) * sizeof(uint16_t));
+                const size_t card_kv = (size_t) n_pages * kvp_page(c) * sizeof(uint16_t) +
+                                       (loop_extra_attn > 0 ? (size_t) n_pages * (size_t) loop_extra_attn * kvp_slot(c) * sizeof(uint16_t) : 0);
+                kv_max = std::max(kv_max, card_kv);
             }
             const size_t margin = kv_max + (PF_MARGIN_MIB << 20);
             const PfPick pick = pf_pick(free_min, margin);
@@ -518,7 +520,19 @@ Engine::Engine(Model& m, int max_ctx, int lanes) : m_(m), max_ctx_(max_ctx) {
     if (m.arena) {
         const long long reserve_mib = env_int("FNX_ARENA_RESERVE_MIB", 512);
         if (reserve_mib < 0) throw std::runtime_error("FNX_ARENA_RESERVE_MIB: want MiB >= 0, got " + std::to_string(reserve_mib));
-        const size_t reserve = (size_t) reserve_mib << 20;
+        const size_t base_reserve = (size_t) reserve_mib << 20;
+        auto loop_reserve_for = [&](int c) -> size_t {
+            if (loop_extra_attn <= 0) return 0;
+            const size_t side_kv = (size_t) ctx_pages * (size_t) loop_extra_attn * kvp_slot(c) * sizeof(uint16_t);
+            size_t pf_loop = 0;
+            if (!env_flag("FNX_PF_LOOP_DECODE")) {
+                const int max_k = pf_c_ >= 2048 ? 1 : 2;
+                const size_t slice = (size_t) std::min(pf_c_, 256);
+                pf_loop = (size_t) max_k * 2 * (size_t) pf_c_ * D * sizeof(float) +
+                          slice * (3 * (size_t) D + 256) * sizeof(float);
+            }
+            return side_kv + pf_loop + (128u << 20);   // side KV pool + native loop prefill buffers + loop GDN states/snapshots + adapter weights
+        };
         // a card with less free VRAM than the slots, the reserve and the smallest own pool (two cards, another process
         // on it, a leak): the coldest experts that many slots' worth go to RAM, placed again, and the engine goes on.
         // Too few slots left for a window is still an error (Model::place_experts says so)
@@ -532,6 +546,7 @@ Engine::Engine(Model& m, int max_ctx, int lanes) : m_(m), max_ctx_(max_ctx) {
                 size_t fr = 0, tot = 0;
                 ck(cudaMemGetInfo(&fr, &tot), "cudaMemGetInfo");
                 const size_t sb = ec.slot_bytes[ec.arena_pool],
+                             reserve = base_reserve + loop_reserve_for(c),
                              need = (size_t) ec.n[ec.arena_pool] * sb + reserve + (size_t) (extra_pages + 1) * kvp_page(c) * sizeof(uint16_t) +
                                     2 * pf_stage_bytes(c);
                 if (fr < need) {   // 256 MiB more than short, so the next engine's few MiB of drift place nothing again
@@ -556,6 +571,7 @@ Engine::Engine(Model& m, int max_ctx, int lanes) : m_(m), max_ctx_(max_ctx) {
             size_t fr = 0, tot = 0;
             ck(cudaMemGetInfo(&fr, &tot), "cudaMemGetInfo");
             const size_t slots = (size_t) ec.n[ec.arena_pool] * ec.slot_bytes[ec.arena_pool], page = kvp_page(c) * sizeof(uint16_t);
+            const size_t reserve = base_reserve + loop_reserve_for(c);
             const int fit = fr > slots + reserve ? (int) ((fr - slots - reserve) / page) : 0;
             if (fit <= extra_pages)
                 throw std::runtime_error("FNX_ARENA: card " + std::to_string(c) + " has " + std::to_string(fr >> 20) + " MiB free: the arena's " +
@@ -1018,6 +1034,7 @@ std::vector<int> Engine::graph_key(const std::vector<int>& lanes) const {
     std::vector<int> k(lanes);
     for (int l : lanes) k.push_back(cb_[0]->lanes[(size_t) l].mrope != nullptr);
     k.push_back(cache_live());
+    k.push_back(loop_passes_);
     return k;
 }
 
@@ -1421,7 +1438,7 @@ void Engine::enqueue(int T, bool dumps, bool greedy, bool compute_head) {
             }
             hc_read(b.R, apply ? b.bo_f : nullptr, b.inj_f, L.hc_norm[0], L.hc_down[0], L.hc_up[0], L.hc_inj[0], eps, b.mixed,
                     b.inj_a, b.hcs, b.ring.err, T, b.st, b.xq);
-            if (c == 0) df2_tap_block(l, T);
+            if (c == 0 && (loop_passes_ <= 1 || l < loop_core_start_ || l >= loop_core_end_ || pass == loop_passes_ - 1)) df2_tap_block(l, T);
             if (p0) vp_stamp(1);
             bool did_ring = false;
             if (!is_attn(l)) {
@@ -1477,7 +1494,7 @@ void Engine::enqueue(int T, bool dumps, bool greedy, bool compute_head) {
         dd("mixer_out", l, cb_[0]->bo_a, N);
         // ---- FFN half
         each([&](int c, CardBuf& b, const CardW& w) { ffn_half(T, call, b, w, w.L[l], b.R, b.ctl, l, prof && c == 0, !dumps); });
-        df2_tap_window(l, T);
+        if (loop_passes_ <= 1 || l < loop_core_start_ || l >= loop_core_end_ || pass == loop_passes_ - 1) df2_tap_window(l, T);
         ++call;
         dd("ffn_mixed", l, cb_[0]->mixed, N);
         dd("ffn_out", l, cb_[0]->bo_f, N);
@@ -2027,6 +2044,10 @@ void Engine::loop_attach(const LoopAdapterHost& la, int passes) {
         loop_passes_ = 1;
         return;
     }
+    if (pos_ > 0 || !pending_.empty() || !rows_pending_.lanes.empty() || h_.commit_jobs)
+        throw std::runtime_error("loop_attach: must be called before any inference or commit");
+    if (df2_)
+        throw std::runtime_error("loop_attach: loop adapter with passes > 1 is not supported with --draft dflash2");
     if (lanes_.size() > 1)
         throw std::runtime_error("loop_attach: loop adapter with passes > 1 requires one lane (--batch 1)");
     const int extra = passes - 1;
@@ -2071,6 +2092,16 @@ void Engine::loop_attach(const LoopAdapterHost& la, int passes) {
         const size_t kv_halves = kvp_rows_halves(c, kv_q8());
         b.loop_pg = b.pg;
         b.loop_pg.page = (size_t) extra_attn_slots * kvp_slot(c);
+        {
+            const size_t pool_bytes = (size_t) b.n_pages * b.loop_pg.page * sizeof(uint16_t);
+            size_t fr = 0, tot = 0;
+            if (cudaMemGetInfo(&fr, &tot) == cudaSuccess && pool_bytes > fr)
+                throw std::runtime_error("loop_attach: card " + std::to_string(c) + " needs " +
+                                         std::to_string(pool_bytes >> 20) + " MiB for loop side KV pool (" +
+                                         std::to_string(b.n_pages) + " pages, passes=" + std::to_string(passes) +
+                                         ") but only " + std::to_string(fr >> 20) +
+                                         " MiB free (reduce --max-context, use --loop-passes 2, or pass loop_extra_attn to Engine)");
+        }
         b.loop_pool = dalloc<uint16_t>((size_t) b.n_pages * b.loop_pg.page);
 
         const size_t snap_floats = (size_t) (gdn_replay_ ? 1 : MAXT - 1) * w.nv() * HS * HS;

@@ -47,7 +47,7 @@ double rope_scale();
 class Engine {
 public:
     // lanes: how many add_lane() blocks the K/V pool has room for on top of max_ctx positions
-    explicit Engine(Model& m, int max_ctx = 4096, int lanes = 1);
+    explicit Engine(Model& m, int max_ctx = 4096, int lanes = 1, int loop_extra_attn = 0);
     ~Engine();
     // tokens at positions pos()..pos()+T-1; returns the greedy next token after each row; advances pos()
     std::vector<int> window(const std::vector<int>& tokens);

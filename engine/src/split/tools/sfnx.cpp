@@ -1171,16 +1171,24 @@ int main(int argc, char** argv) {
         } else {
             mtp.emplace(*m, a.mtp_dir, a.draft_vocab);
         }
-        e.emplace(*m, a.max_ctx, a.batch);
+        std::optional<fnx::LoopAdapterHost> la;
+        int lp = 1, loop_extra_attn = 0;
+        if (!a.loop_adapter.empty()) {
+            la.emplace();
+            std::string lerr;
+            if (!la->load(a.loop_adapter, lerr)) throw std::runtime_error(lerr);
+            lp = a.loop_passes > 0 ? a.loop_passes : la->cfg.max_trained_passes;
+            if (lp > 1) {
+                int core_attn = 0;
+                for (int l = std::max(0, la->cfg.core_start); l < la->cfg.core_end && l < fnx::NL; ++l)
+                    if (fnx::is_attn(l)) ++core_attn;
+                loop_extra_attn = (lp - 1) * core_attn;
+            }
+        }
+        e.emplace(*m, a.max_ctx, a.batch, loop_extra_attn);
         if (mtp) e->mtp_attach(*mtp);
         else e->df2_attach(*df2, a.draft_tap_block);
-        if (!a.loop_adapter.empty()) {
-            fnx::LoopAdapterHost la;
-            std::string lerr;
-            if (!la.load(a.loop_adapter, lerr)) throw std::runtime_error(lerr);
-            const int lp = a.loop_passes > 0 ? a.loop_passes : la.cfg.max_trained_passes;
-            e->loop_attach(la, lp);
-        }
+        if (la) e->loop_attach(*la, lp);
     } catch (const std::exception& ex) {
         fail(ex);
     }
