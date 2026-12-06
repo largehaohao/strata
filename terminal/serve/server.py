@@ -297,6 +297,7 @@ from serve.server_parts.http_api import (  # noqa: F401  (moved unchanged, file 
     origins_of,
     parse_config_text,
     read_config,
+    mtp_greedy_default,
     request_asks_sampling,
     sampling_defaults_from_config,
     split_joined_args,
@@ -334,6 +335,7 @@ from serve import hy4_kind  # noqa: E402
 from serve import hy4_dialect  # noqa: E402
 from serve import inkling_kind  # noqa: E402
 from serve import inkling_dialect  # noqa: E402
+from serve import qwen4_dialect  # noqa: E402
 from serve.webfiles import subtree_file as web_subtree_file  # noqa: E402
 from strata_control import engine_component  # noqa: E402
 from strata_control import tls  # noqa: E402
@@ -3559,6 +3561,19 @@ class Vision:
         shutil.rmtree(self.dir, ignore_errors=True)
 
 
+def _is_qwen4_cfg(cfg: dict) -> bool:
+    """True when the run config is for Qwen4-35B-A3B (q4_lite arch or model name)."""
+    if not isinstance(cfg, dict):
+        return False
+    if cfg.get("arch") == "qwen4exp_q4_lite":
+        return True
+    for key in ("model", "model_name"):
+        val = cfg.get(key)
+        if isinstance(val, str) and "qwen4-35b" in val.lower():
+            return True
+    return False
+
+
 def effort_end_args(cfg: dict, exe: str, tok) -> list[str] | None:
     """#458 (opt-in): the engine arguments for "effort_position": "end" - the id of "system" as --tail-role-token, so
     the engine checkpoints in front of the trailing effort turn - or None when the config leaves it at the top (the
@@ -3568,6 +3583,8 @@ def effort_end_args(cfg: dict, exe: str, tok) -> list[str] | None:
     if pos not in ("start", "end"):
         raise ValueError(f'"effort_position" must be "start" (the default) or "end", not {pos!r}')
     if pos == "start":
+        return None
+    if _is_qwen4_cfg(cfg):                     # Qwen4-35B-A3B: its template writes the level as the first system turn (`Reasoning effort is set to X.`, every level, default high), so the level never moves to the end
         return None
     try:
         with open(engine_binary(exe, cfg), "rb") as f:
@@ -4361,6 +4378,8 @@ class Service:
     def set_family(self, family: str | None) -> None:
         """The model family (None: the Qwen form this server was written for)."""
         self.family = family
+        if family == "qwen4":                                 # <|im_end|> 248046 and <|endoftext|> 248044 end a turn (serve/qwen4_dialect.py)
+            self.stop_ids = set(self.stop_ids) | set(qwen4_dialect.EOS_IDS)
         import serve.frontend as _frontend
         _frontend.use_family(family)
 
@@ -5181,7 +5200,7 @@ class Service:
 
     def set_shared(self, defaults) -> dict:
         """The Chat settings every client gets for what it leaves out; {} / None = clients use their own again."""
-        self.shared = clean_shared_defaults(defaults, hy4=self.hy4)
+        self.shared = clean_shared_defaults(defaults, hy4=self.hy4, qwen4=(self.family == "qwen4"))
         if self.shared_path:
             try:
                 if self.shared:
@@ -5481,6 +5500,8 @@ class Service:
             on = bool(tk["enable_thinking"])
             rendered = self.template.render(inkling_dialect.prepare_messages(messages, has_tools=bool(tools), thinking=on), tools=tools, **tk)
             return inkling_dialect.finish_prompt(rendered, has_tools=bool(tools), thinking=on)
+        if getattr(self, "family", None) == "qwen4":   # Qwen4-35B-A3B: its own levels (serve/qwen4_dialect.py); the history is at the request's level, no effort-end rewrite
+            return self.template.render(messages, tools=tools, **qwen4_dialect.template_kwargs(kwargs))
         effort = kwargs.get("reasoning_effort")
         off = kwargs.get("enable_thinking") is False
         if not self.effort_end or (not off and effort in (None, "", "xhigh", "high")):
@@ -5751,7 +5772,10 @@ class Service:
             if isinstance(req, dict):
                 req["strata_effort"] = word      # (the default budget of this level: reasoning_budget)
             return ids, level > 0.0 and not force, max_new
-        return ids, kwargs.get("enable_thinking", True) is not False, max_new
+        thinking_on = (qwen4_dialect.thinking_enabled(qwen4_dialect.template_kwargs(kwargs))
+                       if getattr(self, "family", None) == "qwen4"
+                       else kwargs.get("enable_thinking", True) is not False)
+        return ids, thinking_on, max_new
 
     PREFIX_END = "\u0001strata-prefix-end\u0001"          # marks where a message's shared part ends in the rendered prompt
 
@@ -5796,6 +5820,8 @@ class Service:
             if self.inkling:
                 marked = inkling_dialect.prepare_messages(marked)
                 kw = inkling_dialect.template_kwargs(kw)
+            elif getattr(self, "family", None) == "qwen4":
+                kw = qwen4_dialect.template_kwargs(kw)
             text = self.template.render(marked, tools=marked_tools, **kw)
             cut = text.find(self.PREFIX_END)
             if cut >= 0:
@@ -5919,9 +5945,14 @@ class Service:
         `force` (forced_call): the opening of the call the reply must make - see prepare()."""
         # the model card's sampling for this thinking state, then the config's block, then the Chat settings shared with
         # apps; the request's own fields win over all of them
-        # #3354: when MTP drafting is active (has_mtp) and the request does not explicitly ask for sampling,
-        # omitted sampling parameters remain greedy so MTP drafts are not silently disabled by model card defaults.
-        mtp_greedy = self.has_mtp and not request_asks_sampling(sampling, self.shared, self.sampling_defaults)
+        # #3354: when MTP drafting is active (has_mtp) and the request does not explicitly ask for sampling, a family whose engine drafts only
+        # greedy requests (Qwen3.6, http_api.GREEDY_FOR_DRAFTS) stays greedy, so the MTP drafts are not silently disabled by the model card.
+        # Every other family keeps the card (#7070: Flash-Next / Gyro drafts sampled requests fine).
+        mtp_greedy = mtp_greedy_default(self.model_arch, self.has_mtp, sampling, self.shared, self.sampling_defaults)
+        if mtp_greedy and not getattr(self, "_mtp_greedy_said", False):
+            self._mtp_greedy_said = True
+            print("[strata] a request that names no sampling runs greedy on this model so its MTP drafts can run; send temperature / top_p / top_k "
+                  "with the request, or a \"sampling\" block in the run config, for the model card's sampling", flush=True)
         card = {} if mtp_greedy else model_card_sampling(
             self.model_arch, thinking,
             greedy=asks_greedy(sampling, self.shared, self.sampling_defaults),
@@ -5978,7 +6009,7 @@ class Service:
                     if isinstance(t, dict) and isinstance(t.get("name"), str)]
         # (a): armed for a request with tools, on the template's own call form (the Qwen form; a JSON-form parser or another
         # family keeps sending the text as it is)
-        hold = ToolMarkupHold(bool(self.tool_markup_retry and declared and self.family is None
+        hold = ToolMarkupHold(bool(self.tool_markup_retry and declared and self.family in (None, "qwen4")
                                    and self.parser_cls is OutputParser))
         parser_done, markup_retried = False, None
 
@@ -8047,7 +8078,7 @@ def make_handler(svc: Service):
             if not svc.loaded() and not getattr(svc.engine, "unloaded", False):
                 self._json(503, {"error": {"message": "the engine is not running"}})
                 return
-            card_defaults = {} if (svc.has_mtp and not request_asks_sampling(svc.shared, svc.sampling_defaults)) else \
+            card_defaults = {} if mtp_greedy_default(svc.model_arch, svc.has_mtp, svc.shared, svc.sampling_defaults) else \
                 model_card_sampling(svc.model_arch, True, greedy=asks_greedy(svc.shared, svc.sampling_defaults))
             defaults = {**card_defaults,
                         **svc.sampling_defaults, **svc.shared}
@@ -9588,7 +9619,7 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
     svc.queue_timeout_s = float(queue_timeout) if queue_timeout is not None else None
     if a.engine == "strata":                            # the model card's sampling when nothing else is said (see MODEL_CARD_SAMPLING)
         svc.model_arch = cfg.get("arch") or "qwen4exp"
-        svc.set_family("hy4" if svc.hy4 else "inkling2" if svc.inkling else None)
+        svc.set_family("hy4" if svc.hy4 else "inkling2" if svc.inkling else "qwen4" if (_is_qwen4_cfg(cfg) or getattr(svc.template, "_is_qwen4", False)) else None)
         if svc.hy4:
             svc._force_text = hy4_dialect.force_text
         elif svc.inkling:
@@ -9638,7 +9669,7 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
     svc.keep_awake = KeepAwake.create(cfg.get("prevent_sleep") is True)      # #1727: opt-in, Windows only
     if cfg.get("reasoning_effort") is not None:         # #1641: the thinking level of requests that name none
         try:
-            svc.config_effort = clean_shared_defaults({"reasoning_effort": cfg["reasoning_effort"]}, hy4=hy4_kind.is_hy4(cfg)).get("reasoning_effort")
+            svc.config_effort = clean_shared_defaults({"reasoning_effort": cfg["reasoning_effort"]}, hy4=hy4_kind.is_hy4(cfg), qwen4=(svc.family == "qwen4")).get("reasoning_effort")
         except ValueError as e:
             raise SystemExit(f"[strata] config {e}")
         if svc.config_effort:
@@ -9792,7 +9823,7 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
         svc.config_path = a.config                      # #564: the web page's Settings view
     if a.config:                                        # the Chat settings shared with other apps, from last time
         svc.shared_path = str(Path(a.config).with_suffix("")) + ".shared-settings.json"
-        svc.shared = load_shared_settings(svc.shared_path, hy4=svc.hy4)   # #4933: one unknown key no longer clears the rest
+        svc.shared = load_shared_settings(svc.shared_path, hy4=svc.hy4, qwen4=(svc.family == "qwen4"))   # #4933: one unknown key no longer clears the rest
         if svc.shared:
             print("[strata] other apps use the Chat settings: " +
                   ", ".join(f"{k}={v}" for k, v in svc.shared.items()), flush=True)

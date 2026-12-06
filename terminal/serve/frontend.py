@@ -65,6 +65,8 @@ class ChatTemplate:
         self.source = Path(path).read_text(encoding="utf-8")
         self._is_hy4 = "<tool_calls{}>" in self.source or "<\uff5creasoning_mode" in self.source
         self._is_inkling2 = "<|content_invoke_tool_json|>" in self.source or "tool_declare<|content_xml|>" in self.source
+        from serve import qwen4_dialect as _qwen4_dialect
+        self._is_qwen4 = _qwen4_dialect.is_qwen4_template(self.source)           # Qwen4-35B-A3B (serve/qwen4_dialect.py): `Reasoning effort is set to X.`, levels off / low / high / xhigh
         self.template = env.from_string(self.source)
         self.caps = self._detect_caps()
 
@@ -83,6 +85,9 @@ class ChatTemplate:
             from serve import inkling_dialect
             messages = inkling_dialect.prepare_messages(messages)
             kwargs = inkling_dialect.template_kwargs(kwargs)
+        elif self._is_qwen4 and kwargs:
+            from serve import qwen4_dialect
+            kwargs = qwen4_dialect.template_kwargs(kwargs)
         return self.template.render(messages=messages, tools=tools, add_generation_prompt=add_generation_prompt,
                                     **kwargs)
 
@@ -199,6 +204,10 @@ def use_family(family: str | None) -> None:
         from serve import inkling_dialect
         EFFORT.update(inkling_dialect.EFFORT)
         return
+    if family == "qwen4":                                    # Qwen4-35B-A3B: high is high (not xhigh), medium is high, max is xhigh
+        from serve import qwen4_dialect
+        EFFORT.update(qwen4_dialect.EFFORT)
+        return
     EFFORT.update(_EFFORT_QWEN)
 
 
@@ -215,6 +224,9 @@ def effort_kwargs(value) -> dict:
     if _FAMILY == "inkling2":
         from serve import inkling_dialect
         return {"reasoning_effort": inkling_dialect.normalize_effort(value)}
+    if _FAMILY == "qwen4":
+        from serve import qwen4_dialect
+        return qwen4_dialect.effort_kwargs(value)
     key = str(value).strip().lower()
     if key not in EFFORT:
         raise ValueError(f"unknown reasoning effort {value!r}: use none, low, medium or high")
