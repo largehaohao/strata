@@ -1,0 +1,625 @@
+diff --git a/engine/src/kernels/cuda/fused_gr.cu b/engine/src/kernels/cuda/fused_gr.cu
+index c4f8009..054e162 100644
+--- a/engine/src/kernels/cuda/fused_gr.cu
++++ b/engine/src/kernels/cuda/fused_gr.cu
+@@ -3958,6 +3958,15 @@ static int hc_q8_bf16tc_mode() {
+ #endif
+ }
+ 
++// STRATA_GR_DOWN_RPW=1|2|4 (default 1 for T = 1, 4 for windows; the variable sets every T): rows per warp of the down kernel; fewer rows per warp = more blocks (the T = 1 decode read runs 72 blocks on a 170-SM card).  The per-row arithmetic does not depend on it.
++template <int T>
++static void launch_down_fast_pfs(const GrMulti& m, float* part, float* ssg, cudaStream_t st) {
++    static const int rpw = [] { const char* v = std::getenv("STRATA_GR_DOWN_RPW"); const int x = v ? std::atoi(v) : (T == 1 ? 1 : 4); return (x == 1 || x == 2) ? x : 4; }();
++    if (rpw == 2) gr_down_q8_fast_kernel<T, 2, true><<<dim3(LR / (WARPS * 2) + 1, Q8_NKC), THREADS, 0, st>>>(m, part, ssg);
++    else if (rpw == 1) gr_down_q8_fast_kernel<T, 1, true><<<dim3(LR / (WARPS * 1) + 1, Q8_NKC), THREADS, 0, st>>>(m, part, ssg);
++    else gr_down_q8_fast_kernel<T, 4, true><<<dim3(LR / (WARPS * 4) + 1, Q8_NKC), THREADS, 0, st>>>(m, part, ssg);
++}
++
+ template <int T> void launch_q8_t(const GrMulti& m, float* part, float* ssg, cudaStream_t st, unsigned long long* stamp_buf,
+                                   int stamp_i0) {
+     // High-wave coalesced INT8 TC path (default on sm_80+ CUDA; STRATA_HC_Q8_TC=0 disables, =1 uses fast down + TC up,
+@@ -3968,7 +3977,7 @@ template <int T> void launch_q8_t(const GrMulti& m, float* part, float* ssg, cud
+         if (tc_mode >= 2) {
+             gr_down_q8_tc_kernel<T><<<dim3(LR / 16 + 1, Q8_NKC), THREADS, 0, st>>>(m, part, ssg);
+         } else {
+-            gr_down_q8_fast_kernel<T, 4, true><<<dim3(LR / (WARPS * 4) + 1, Q8_NKC), THREADS, 0, st>>>(m, part, ssg);
++            launch_down_fast_pfs<T>(m, part, ssg, st);
+         }
+         if (stamp_buf) gpu_stamp(stamp_buf, stamp_i0 + 1, (void*) st);
+         gr_up_q8_tc_kernel<T><<<UP8_BLOCKS, THREADS, 0, st>>>(m, part, ssg);
+@@ -3983,7 +3992,7 @@ template <int T> void launch_q8_t(const GrMulti& m, float* part, float* ssg, cud
+         if (bf_mode >= 2) {
+             gr_down_q8_bf16tc_kernel<T><<<dim3(LR / 32 + 1, Q8_NKC), THREADS, 0, st>>>(m, part, ssg);
+         } else {
+-            gr_down_q8_fast_kernel<T, 4, true><<<dim3(LR / (WARPS * 4) + 1, Q8_NKC), THREADS, 0, st>>>(m, part, ssg);
++            launch_down_fast_pfs<T>(m, part, ssg, st);
+         }
+         if (stamp_buf) gpu_stamp(stamp_buf, stamp_i0 + 1, (void*) st);
+         gr_up_q8_bf16tc_kernel<T><<<UPM_BLOCKS, THREADS, 0, st>>>(m, part, ssg);
+@@ -4010,7 +4019,7 @@ template <int T> void launch_q8_t(const GrMulti& m, float* part, float* ssg, cud
+     const bool ts = (ts_env >= 0) ? (ts_env != 0) : hc_q8_sm80_fast();
+     const bool pfs = (pfs_env >= 0) ? (pfs_env != 0) : hc_q8_sm80_fast();
+     if (stamp_buf) gpu_stamp(stamp_buf, stamp_i0, (void*) st);
+-    if (ts && pfs) gr_down_q8_fast_kernel<T, 4, true><<<dim3(LR / (WARPS * 4) + 1, Q8_NKC), THREADS, 0, st>>>(m, part, ssg);
++    if (ts && pfs) launch_down_fast_pfs<T>(m, part, ssg, st);
+     else if (ts) {
+ #if !defined(__HIPCC__)
+         if (down_mode == 2) gr_down_q8_sm70_v2_kernel<T, 4><<<dim3(LR / (WARPS * 4) + 1, Q8_NKC), THREADS, 0, st>>>(m, part, ssg);
+@@ -5354,6 +5363,13 @@ void fused_gr_persist_init() {
+     if (dev < 0 || dev >= 64 || hcp::g_dev[dev].tried) return;
+     hcp::DevState& st = hcp::g_dev[dev];
+     st.tried = true;
++#if !defined(__HIPCC__)
++    // CUDA: its self-check fails on an RTX 5090 (finite = false at one token) and the failed launch leaves the context in a state where the engine's first pinned
++    // allocation then reports pinned-memory-exhausted and the server never starts.  The read was written and measured for HIP (gfx1030); on CUDA the staged read
++    // is the default and already beats it, so the switch is a no-op here.
++    std::fprintf(stderr, "strata hc: CUDA%d: STRATA_HC_PERSIST=1 is off here: the persistent read is HIP-only\n", dev);
++    return;
++#endif
+     cudaDeviceProp prop{};
+     cudaGetDeviceProperties(&prop, dev);
+     if (prop.warpSize != 32) {
+diff --git a/engine/src/kernels/cuda/iq_kernels.cu b/engine/src/kernels/cuda/iq_kernels.cu
+index c479cc7..9a04e76 100644
+--- a/engine/src/kernels/cuda/iq_kernels.cu
++++ b/engine/src/kernels/cuda/iq_kernels.cu
+@@ -6353,14 +6353,16 @@ __global__ void __launch_bounds__(256) native_gu_lds_kernel(const unsigned long
+ 
+ // ---- 7 (down): the group's q8_1 h rows in LDS, the tokens inside the k loop, the R2 row pairs of mode 2 -
+ // the same per-(row, entry) sums in the same order: bitwise the mode-2 output.
+-template<int TD>
+-__global__ void __launch_bounds__(256) native_down_lds_kernel(const unsigned long long* __restrict__ grp_ptr,
++template<int TD, int NT = 256>   // NT = 512 (STRATA_GU_NT512, n_embd 2048 K-quant / Q8_0 down only): the same rows over 16 warps, bit-identical
++__global__ void __launch_bounds__(NT) native_down_lds_kernel(const unsigned long long* __restrict__ grp_ptr,
+                                                               const int32_t* __restrict__ grp_start,
+                                                               const int32_t* __restrict__ n_groups,
+                                                               const int32_t* __restrict__ ent_dst,
+                                                               const block_q8_1* __restrict__ hq, NativeExpertLayout L,
+                                                               float* __restrict__ out) {
+     using F = Fmt<TD>;
++    static_assert(NT == 256 || (NT == 512 && (TD == 8 || TD == 12 || TD == 13 || TD == 14)), "native_down_lds_kernel: NT = 512 is for the K-quant and Q8_0 formats");
++    constexpr int kWarps = NT / 32;
+     constexpr bool kStageSplit = (TD == 18 || TD == 21);
+     constexpr int kGridN = (TD == 21) ? 1024 : (TD == 18) ? 512 : 1;
+     __shared__ uint32_t sgrid[kGridN];
+@@ -6387,14 +6389,14 @@ __global__ void __launch_bounds__(256) native_down_lds_kernel(const unsigned lon
+     constexpr bool kDownSplit = kSplit<TD> || (TD == 7);
+     constexpr bool kCanSub8 = kDownSplit && (TD != 8);
+     constexpr bool kCanSub16 = kSplit<TD> && (TD != 40 && TD != 42 && TD != 20);
+-    const bool use_sub8 = kCanSub8 && (n_items == 40 || n_items == 20 || n_items == 24);
+-    const bool use_sub16 = kCanSub16 && !use_sub8 && (n_items == 80 || n_items == 16 || n_items == 48);
++    const bool use_sub8 = NT == 256 && kCanSub8 && (n_items == 40 || n_items == 20 || n_items == 24);
++    const bool use_sub16 = NT == 256 && kCanSub16 && !use_sub8 && (n_items == 80 || n_items == 16 || n_items == 48);
+     for (int c0 = e0; c0 < e1; c0 += LDS_NT) {
+         const int cn = min(LDS_NT, e1 - c0);
+         __syncthreads();
+         {
+             const int* src = (const int*) (hq + (size_t) c0 * hb);   // the chunk's entries are contiguous
+-            for (int i = tid; i < cn * hb * 9; i += 256) sh_raw[i] = src[i];
++            for (int i = tid; i < cn * hb * 9; i += NT) sh_raw[i] = src[i];
+         }
+         __syncthreads();
+         if constexpr (kCanSub8) if (use_sub8) {
+@@ -6537,8 +6539,8 @@ __global__ void __launch_bounds__(256) native_down_lds_kernel(const unsigned lon
+             }
+             continue;
+         }
+-        for (int p = 0; p < LDS_RB / 16; ++p) {
+-            const int r0 = blockIdx.x * LDS_RB + p * 16 + warp, r1 = r0 + 8;
++        for (int p = 0; p < LDS_RB / (2 * kWarps); ++p) {
++            const int r0 = blockIdx.x * LDS_RB + p * (2 * kWarps) + warp, r1 = r0 + kWarps;
+             if (r0 >= nrow) break;
+             const bool two = r1 < nrow;
+             const uint8_t* w0 = blob + L.down_off + (size_t) r0 * L.d_row;
+@@ -6595,8 +6597,29 @@ __global__ void __launch_bounds__(256) native_down_lds_kernel(const unsigned lon
+ // bitwise the separate kernels' hq, two launches fewer per call.
+ // Hoists Split<TG>::load outside the per-entry loop (j = 0..NTC-1) so multi-token verify hits decode weights ONCE
+ // instead of NTC times, and supports all Unsloth K-quants, Q8_0, IQ*, Q2_0, and NVFP4 with exact tail scales.
+-template<int TG>
+-__global__ void __launch_bounds__(256) native_gu_fused_kernel(const unsigned long long* __restrict__ grp_ptr,
++// STRATA_GU_NT512: native_gu_fused_kernel and native_down_lds_kernel with 16 warps a block (512 threads) for the K-quant / Q8_0 experts of an n_embd 2048 model (Qwen4-35B-A3B's Unsloth GGUFs):
++// 1 = on, 0 = off, unset = on for CUDA compute capability 12.0 and 8.9, off elsewhere (opt-in on HIP via STRATA_GU_NT512=1).
++bool gu_nt512() {
++    static const int env = [] { const char* v = std::getenv("STRATA_GU_NT512"); return v == nullptr || v[0] == '\0' ? -1 : (v[0] != '0' ? 1 : 0); }();
++    if (env >= 0) return env == 1;
++#if defined(__HIPCC__)
++    return false;
++#else
++    static int per_dev[64];   // 0 unknown, 1 off, 2 on
++    int dev = 0;
++    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) return false;
++    if (!per_dev[dev]) {
++        int major = 0, minor = 0;
++        cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev);
++        cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, dev);
++        per_dev[dev] = (major == 12 && minor == 0) || (major == 8 && minor == 9) ? 2 : 1;
++    }
++    return per_dev[dev] == 2;
++#endif
++}
++
++template<int TG, int NT = 256>   // NT = 512 (STRATA_GU_NT512, n_embd 2048 K-quant / Q8_0 gate-up only): the same rows over 16 warps, bit-identical
++__global__ void __launch_bounds__(NT) native_gu_fused_kernel(const unsigned long long* __restrict__ grp_ptr,
+                                                               const int32_t* __restrict__ grp_start,
+                                                               const int32_t* __restrict__ n_groups,
+                                                               const int32_t* __restrict__ ent_tok,
+@@ -6604,6 +6627,8 @@ __global__ void __launch_bounds__(256) native_gu_fused_kernel(const unsigned lon
+                                                               block_q8_1* __restrict__ hq) {
+     using F = Fmt<TG>;
+     constexpr bool kHasGrid = (TG == 16 || TG == 17 || TG == 18 || TG == 21 || TG == 22);
++    static_assert(NT == 256 || (NT == 512 && !kHasGrid && TG != 40), "native_gu_fused_kernel: NT = 512 is for the K-quant and Q8_0 formats");
++    constexpr int kWarps = NT / 32, kPasses = 32 / kWarps;
+     // TG == 18 (IQ3_XXS): 256 grid + 256 sign masks = 512 u32s; TG == 21 (IQ3_S): 512 grid + 512 sign masks = 1024 u32s!
+     constexpr int kGridN = kHasGrid ? (TG == 22 ? 1024 : TG == 21 ? 1024 : (TG == 17 || TG == 18) ? 512 : 256) : 1;
+     using GT = typename std::conditional<(TG == 16 || TG == 17 || TG == 22), uint64_t, uint32_t>::type;
+@@ -6617,7 +6642,7 @@ __global__ void __launch_bounds__(256) native_gu_fused_kernel(const unsigned lon
+     const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
+     if constexpr (kHasGrid) {
+         const GT* gsrc = GridOf<TG>::src();
+-        for (int i = tid; i < GridOf<TG>::N; i += 256) sgrid[i] = gsrc[i];
++        for (int i = tid; i < GridOf<TG>::N; i += NT) sgrid[i] = gsrc[i];
+         if constexpr (TG == 18) {
+             stage_iq3xxs_masks((uint32_t*) sgrid, tid, 256);
+         } else if constexpr (TG == 21) {
+@@ -6643,10 +6668,10 @@ __global__ void __launch_bounds__(256) native_gu_fused_kernel(const unsigned lon
+         __syncthreads();
+         for (int j = 0; j < cn; ++j) {
+             const int* src = (const int*) (xq + (size_t) ent_tok[c0 + j] * xb);
+-            for (int i = tid; i < xb * 9; i += 256) sx_raw[j * xb * 9 + i] = src[i];
++            for (int i = tid; i < xb * 9; i += NT) sx_raw[j * xb * 9 + i] = src[i];
+         }
+         __syncthreads();
+-        if (kSplit<TG> && (nb * F::ipb == 80)) {
++        if (NT == 256 && kSplit<TG> && (nb * F::ipb == 80)) {
+             // 16-lane sub-warp dual-row (gate+up pair): 16 pairs/pass x 2 passes = 64 rows, 100% active lanes (0 idle
+             // lanes on k=64..79), halves shared activation reads, bitwise identical addition tree to warp_sum!
+             const int sub = tid >> 4;
+@@ -6679,8 +6704,8 @@ __global__ void __launch_bounds__(256) native_gu_fused_kernel(const unsigned lon
+                 }
+             }
+         } else {
+-            for (int p = 0; p < 4; ++p) {
+-                const int i0 = p * 16 + warp, i1 = i0 + 8;
++            for (int p = 0; p < kPasses; ++p) {
++                const int i0 = p * (2 * kWarps) + warp, i1 = i0 + kWarps;
+                 const uint8_t* w0 = wrow(i0);
+                 const uint8_t* w1 = wrow(i1);
+                 auto pass = [&](auto ntc) {
+@@ -7215,6 +7240,24 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
+     if (fused_gu && g_exp_phase != 2) {
+         const dim3 gl((unsigned) (L.n_ff / 32), (unsigned) cap_groups);
+         const size_t sh = (size_t) LDS_NT * (size_t) (L.n_embd / 32) * sizeof(block_q8_1);
++        const bool nt512 = gu_nt512() && L.n_embd == 2048 && (L.gu_type == 8 || (L.gu_type >= 10 && L.gu_type <= 13)
++#ifdef STRATA_Q6K_EXPERTS
++                                                                || L.gu_type == 14
++#endif
++                                                                );   // K-quant / Q8_0 gate-up of Qwen4's width: 16 warps a block (STRATA_GU_NT512=1)
++        if (nt512) {
++            switch (L.gu_type) {
++                case 8:  native_gu_fused_kernel<8, 512><<<gl, 512, sh, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, hq); break;
++                case 10: native_gu_fused_kernel<10, 512><<<gl, 512, sh, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, hq); break;
++                case 11: native_gu_fused_kernel<11, 512><<<gl, 512, sh, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, hq); break;
++                case 12: native_gu_fused_kernel<12, 512><<<gl, 512, sh, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, hq); break;
++                case 13: native_gu_fused_kernel<13, 512><<<gl, 512, sh, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, hq); break;
++#ifdef STRATA_Q6K_EXPERTS
++                case 14: native_gu_fused_kernel<14, 512><<<gl, 512, sh, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, hq); break;
++#endif
++                default: break;
++            }
++        } else
+         switch (L.gu_type) {
+             case 8:  native_gu_fused_kernel<8><<<gl, 256, sh, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, hq); break;
+             case 10: native_gu_fused_kernel<10><<<gl, 256, sh, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, hq); break;
+@@ -7367,6 +7410,21 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
+     if ((em0d == 7 || em0d == 8) && lds_down_ok) {
+         const dim3 gl((unsigned) ((L.n_embd + LDS_RB - 1) / LDS_RB), (unsigned) cap_groups);
+         const size_t sh = (size_t) LDS_NT * (size_t) (L.n_ff / 32) * sizeof(block_q8_1);
++        if (gu_nt512() && L.n_embd == 2048 && (L.d_type == 8 || L.d_type == 12 || L.d_type == 13
++#ifdef STRATA_Q6K_EXPERTS
++                                               || L.d_type == 14
++#endif
++                                               )) {   // K-quant / Q8_0 down of Qwen4's width: 16 warps a block (STRATA_GU_NT512=1)
++            switch (L.d_type) {
++                case 8:  native_down_lds_kernel<8, 512><<<gl, 512, sh, s>>>(grp_ptr, grp_start, n_groups, ent_dst, hq, L, out); break;
++                case 12: native_down_lds_kernel<12, 512><<<gl, 512, sh, s>>>(grp_ptr, grp_start, n_groups, ent_dst, hq, L, out); break;
++                case 13: native_down_lds_kernel<13, 512><<<gl, 512, sh, s>>>(grp_ptr, grp_start, n_groups, ent_dst, hq, L, out); break;
++#ifdef STRATA_Q6K_EXPERTS
++                case 14: native_down_lds_kernel<14, 512><<<gl, 512, sh, s>>>(grp_ptr, grp_start, n_groups, ent_dst, hq, L, out); break;
++#endif
++                default: break;
++            }
++        } else
+         switch (L.d_type) {
+             case 8:  native_down_lds_kernel<8><<<gl, 256, sh, s>>>(grp_ptr, grp_start, n_groups, ent_dst, hq, L, out); break;
+             case 12: native_down_lds_kernel<12><<<gl, 256, sh, s>>>(grp_ptr, grp_start, n_groups, ent_dst, hq, L, out); break;
+diff --git a/terminal/serve/qwen4_dialect.py b/terminal/serve/qwen4_dialect.py
+index dfda5da..4c7c3ce 100644
+--- a/terminal/serve/qwen4_dialect.py
++++ b/terminal/serve/qwen4_dialect.py
+@@ -15,6 +15,8 @@ transcripts: every prompt token count equal, 8 turns up to 55,708 tokens):
+ """
+ from __future__ import annotations
+ 
++import json
++
+ SIGNATURE = "Reasoning effort is set to"            # the system header every Qwen4 prompt starts with (template source)
+ EFFORTS = ("xhigh", "high", "low", "off")
+ EOS_IDS = (248046, 248044)                          # <|im_end|>, <|endoftext|>
+@@ -70,3 +72,57 @@ def thinking_enabled(kwargs: dict) -> bool:
+     """Does the rendered generation prompt end inside `<think>` (the parser then starts in reasoning)?  Off is `enable_thinking=False` or `reasoning_effort='off'`."""
+     kw = kwargs or {}
+     return kw.get("enable_thinking") is not False and str(kw.get("reasoning_effort")).lower() != "off"
++
++
++#: Config-level effort / thinking switch parsing (backported from main ca4837d9 / 36743a2c / c41053f0).
++THINKING_WRITTEN_KEY = "ui_thinking_written"
++_CONFIG_WORDS = {
++    "off": "off", "none": "off", "minimal": "off", "disabled": "off", "false": "off", "no": "off", "0": "off",
++    "on": "high", "true": "high", "yes": "high", "1": "high",
++    "low": "low", "medium": "high", "high": "high", "xhigh": "xhigh", "x-high": "xhigh", "max": "xhigh", "maximum": "xhigh",
++}
++
++
++def config_effort_word(value) -> str | None:
++    """Normalize a run-config `effort` or `thinking` value to one of EFFORTS, or None when unset/unknown."""
++    if value is None or value == "":
++        return None
++    if isinstance(value, bool):
++        return "high" if value else "off"
++    return _CONFIG_WORDS.get(str(value).strip().lower())
++
++
++def _thinking_is_user_override(cfg: dict) -> bool:
++    """`thinking: off` beats a non-off `effort` when `ui_thinking_written` recorded it was written as on (hand edit)."""
++    written = config_effort_word(cfg.get(THINKING_WRITTEN_KEY))
++    return written is not None and written != "off"
++
++
++def config_effort_default(cfg: dict) -> str | None:
++    """Default `reasoning_effort` for Qwen4 requests that name none, derived from `effort` / `thinking` when `reasoning_effort` is absent."""
++    if not isinstance(cfg, dict) or cfg.get("reasoning_effort") not in (None, ""):
++        return None
++    effort = config_effort_word(cfg.get("effort"))
++    switch = config_effort_word(cfg.get("thinking"))
++    if switch == "off" and effort not in (None, "off") and _thinking_is_user_override(cfg):
++        level = "off"
++    else:
++        level = effort or switch
++    if level is None:
++        return None
++    return "none" if level == "off" else level
++
++
++def config_effort_source(cfg: dict) -> str | None:
++    """Human-readable source of the Qwen4 default thinking level for the server start-up line."""
++    if not isinstance(cfg, dict):
++        return None
++    if cfg.get("reasoning_effort") not in (None, ""):
++        return "reasoning_effort in the config"
++    effort_raw, thinking_raw = cfg.get("effort"), cfg.get("thinking")
++    effort, switch = config_effort_word(effort_raw), config_effort_word(thinking_raw)
++    if switch == "off" and effort not in (None, "off") and _thinking_is_user_override(cfg):
++        return f'thinking {json.dumps(thinking_raw)} in the config, which wins over effort {json.dumps(effort_raw)}'
++    if effort:
++        return f'effort {json.dumps(effort_raw)} in the config'
++    return f'thinking {json.dumps(thinking_raw)} in the config' if switch else None
+diff --git a/terminal/serve/server.py b/terminal/serve/server.py
+index 3e624cc..c664cfd 100644
+--- a/terminal/serve/server.py
++++ b/terminal/serve/server.py
+@@ -307,6 +307,9 @@ from serve.server_parts.http_api import (  # noqa: F401  (moved unchanged, file
+     warn_tight_ram,
+     with_component_engine,
+     with_current_reader,
++    strip_vision_flags,
++    text_only_after_reader_failure,
++    vision_policy,
+     with_history_tools,
+ )
+ from serve.server_parts.openai_api import (  # noqa: F401  (moved unchanged, file split)
+@@ -9506,7 +9509,7 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
+             loop_adapter_args(cfg, list(cfg.get("args") or []))
+         except ValueError as e:
+             raise SystemExit(f"[strata] config {e}")
+-        cfg = apply_vision_defaults(with_component_engine(cfg))
++        cfg = vision_policy(apply_vision_defaults(with_component_engine(cfg)))          # (#5266: Read pictures off = no --vision and no reader, whatever the args say)
+         vision = None
+         # The engine's own environment. It carries the offline policy too: an engine that fetched a
+         # missing shard or a plugin would break the promise the flag makes.
+@@ -9539,8 +9542,12 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
+                 print('[strata] images: on a layer split the expert cache cannot make room for the image encoder (the '
+                       'engine turns --vram-elastic off); keep its VRAM free with "--vram-reserve-mib" on the '
+                       "encoder's GPU, or the first picture may not get it", flush=True)
+-            vision = Vision(vcfg, log=appendlog.open_append(cfg["log"]) if cfg.get("log") else None,
+-                            env=vision_env(cfg, env), lazy=lazy)
++            try:
++                vision = Vision(vcfg, log=appendlog.open_append(cfg["log"]) if cfg.get("log") else None,
++                                env=vision_env(cfg, env), lazy=lazy)
++            except (RuntimeError, OSError) as e:             # #5266: a reader that does not start (GPU, then CPU) never stops the engine: text only, one plain line
++                cfg = text_only_after_reader_failure(cfg, e)
++                vision = None
+         print("model unloaded; the first request loads it ..." if lazy else
+               "loading the model (the first start takes a minute or two) ...", flush=True)
+         warn_budget_over_ram(engine_args(cfg, announce=False) if "args" in cfg else [])      # #1080
+@@ -9667,13 +9674,19 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
+         raise SystemExit(f"[strata] config \"prevent_sleep\" must be true or false, not {cfg['prevent_sleep']!r}")
+     from serve.keepawake import KeepAwake
+     svc.keep_awake = KeepAwake.create(cfg.get("prevent_sleep") is True)      # #1727: opt-in, Windows only
++    level_source = None
++    if svc.family == "qwen4" and cfg.get("reasoning_effort") is None:
++        level_source = qwen4_dialect.config_effort_source(cfg)
++        q4_default = qwen4_dialect.config_effort_default(cfg)
++        if q4_default is not None:
++            cfg["reasoning_effort"] = q4_default
+     if cfg.get("reasoning_effort") is not None:         # #1641: the thinking level of requests that name none
+         try:
+             svc.config_effort = clean_shared_defaults({"reasoning_effort": cfg["reasoning_effort"]}, hy4=hy4_kind.is_hy4(cfg), qwen4=(svc.family == "qwen4")).get("reasoning_effort")
+         except ValueError as e:
+             raise SystemExit(f"[strata] config {e}")
+         if svc.config_effort:
+-            print(f"[strata] thinking level: {svc.config_effort} (reasoning_effort in the config; a request, or the "
++            print(f"[strata] thinking level: {svc.config_effort} ({level_source or 'reasoning_effort in the config'}; a request, or the "
+                   "Chat settings shared with other apps, can set its own)", flush=True)
+     svc.codex_thread_titles = cfg.get("codex_thread_titles") is True    # #923: opt-in, off by default
+     svc.codex_compaction_cache = cfg.get("codex_compaction_cache") is True   # #924: opt-in, off by default
+diff --git a/terminal/serve/server_parts/http_api.py b/terminal/serve/server_parts/http_api.py
+index de83896..505028e 100644
+--- a/terminal/serve/server_parts/http_api.py
++++ b/terminal/serve/server_parts/http_api.py
+@@ -375,14 +375,18 @@ def clean_shared_defaults(d, hy4: bool = False, qwen4: bool = False) -> dict:
+             continue
+         number = isinstance(value, (int, float)) and not isinstance(value, bool)
+         if key == "reasoning_effort":
+-            if hy4 and value == "xhigh":
++            if value is False or (isinstance(value, str) and value.strip().lower() in ("off", "false", "disabled")):
++                value = "none"                                  # Off in the words a config or a client writes: the one word the server keeps is none
++            elif hy4 and value == "xhigh":
+                 value = "max"
+             elif hy4 and value == "no_think":
+                 value = "none"
++            elif qwen4 and isinstance(value, str) and value.strip().lower() == "max":
++                value = "xhigh"                                 # Qwen4 config/request max maps to xhigh (qwen4_dialect.EFFORT)
+             if value not in ("none", "low", "medium", "high") + (("max",) if hy4 else ()) + (("xhigh",) if qwen4 else ()):    # Hy4's template also has max, Qwen4-35B-A3B's thinking effort has xhigh
+-                raise ValueError("reasoning_effort: none, low, medium, high or max" if hy4
+-                                 else "reasoning_effort: none, low, medium, high or xhigh" if qwen4
+-                                 else "reasoning_effort: none, low, medium or high")
++                raise ValueError("reasoning_effort: none, off, low, medium, high or max" if hy4
++                                 else "reasoning_effort: none, off, low, medium, high or xhigh" if qwen4
++                                 else "reasoning_effort: none, off, low, medium or high")
+         elif key == "temperature":
+             if not number or not 0 <= value <= 2:
+                 raise ValueError("temperature: 0..2")
+@@ -750,10 +754,62 @@ _ON_DEMAND_NOT_WITH = ("--kv-grow", "--batch", "--slots", "--peer-device", "--ex
+                        "--expert-cache-device3")
+ 
+ 
++#: The engine flags that switch the picture reader on (a bare `--vision`, or `--vision <file>` of a .strata build) and the two that tune it.
++_VISION_FLAGS_WITH_VALUE = ("--vision-device", "--vision-max-pixels")
++
++
++def _say_line(line: str) -> None:
++    print(line, flush=True)
++
++
++def strip_vision_flags(args) -> list:
++    """`args` without --vision (and its file, when it has one) and without --vision-device / --vision-max-pixels (and their values)."""
++    out, items, i = [], [str(a) for a in args or []], 0
++    while i < len(items):
++        item = items[i]
++        nxt = items[i + 1] if i + 1 < len(items) else None
++        if item == "--vision":
++            i += 2 if nxt is not None and not nxt.startswith("--") else 1
++        elif item in _VISION_FLAGS_WITH_VALUE:
++            i += 2 if nxt is not None else 1
++        else:
++            out.append(item)
++            i += 1
++    return out
++
++
++def vision_policy(cfg: dict, say=None) -> dict:
++    """The Models page's Read pictures box is the person's word (GitHub #5266): with `ui_vision_enabled: false` the engine
++    starts WITHOUT --vision and without a reader whatever the args and the section say; a config without the key (or true) is untouched."""
++    if cfg.get("ui_vision_enabled") is not False:
++        return cfg
++    args = list(cfg.get("args") or [])
++    if not cfg.get("vision") and "--vision" not in args:
++        return cfg
++    out = {k: v for k, v in cfg.items() if k != "vision"}
++    out["args"] = strip_vision_flags(args)
++    (say or _say_line)("[strata] images: Read pictures is off for this model: no picture reader is started")
++    return out
++
++
++def text_only_after_reader_failure(cfg: dict, error, say=None) -> dict:
++    """The picture reader did not start (GPU, then CPU: it crashed, its file is gone, the card refused it): the engine never stops for that."""
++    why = " ".join(str(error).split())[:240]
++    out = {k: v for k, v in cfg.items() if k != "vision"}
++    out["args"] = strip_vision_flags(list(cfg.get("args") or []))
++    line = (f"[strata] images: the picture reader did not start ({why}); the model starts without it and answers text only. "
++            "Turn Read pictures off in the Models page to stop this message")
++    (say or _say_line)(line)
++    return out
++
++
+ def with_component_engine(cfg: dict) -> dict:
+     """A run config that names "component:strata-engine" gets the engine package for this PC: the path in `exe`, and
+     the package's own folder first on the library path (the GPU runtime libraries ship beside the binary)."""
+     if not engine_component.is_reference(cfg.get("exe")):
++        exe = cfg.get("exe")
++        if isinstance(exe, str) and exe and os.path.isabs(exe) and isinstance(cfg.get("vision"), dict):          # an absolute engine path: its own package's reader, never an older engine's (#5266)
++            return with_current_reader(cfg, Path(exe).parent)
+         return cfg
+     cfg = dict(cfg)
+     cfg["exe"] = _component_exe(cfg["exe"], cfg)
+diff --git a/terminal/serve/test_config_reasoning_effort_words.py b/terminal/serve/test_config_reasoning_effort_words.py
+new file mode 100644
+index 0000000..b0700a8
+--- /dev/null
++++ b/terminal/serve/test_config_reasoning_effort_words.py
+@@ -0,0 +1,48 @@
++"""Run-config reasoning_effort / effort / thinking normalization (backported from main 4d6733f9 / ca4837d9 / 36743a2c)."""
++from __future__ import annotations
++
++import sys
++import unittest
++from pathlib import Path
++
++sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
++
++from serve import qwen4_dialect  # noqa: E402
++from serve.server_parts.http_api import clean_shared_defaults  # noqa: E402
++
++
++class ConfigReasoningEffort(unittest.TestCase):
++    def test_off_is_none_for_every_family(self):
++        for kwargs in ({}, {"hy4": True}, {"qwen4": True}):
++            for word in ("off", "OFF", " off ", "false", "disabled", False, "none"):
++                self.assertEqual(clean_shared_defaults({"reasoning_effort": word}, **kwargs), {"reasoning_effort": "none"}, (word, kwargs))
++
++    def test_qwen4_max_is_xhigh_and_unknown_words_raise(self):
++        self.assertEqual(clean_shared_defaults({"reasoning_effort": "max"}, qwen4=True), {"reasoning_effort": "xhigh"})
++        self.assertEqual(clean_shared_defaults({"reasoning_effort": "xhigh"}, qwen4=True), {"reasoning_effort": "xhigh"})
++        for kwargs in ({}, {"qwen4": True}, {"hy4": True}):
++            with self.assertRaises(ValueError):
++                clean_shared_defaults({"reasoning_effort": "bogus"}, **kwargs)
++        with self.assertRaises(ValueError):
++            clean_shared_defaults({"reasoning_effort": "max"})
++
++    def test_qwen4_config_effort_and_thinking_precedence(self):
++        self.assertEqual(qwen4_dialect.config_effort_default({"effort": "high"}), "high")
++        self.assertEqual(qwen4_dialect.config_effort_default({"effort": "off"}), "none")
++        self.assertEqual(qwen4_dialect.config_effort_default({"thinking": "off"}), "none")
++        self.assertEqual(qwen4_dialect.config_effort_default({"thinking": "on"}), "high")
++        # Without ui_thinking_written (older install), effort wins over thinking: off
++        self.assertEqual(qwen4_dialect.config_effort_default({"effort": "high", "thinking": "off"}), "high")
++        # When ui_thinking_written was "on", thinking: "off" is a hand edit and beats effort
++        cfg_override = {"effort": "high", "thinking": "off", "ui_thinking_written": "on"}
++        self.assertEqual(qwen4_dialect.config_effort_default(cfg_override), "none")
++        self.assertIn('wins over effort "high"', qwen4_dialect.config_effort_source(cfg_override))
++        # When ui_thinking_written was "off", app saving effort="high" alone wins over stale thinking="off"
++        self.assertEqual(qwen4_dialect.config_effort_default({"effort": "high", "thinking": "off", "ui_thinking_written": "off"}), "high")
++        # Explicit reasoning_effort always wins
++        self.assertIsNone(qwen4_dialect.config_effort_default({"reasoning_effort": "low", "effort": "high", "thinking": "off", "ui_thinking_written": "on"}))
++        self.assertEqual(qwen4_dialect.config_effort_source({"reasoning_effort": "off"}), "reasoning_effort in the config")
++
++
++if __name__ == "__main__":
++    unittest.main()
+diff --git a/terminal/serve/test_vision_never_blocks_5266.py b/terminal/serve/test_vision_never_blocks_5266.py
+new file mode 100644
+index 0000000..b4c8f0c
+--- /dev/null
++++ b/terminal/serve/test_vision_never_blocks_5266.py
+@@ -0,0 +1,111 @@
++"""GitHub #5266: vision_policy, absolute engine reader path, and text-only fallback on reader failure."""
++from __future__ import annotations
++
++import sys
++import tempfile
++import unittest
++from pathlib import Path
++
++ROOT = Path(__file__).resolve().parents[1]
++sys.path.insert(0, str(ROOT))
++
++from serve import server  # noqa: E402
++from serve.server_parts import engines, http_api  # noqa: E402
++
++
++def reporter_config() -> dict:
++    return {
++        "exe": "component:strata-engine",
++        "arch": "qwen3.8-flash-next",
++        "backend": "cuda",
++        "model_name": "qwen3.8-flash-next-iq3_s",
++        "ui_vision_enabled": False,
++        "args": ["--pack", "C:/Strata/packs/iq3_s", "--native", "C:/Strata/models/IQ3_S/m-00001-of-00003.gguf",
++                 "--vision", "--vram-reserve-mib", "700", "--max-context", "32768"],
++        "vision": {"exe": "C:/Strata/components/engine/0.1.55-cuda13/strata-vision.exe",
++                   "mmproj": "C:/Strata/models/IQ3_S/mmproj-BF16.gguf",
++                   "model": "C:/Strata/models/IQ3_S/m-00001-of-00003.gguf", "gpu": True, "max_tokens": 1024},
++    }
++
++
++class ReadPicturesBox(unittest.TestCase):
++    def test_off_means_no_vision_flag_and_no_reader(self):
++        cfg = reporter_config()
++        lines: list = []
++        out = http_api.vision_policy(cfg, say=lines.append)
++        self.assertNotIn("vision", out)
++        self.assertNotIn("--vision", out["args"])
++        self.assertEqual(out["args"], ["--pack", "C:/Strata/packs/iq3_s", "--native", "C:/Strata/models/IQ3_S/m-00001-of-00003.gguf",
++                                       "--vram-reserve-mib", "700", "--max-context", "32768"])
++        self.assertIn("vision", cfg)
++        self.assertIn("--vision", cfg["args"])
++        self.assertEqual(len(lines), 1)
++        self.assertIn("Read pictures is off", lines[0])
++
++    def test_a_vision_file_and_the_tuning_flags_go_too(self):
++        self.assertEqual(http_api.strip_vision_flags(["--model", "m", "--vision", "C:/m/Vision.strata", "--vision-device", "cpu", "--vision-max-pixels", "1000000", "--spec", "2"]),
++                         ["--model", "m", "--spec", "2"])
++        self.assertEqual(http_api.strip_vision_flags(["--vision", "--spec", "2"]), ["--spec", "2"])
++        self.assertEqual(http_api.strip_vision_flags(["--x", "1"]), ["--x", "1"])
++
++    def test_on_absent_or_a_config_without_pictures_is_untouched(self):
++        for flag in (True, None):
++            cfg = reporter_config()
++            if flag is None:
++                cfg.pop("ui_vision_enabled")
++            else:
++                cfg["ui_vision_enabled"] = True
++            self.assertIs(http_api.vision_policy(cfg, say=lambda line: None), cfg)
++        plain = {"ui_vision_enabled": False, "args": ["--native", "m"]}
++        self.assertIs(http_api.vision_policy(plain, say=lambda line: None), plain)
++
++    def test_main_applies_it_before_the_engine_arguments_are_made(self):
++        text = (ROOT / "serve" / "server.py").read_text(encoding="utf-8")
++        self.assertRegex(text, r"cfg = vision_policy\(apply_vision_defaults\(with_component_engine\(cfg\)\)\)")
++
++
++class ReaderFromTheEngineInUse(unittest.TestCase):
++    def test_an_absolute_engine_path_gets_the_reader_of_its_own_package(self):
++        with tempfile.TemporaryDirectory() as d:
++            engine = Path(d) / "engine"
++            old, new = engine / "0.1.55-cuda13", engine / "0.1.73-cuda13"
++            for folder in (old, new):
++                folder.mkdir(parents=True)
++                (folder / "strata-vision.exe").write_bytes(b"r")
++                (folder / "strata.exe").write_bytes(b"e")
++            cfg = {"exe": str(new / "strata.exe"), "vision": {"exe": str(old / "strata-vision.exe"), "mmproj": "m", "model": "x", "gpu": True}}
++            out = http_api.with_component_engine(cfg)
++            self.assertEqual(Path(out["vision"]["exe"]), new / "strata-vision.exe")
++            self.assertEqual(cfg["vision"]["exe"], str(old / "strata-vision.exe"))
++            same = {"exe": str(new / "strata.exe"), "vision": {"exe": str(new / "strata-vision.exe")}}
++            self.assertIs(http_api.with_component_engine(same), same)
++
++
++class ReaderThatDoesNotStart(unittest.TestCase):
++    def test_the_engine_goes_on_text_only_with_one_plain_line(self):
++        cfg = {"args": ["--native", "m", "--vision", "--vram-reserve-mib", "700"], "vision": {"exe": "x"}, "ui_vision_enabled": True}
++        lines: list = []
++        error = RuntimeError("the vision encoder did not start: exit code 0xC0000005")
++        out = http_api.text_only_after_reader_failure(cfg, error, say=lines.append)
++        self.assertNotIn("vision", out)
++        self.assertEqual(out["args"], ["--native", "m", "--vram-reserve-mib", "700"])
++        self.assertEqual(len(lines), 1)
++        self.assertIn("answers text only", lines[0])
++        self.assertIn("0xC0000005", lines[0])
++        self.assertIn("vision", cfg)
++
++    def test_main_wraps_the_reader_start_so_a_failure_never_stops_the_engine(self):
++        text = (ROOT / "serve" / "server.py").read_text(encoding="utf-8")
++        self.assertRegex(text, r"vision = Vision\(vcfg,[^\n]*\n[^\n]*lazy=lazy\)\n\s+except \(RuntimeError, OSError\) as e:[^\n]*\n\s+cfg = text_only_after_reader_failure\(cfg, e\)\n\s+vision = None")
++
++
++class LogOfTheReader(unittest.TestCase):
++    def test_an_integer_descriptor_is_never_opened_as_a_path(self):
++        class WithFd:
++            name = 3
++        self.assertEqual(engines.vision_log_size(WithFd()), 0)
++        self.assertEqual(engines.vision_log_tail(WithFd()), "")
++
++
++if __name__ == "__main__":
++    unittest.main()
