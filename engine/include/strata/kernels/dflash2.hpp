@@ -1,4 +1,4 @@
-// include/strata/kernels/dflash2.hpp - the small kernels of the DFlash2 drafter (core/dflash2.hpp) for Qwen3.8-Flash-Next.
+// include/strata/kernels/dflash2.hpp - the small kernels of the DFlash2 drafter (core/dflash2.hpp) for Qwen3.8-Flash-Next and Qwen4-DMTP.
 //
 // The drafter's matrices run through the engine's multi-column MMVQ (native_q8_0_mmvq); what is here is everything between
 // them: the grouped dynamic 2-tap convolution, the per-head RMS norm + rotary rotation, the windowed non-causal attention over a
@@ -11,10 +11,10 @@
 
 namespace strata::kernels {
 
-constexpr int kDf2Rows = 8;            ///< block rows (the anchor + 7 masks) and the most context rows one update takes
-constexpr int kDf2Kv = 8;              ///< K/V heads
-constexpr int kDf2Gqa = 4;             ///< query heads per K/V head
-constexpr int kDf2Hd = 128;            ///< head dim
+constexpr int kDf2Rows = 8;            ///< block rows (the anchor + 7 masks, or anchor + T1 + 6 masks for DMTP) and the most context rows one update takes
+constexpr int kDf2Kv = 8;              ///< K/V heads (Flash-Next v1)
+constexpr int kDf2Gqa = 4;             ///< query heads per K/V head (Flash-Next v1)
+constexpr int kDf2Hd = 128;            ///< head dim (Flash-Next v1)
 constexpr int kDf2Chunk = 128;         ///< keys per attention block
 constexpr int kDf2MaxChunks = 17;      ///< ceil((2047 context keys + 8 block keys) / kDf2Chunk)
 constexpr int kDf2PartChunks = 33;     ///< SYCL: the attention partials hold up to 33 chunks of 64 keys (part: kDf2PartChunks x 8 x 32 x 130 floats)
@@ -49,11 +49,14 @@ void df2_attention(const float* q, const float* kring, const float* vring, const
 /// The Q8 GEMM the drafter's matrices run on.  A weight matrix is TILED (see the layout note in dflash2.cu; df2_q8_tile makes it from GGUF Q8_0 blocks):
 /// the int8 plane at `w` (n_out * n_in bytes) then the fp16 scale plane.  Activations are planar (df2_quant_rows and the fused quantizers below):
 /// xq is int8 [col][n_in] (8 columns of n_in bytes), xd float [col][n_in / 32].  Up to 3 matrices that share the input run in one launch; y (matrix i)
-/// is [ncols][n_out].  n_in a multiple of 512, n_out of 16, ncols 1..8 (the other columns of xq are read and dropped).
+/// is [ncols][n_out].  n_in a multiple of 512 (or 256 for Qwen4-DMTP low-rank up projections), n_out of 16, ncols 1..8 (or >8 chunked).
 /// Bench only: pick a GEMM kernel variant (0 = the default).
 /// df2_rope_table with the inverse frequencies computed once (df2_rope_inv: the same double-precision pow per i), so a round pays no pow: the same table, bitwise.
 void df2_rope_inv(float theta, double* inv, void* stream);
 void df2_rope_table_inv(const int32_t* pos, int rows, const double* inv, float* table, void* stream);
+/// General rotary-dim variants for partial RoPE (e.g. Qwen4-DMTP head_dim=256, rot_dim=64 -> 32 frequencies, table [rows][2][rot_dim/2]).
+void df2_rope_inv_dim(float theta, int rot_dim, double* inv, void* stream);
+void df2_rope_table_inv_dim(const int32_t* pos, int rows, int rot_dim, const double* inv, float* table, void* stream);
 /// Fill pos[i] = pos0 + i for i in 0..rows-1 on the device (async batched context updates without host sync).
 void df2_iota_pos(int32_t* pos, int32_t pos0, int rows, void* stream);
 /// The same table computed on the host (double precision, bitwise the CUDA kernel up to sincosf): table [rows][2][64].  The SYCL port uses this one: a kernel with FP64 operations on an Arc Alchemist (IGC DP emulation) slows every later kernel of the process by 2x or more, so the drafter has no device FP64.
@@ -90,6 +93,33 @@ void df2_norm_rope_qk(const float* q, const float* k, const float* gq, const flo
 /// stamped (*epoch << 32 | pos) and the attention (same tag / epoch) ignores a slot whose stamp is not the position it expects.
 void df2_kv_ring(const float* kin, const float* vin, const float* gk, const int32_t* pos, const float* table, float* kring, float* vring, int slots, int rows,
                  int heads, float eps, void* stream, int64_t* tag = nullptr, const int32_t* epoch = nullptr);
+
+// ---- Qwen4-DMTP (DF2P v2) kernels: head_dim=256 partial-RoPE, gated attention (NKV=2, GQA=8), 4-stream gated_residual_simple HC, T1 residual
+
+/// HD=256 Q/K RMS norm + partial RoPE (rot_dim <= 256, neox rotate_half on dims 0..rot_dim-1; dims rot_dim..255 pass through).
+void df2_norm_rope_qk_hd256(const float* q, const float* k, const float* gq, const float* gk, const float* table, int rot_dim, float* qo, float* ko,
+                            int rows, int q_heads, int k_heads, float eps, void* stream);
+/// HD=256 context K (norm + partial RoPE) and V write into head-major rings [heads][slots][256].
+void df2_kv_ring_hd256(const float* kin, const float* vin, const float* gk, const int32_t* pos, const float* table, int rot_dim, float* kring, float* vring,
+                       int slots, int rows, int heads, float eps, void* stream, int64_t* tag = nullptr, const int32_t* epoch = nullptr);
+/// HD=256 attention for NKV=2, NH=16 (GQA=8), kRows=8 with optional elementwise output gate sigmoid(gate[row][4096]) fused into planar quantization.
+void df2_attention_hd256(const float* q, const float* kring, const float* vring, const float* kblk, const float* vblk, const float* gate,
+                         const int32_t* anchor_pos, int ring_slots, int window, bool full_attn, float* part, void* xq, float* xd, void* stream,
+                         const int64_t* tag = nullptr, const int32_t* epoch = nullptr);
+/// Replicate single-stream embeddings h[rows][N] across hc streams into R[rows][hc][N].
+void df2_hc_expand(const float* h, float* R, int rows, int N, int hc, void* stream);
+/// Per-branch RMSNorm of R[rows][hc][N] with hc_norm[hc*N] -> xn[rows][hc*N], planar quantize xn -> xq/xd, and optionally compute inj[rows][hc] = xn @ w_inj^T (w_inj [hc][hc*N] f32).
+void df2_hc_norm_inj_quant(const float* R, const float* hc_norm, const float* w_inj, float* xn, float* inj_out, int rows, int N, int hc, float eps,
+                           void* xq, float* xd, void* stream);
+/// silu(lo_raw / hc) of [rows][lr] -> planar quantized xq/xd.
+void df2_hc_silu_quant(const float* lo_raw, int rows, int lr, int hc, void* xq, float* xd, void* stream);
+/// mixed[r][i] = (1/hc) * sum_c (sigmoid(up[r][c*N+i]) * xn[r][c*N+i]); if xq != nullptr, also planar quantize mixed -> xq/xd.
+void df2_hc_mix(const float* xn, const float* up, float* mixed, int rows, int N, int hc, void* xq, float* xd, void* stream);
+/// Finish conv bo = conv(x, dyn, base), optionally clamp bo to [-clip, clip] if clip > 0, and write R[r][c][i] += bo[r][i] * 2 * sigmoid(inj[r][c] / hc).
+void df2_conv_hc_write(const float* x, const float* dyn, int dyn_stride, const float* base, const float* inj, float* R, int rows, int H, int group,
+                       int hc, float clip, void* stream);
+/// dst[i] += src[i] for i in 0..N-1 (DMTP T1 residual injection into row 1 of h_).
+void df2_add_row(float* dst, const float* src, int N, void* stream);
 
 /// Top-16 per row of logits [rows][n] (value-descending; ties to the lower index).  idx_map (optional) maps a column to a token id.
 /// scratch: rows * kDf2TopBlocks * 16 * 2 words.  Outputs val[rows][16] and tok[rows][16].  n <= 4096 * kDf2TopBlocks.

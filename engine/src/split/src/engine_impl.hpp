@@ -152,6 +152,7 @@ struct CardBuf {
     // the draft layer: token embeddings in, its normed inputs, fc outputs, source rows, residual, K/V, head
     uint16_t *mtp_kc = nullptr, *mtp_vc = nullptr;   // f16
     float *mtp_emb = nullptr, *mtp_en, *mtp_e2, *mtp_src, *mtp_hn, *mtp_h2, *mtp_R, *mtp_logits, *mtp_bv;
+    float *df2_hmtp = nullptr;   // card 0: last MTP row's post-mix hidden state h_MTP [N] for DMTP
     int *mtp_bi, *mtp_ctl;
     // the batched draft layer (Engine::draft_lanes): per lane [pos0, tag], per row its cell, and the rows' pointer table (the main window's lane_rows, for the draft rows)
     int *mtp_lctl = nullptr, *mtp_row_pos = nullptr;

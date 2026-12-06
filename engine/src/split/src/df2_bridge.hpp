@@ -40,6 +40,8 @@ public:
     int lanes() const;
     const std::vector<int>& tap_layers() const;   // {5, 15, 25, 35, 45}
     uint64_t vram_bytes() const;                  // everything it holds on its card
+    bool is_dmtp() const;
+    int scored_slots() const;
 
     // window taps: R (stride D = 4 N), bo (stride N) and inj (stride 4) of the card the drafter sits on, `rows` rows -> out rows (stride out_stride)
     // for tap slot `slot`. Enqueued on `stream`, so it can be captured into a graph
@@ -58,7 +60,8 @@ public:
         float u[kDrafts] = {};
     };
     // one round: rows 0..n_new-1 of landing(lane) are the committed rows at pos0 ..., anchor the last committed token (at pos0 + n_new)
-    bool launch(int lane, int n_new, int64_t pos0, int anchor, std::string& err, const SampleSpec& ss);
+    bool launch(int lane, int n_new, int64_t pos0, int anchor, std::string& err, const SampleSpec& ss,
+                int t1 = -1, const float* h_mtp_dev = nullptr);
     bool launch(int lane, int n_new, int64_t pos0, int anchor, std::string& err) {
         return launch(lane, n_new, pos0, anchor, err, SampleSpec{});
     }

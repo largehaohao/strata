@@ -146,7 +146,8 @@ public:
 
     /// draft() in two halves: draft_launch queues the round's graph and returns, draft_finish waits and reads the picks.  Several drafters (batch slots, each on its
     /// own stream) can launch first and finish after, so their graphs run at the same time.
-    bool draft_launch(const float* taps_dev, int n_new, int64_t pos0, int32_t anchor, std::string& err, const SampleParams& sp);
+    bool draft_launch(const float* taps_dev, int n_new, int64_t pos0, int32_t anchor, std::string& err, const SampleParams& sp,
+                      int32_t t1 = -1, const float* h_mtp_dev = nullptr);
     bool draft_launch(const float* taps_dev, int n_new, int64_t pos0, int32_t anchor, std::string& err) {
         return draft_launch(taps_dev, n_new, pos0, anchor, err, SampleParams{});
     }
@@ -163,7 +164,10 @@ public:
     uint64_t vram_bytes() const { return vram_; }
     int64_t n_draft_vocab() const { return n_dvocab_; }
     int n_embd() const { return N_; }
-    int mask_token() const { return mask_token_; }   ///< the token whose embedding fills the block's 7 mask rows (the split engine stages the block's embeddings itself)
+    int mask_token() const { return mask_token_; }
+    bool is_dmtp() const { return qwen4_dmtp_; }
+    int scored_slots() const { return scored_slots_; }
+    float* hmtp_buf() const { return dmtp_hmtp_; }   ///< the token whose embedding fills the block's 7 mask rows (the split engine stages the block's embeddings itself)
     const std::vector<int>& tap_layers() const { return taps_; }
     cudaStream_t stream() const { return cs_; }
     /// Diagnostics (STRATA_DF2_DUMP): the final normalized block rows of the last draft(), host copy.
@@ -205,6 +209,11 @@ private:
     bool q4_ = false;   // the pack's matrices are Q4_0 (tools/dflash2_pack.py --q4_0)
     int N_ = 2560, L_ = 5, NH_ = 32, NKV_ = 8, HD_ = 128, I_ = 7680, window_ = 2048, group_ = 16, rank_ = 256, mask_token_ = 0;
     float theta_ = 10000.0f, eps_ = 1e-6f;
+    bool qwen4_dmtp_ = false;
+    int rot_dim_ = 128, hc_count_ = 4, hc_lowrank_ = 256, dmtp_rank_ = 0, scored_slots_ = kDrafts;
+    bool use_attn_gate_ = false, use_final_hc_mixer_ = false, zero_centered_gamma_ = false, dmtp_norm_zc_ = false;
+    float clip_mlp_ = 0.0f, dmtp_eps_ = 1e-6f;
+    uint32_t full_attn_mask_ = 0;
     std::vector<int> taps_;
     int64_t vocab_ = 0;
 
@@ -241,6 +250,8 @@ private:
     float *fcy_ = nullptr, *hctx_ = nullptr, *kc_ = nullptr, *vc_ = nullptr;
     float *h_ = nullptr, *xn_ = nullptr, *xc_ = nullptr, *dyn_ = nullptr, *q_ = nullptr, *qn_ = nullptr, *k_ = nullptr, *v_ = nullptr, *kblk_ = nullptr;
     float *ao_ = nullptr, *o_ = nullptr, *gate_ = nullptr, *up_ = nullptr, *mlp_ = nullptr, *part_ = nullptr, *fn_ = nullptr;
+    float *hc_R_ = nullptr, *hc_xn_ = nullptr, *hc_lo_ = nullptr, *hc_up_ = nullptr, *hc_inj_ = nullptr;
+    float *attn_gate_ = nullptr, *dmtp_hmtp_ = nullptr, *dmtp_lo_ = nullptr, *dmtp_res_ = nullptr;
     float *logits_ = nullptr, *topval_ = nullptr, *hsel_ = nullptr, *out_prob_ = nullptr, *out_cand_sc_ = nullptr;
     int32_t *toptok_ = nullptr, *out_tok_ = nullptr, *out_cand_tok_ = nullptr;
     uint32_t* topscratch_ = nullptr;
@@ -256,8 +267,8 @@ private:
         std::vector<std::shared_ptr<LogChunk>> chunks;    ///< the activation rows by position / 256 (copy on write: a stashed copy shares them)
         bool logged(int64_t pos) const;
         uint64_t bytes() const;
-        void truncate(int64_t keep);                      ///< forget the rows of positions >= keep
-        LogChunk& writable(size_t chunk);                 ///< the chunk, allocated or un-shared first
+        void truncate(int64_t keep, int n_embd);          ///< forget the rows of positions >= keep
+        LogChunk& writable(size_t chunk, int n_embd);     ///< the chunk, allocated or un-shared first
     };
     Lineage cur_;                                         ///< the lineage the ring belongs to
     std::deque<Lineage> stash_;                           ///< parked lineages, newest last
