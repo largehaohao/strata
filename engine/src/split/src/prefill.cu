@@ -1638,11 +1638,12 @@ void Engine::prefill(const std::vector<int>& tokens, int after) {
                 p->loop_mprev[k] = palloc<float>((size_t) pf_c_ * D);
             }
             if (!p->loop_sc.cat) {
-                b.loop_dev.alloc_scratch(p->loop_sc, std::min(pf_c_, Pf::PF_LOOP_SLICE));
-                if (p->loop_sc.cat) own_dev(p->loop_sc.cat);
-                if (p->loop_sc.tmp) own_dev(p->loop_sc.tmp);
-                if (p->loop_sc.delta) own_dev(p->loop_sc.delta);
-                if (p->loop_sc.stats) own_dev(p->loop_sc.stats);
+                const int slice = std::min(pf_c_, Pf::PF_LOOP_SLICE);
+                p->loop_sc.max_rows = slice;
+                p->loop_sc.cat = palloc<float>((size_t) slice * (2 * D));
+                p->loop_sc.tmp = palloc<float>((size_t) slice * b.loop_dev.cfg.rank);
+                p->loop_sc.delta = palloc<float>((size_t) slice * D);
+                p->loop_sc.stats = palloc<float>((size_t) slice * (b.loop_dev.cfg.hc * 2));
             }
             p->loop_chunks = K;
             p->alloc_bytes = pf_card_bytes;

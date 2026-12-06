@@ -2094,13 +2094,22 @@ void Engine::loop_attach(const LoopAdapterHost& la, int passes) {
         b.loop_pg.page = (size_t) extra_attn_slots * kvp_slot(c);
         {
             const size_t pool_bytes = (size_t) b.n_pages * b.loop_pg.page * sizeof(uint16_t);
+            size_t pf_loop_bytes = 0;
+            if (!env_flag("FNX_PF_LOOP_DECODE")) {
+                const int max_k = pf_c_ >= 2048 ? 1 : 2;
+                const size_t slice = (size_t) std::min(pf_c_, 256);
+                pf_loop_bytes = (size_t) max_k * 2 * (size_t) pf_c_ * D * sizeof(float) +
+                                slice * (3 * (size_t) D + (size_t) la.cfg.rank + (size_t) (la.cfg.hc * 2)) * sizeof(float);
+            }
+            const size_t need_bytes = pool_bytes + pf_loop_bytes;
             size_t fr = 0, tot = 0;
-            if (cudaMemGetInfo(&fr, &tot) == cudaSuccess && pool_bytes > fr)
+            if (cudaMemGetInfo(&fr, &tot) == cudaSuccess && need_bytes > fr)
                 throw std::runtime_error("loop_attach: card " + std::to_string(c) + " needs " +
-                                         std::to_string(pool_bytes >> 20) + " MiB for loop side KV pool (" +
-                                         std::to_string(b.n_pages) + " pages, passes=" + std::to_string(passes) +
-                                         ") but only " + std::to_string(fr >> 20) +
-                                         " MiB free (reduce --max-context, use --loop-passes 2, or pass loop_extra_attn to Engine)");
+                                         std::to_string(need_bytes >> 20) + " MiB for loop side KV pool (" +
+                                         std::to_string(pool_bytes >> 20) + " MiB) + native loop prefill (" +
+                                         std::to_string(pf_loop_bytes >> 20) + " MiB) at passes=" + std::to_string(passes) +
+                                         ", but only " + std::to_string(fr >> 20) +
+                                         " MiB free (reduce --max-context, set FNX_PF_ROWS=1024, or use --loop-passes 2)");
         }
         b.loop_pool = dalloc<uint16_t>((size_t) b.n_pages * b.loop_pg.page);
 
