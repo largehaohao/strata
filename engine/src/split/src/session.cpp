@@ -558,9 +558,36 @@ Finish Session::generate(int max_new, const Sampling& s, const std::function<voi
     if (penalize) window.emplace(ctx, s);
     LookupIndex index;
     const bool indexed = env_flag("FNX_LOOKUP_INDEX");
+    static const int lookup_cons = [] {
+        const int n = (int) env_int("FNX_LOOKUP_CONS", 0);
+        if (n < 0) throw std::runtime_error("FNX_LOOKUP_CONS: expected >= 0");
+        return n;
+    }();
+    static const int num_draft = [] {
+        const int n = (int) env_int("FNX_NUM_DRAFT", -1);
+        if (n < -1) throw std::runtime_error("FNX_NUM_DRAFT: expected >= -1");
+        return n;
+    }();
+    static const int mtp_tail = [] {
+        const int n = (int) env_int("FNX_MTP_TAIL", 0);
+        if (n < 0 || n > MAXT) throw std::runtime_error("FNX_MTP_TAIL: expected 0..MAXT");
+        return n;
+    }();
+    const int max_host = LK_ > 0 ? LK_ : std::min(MAXT - 1, K_);
     auto lookup = [&](int first) {
-        if (!LK_ || ctx.size() <= 3) return std::vector<int>{};
-        return lookup_drafts(ctx, LK_, first, lookup_search(), Engine::IMAGE_TOK, indexed ? &index : nullptr);
+        std::vector<int> num_r;
+        if (num_draft >= 0 && max_host > 0) {
+            num_r = numeric_progression_draft(ctx, num_draft, std::min(max_host, MAXT - 1), Engine::IMAGE_TOK);
+            if (first >= 0 && !num_r.empty() && num_r[0] != first) num_r.clear();
+        }
+        std::vector<int> lk_r;
+        if (LK_ > 0 && ctx.size() > 3) {
+            lk_r = lookup_cons > 0
+                ? lookup_drafts_cons(ctx, LK_, first, lookup_search(), Engine::IMAGE_TOK, lookup_cons, indexed ? &index : nullptr)
+                : lookup_drafts(ctx, LK_, first, lookup_search(), Engine::IMAGE_TOK, indexed ? &index : nullptr);
+        }
+        if (!num_r.empty() && num_r.size() >= lk_r.size()) return num_r;
+        return lk_r;
     };
     int x = prompt_.back();
     std::vector<int> drafts;
@@ -775,13 +802,15 @@ Finish Session::generate(int max_new, const Sampling& s, const std::function<voi
         // Opt-in, greedy only: arbitrary fixed context copies are checked by the main model's argmax above.
         // Sampling keeps the original d1 proposal and its q; penalties also keep their existing path.
         // FNX_LOOKUP_BEFORE_DRAFT_MIN additionally allows sampled/greedy fixed-length >= L lookup proposals.
+        const int dt = (mtp_tail > 0 && used > mtp_tail) ? mtp_tail : used;
+        const int ds = used - dt;
         static const bool lookup_first = env_flag("FNX_LOOKUP_BEFORE_DRAFT");
         if (speculate && (!penalize || lookup_pen) && ((lookup_first && !sample) || lookup_before_min > 0)) {
             std::vector<int> lk = lookup(-1);
             const bool accept_lk = (lookup_first && !sample) ? !lk.empty() : ((int) lk.size() >= lookup_before_min);
             if (accept_lk) {
                 // Skipping the whole draft layer would leave holes in its K/V when a later lookup misses.
-                e_.draft_catch_up(used, 0, std::vector<int>(o.begin(), o.begin() + used), p);
+                e_.draft_catch_up(dt, ds, std::vector<int>(o.begin() + ds, o.begin() + used), p + ds);
                 drafts = std::move(lk);
                 st.draft_ms += e_.last_draft_ms, st.draft_gpu_ms += e_.last_draft_gpu_ms, ++st.draft_calls;
                 qs.assign(drafts.size(), Dist{});
@@ -791,7 +820,7 @@ Finish Session::generate(int max_new, const Sampling& s, const std::function<voi
         }
         const auto* draft_pen = pen_drafts ? &window->row : nullptr;
         Dist q1;
-        const int d1 = draft_one(used, true, 0, std::vector<int>(o.begin(), o.begin() + used), p, draft_pen, q1);
+        const int d1 = draft_one(dt, true, ds, std::vector<int>(o.begin() + ds, o.begin() + used), p + ds, draft_pen, q1);
         if (!speculate) {
             drafts.clear(), qs.clear();
             continue;
@@ -840,7 +869,7 @@ Finish Session::generate(int max_new, const Sampling& s, const std::function<voi
                     break;
                 if (pen_drafts) window->append_draft(drafts.back());
                 Dist q;
-                drafts.push_back(draft_one(1, false, j == 1 ? used - 1 : 0, {drafts.back()}, p + used - 1 + j, draft_pen, q));
+                drafts.push_back(draft_one(1, false, j == 1 ? dt - 1 : 0, {drafts.back()}, p + used - 1 + j, draft_pen, q));
                 qs.push_back(std::move(q));
                 last_p = (double) e_.last_draft_prob;
                 cum_p *= last_p;
@@ -858,7 +887,7 @@ Finish Session::generate(int max_new, const Sampling& s, const std::function<voi
             for (int j = 1; j < chain; ++j) {
                 if (pen_drafts) window->append_draft(drafts.back());
                 Dist q;
-                drafts.push_back(draft_one(1, false, j == 1 ? used - 1 : 0, {drafts.back()}, p + used - 1 + j, draft_pen, q));
+                drafts.push_back(draft_one(1, false, j == 1 ? dt - 1 : 0, {drafts.back()}, p + used - 1 + j, draft_pen, q));
                 qs.push_back(std::move(q));
                 if (try_lookup_mid(j, chain)) break;
             }

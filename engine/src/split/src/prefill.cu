@@ -21,6 +21,7 @@
 #if FNX_HIP
 #include "hip/rccl.h"
 #include "wmma_gemm.h"
+#include "dense_i8_wmma.cuh"
 #endif
 
 #include <cublas_v2.h>
@@ -468,6 +469,9 @@ void pf_gemm(Engine::Pf& p, const __half* W, int rows, int cols, const __half* X
 void pf_dense_xh(Engine::Pf& p, const Q8S& w, int rows, int cols, int C, float* out, int ldo, cudaStream_t s) {
     if (!w.q) throw std::runtime_error("prefill: a dense matrix without the split Q8_0 layout");
     if (cols % 32 != 0 || (size_t) cols > PF_WH) throw std::runtime_error("prefill: a dense matrix's rows don't fit the f16 staging");
+#if FNX_HIP
+    if (pf_dense_i8_wmma(p.xh, p.wh, PF_WH * sizeof(__half), w.q, w.d, rows, cols, C, out, ldo, s)) return;
+#endif
     // in slices of rows that fit the staging buffer (each slice: its rows of out)
     const int slice = (int) std::min<size_t>(rows, PF_WH / cols / 128 * 128);   // whole 128-row tiles
     for (int r0 = 0; r0 < rows; r0 += slice) {
@@ -490,8 +494,13 @@ void pf_dense_head_xh(Engine::Pf& p, const Q8S& w, int rows, int full_rows, int 
         pf_dense_xh(p, w, rows, cols, C, out, rows, s);
         return;
     }
+#if FNX_HIP
+    const bool dense_i8_done = pf_dense_i8_wmma(p.xh, p.wh, PF_WH * sizeof(__half), w.q, w.d, rows, cols, C, out + first, full_rows, s);
+#else
+    constexpr bool dense_i8_done = false;
+#endif
     const int slice = (int) std::min<size_t>(full_rows, PF_WH / cols / 128 * 128);
-    for (int r0 = 0; r0 < full_rows; r0 += slice) {
+    for (int r0 = 0; !dense_i8_done && r0 < full_rows; r0 += slice) {
         const int nr = std::min(slice, full_rows - r0);
         const int lo = std::max(first, r0), hi = std::min(first + rows, r0 + nr);
         if (hi <= lo) continue;
@@ -659,6 +668,8 @@ void pf_hc_read(Engine::Pf& p, float* R, const float* bo, const float* inj_prev,
         if (!fused_down && hcdown_q8 && p.native_gemm && !p.f16acc && C >= 64 && C <= 4096)
             fused_down = strata_pf_hcdown_q8_f16_nk(reinterpret_cast<const uint16_t*>(p.xh),
                 w_down.q, w_down.d, p.lo32, C, LR, D, s);
+        if (!fused_down)
+            fused_down = pf_dense_i8_wmma(p.xh, p.wh, PF_WH * sizeof(__half), w_down.q, w_down.d, LR, D, C, p.lo32, LR, s);
 #endif
         if (!fused_down) {
             k_q8s_f16<<<grid_for((size_t) LR * D), 256, 0, s>>>(w_down.q, w_down.d, (size_t) LR * D, p.wh);
@@ -678,6 +689,7 @@ void pf_hc_read(Engine::Pf& p, float* R, const float* bo, const float* inj_prev,
             R, w_norm, p.rs, mixed, reinterpret_cast<uint16_t*>(p.xh), C, D, LR, s);
     if (!mixed_up && p.q8_k320) fused_up = strata_pf_q8_k320_f16(reinterpret_cast<const uint16_t*>(p.lo16),
         w_up.q, w_up.d, p.up32, C, D, LR, D, s);
+    if (!mixed_up && !fused_up) fused_up = pf_dense_i8_wmma(p.lo16, p.wh, PF_WH * sizeof(__half), w_up.q, w_up.d, D, LR, C, p.up32, D, s);
 #endif
     if (!mixed_up && !fused_up) k_q8s_f16<<<grid_for((size_t) D * LR), 256, 0, s>>>(w_up.q, w_up.d, (size_t) D * LR, p.wh);
 #if FNX_HIP
@@ -2199,6 +2211,8 @@ void Engine::prefill_pass(const std::vector<PfChunk>& chunks, bool staging, bool
 #if FNX_HIP
         if (p.q8_k320 && strata_pf_q8_k320_f16(reinterpret_cast<const uint16_t*>(p.shh),
                 L.sh_down.s.q, L.sh_down.s.d, p.part + (size_t) P * N, C, N, ffs, N, s)) return;
+        if (pf_dense_i8_wmma(p.shh, p.wh, PF_WH * sizeof(__half),
+                L.sh_down.s.q, L.sh_down.s.d, N, ffs, C, p.part + (size_t) P * N, N, s)) return;
 #endif
         k_q8s_f16<<<grid_for((size_t) N * ffs), 256, 0, s>>>(L.sh_down.s.q, L.sh_down.s.d, (size_t) N * ffs, p.wh);
         pf_gemm(p, p.wh, N, ffs, p.shh, C, p.part + (size_t) P * N, N, s);

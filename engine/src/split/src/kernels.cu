@@ -582,6 +582,7 @@ __global__ void k_gdn_out_norm(const float* o, const float* z, const float* w, f
 #if FNX_KPART == 4 || FNX_KPART == 99
 #include "gdn_core.cuh"
 #include "gdn_prompt.cuh"
+#include "gdn_wmma_prompt.cuh"
 #include "gdn_tc_prompt.cuh"
 #endif
 
@@ -3414,6 +3415,45 @@ static void gdn_prompt_impl(const float* qkvz, const float* ab, float* hist, con
         k_gdn_pf_norm_own<<<dim3(C, nv), HS, 0, s>>>(qkvz, nw, y32, nk, nv, eps);
         ck_launch("gdn_prompt");
         return;
+    }
+#endif
+#if FNX_HIP
+    // FNX_PF_GDN_WMMA: default on (1) on gfx11 HIP when C >= 64; set FNX_PF_GDN_WMMA=0 to restore the sub-chunk FP32 path.
+    static const bool gdn_wmma = fnx::env_int("FNX_PF_GDN_WMMA", 1) != 0;
+    if (gdn_wmma && C >= 64 && gdn_wmma_gfx11_supported()) {
+        static const bool check = std::getenv("FNX_PF_GDN_CHECK") != nullptr;
+        std::vector<float> y_ref, s_ref;
+        const size_t ns = (size_t) nv * HS * HS, ny = (size_t) C * nv * HS;
+        if (check) {
+            float *s0, *yr;
+            if (cudaMalloc(&s0, ns * 4) != cudaSuccess || cudaMalloc(&yr, ny * 4) != cudaSuccess) ck_launch("gdn wmma check: alloc");
+            cudaMemcpyAsync(s0, S, ns * 4, cudaMemcpyDeviceToDevice, s);
+            k_gdn_pf_rec<<<nv * GDN_Q, GDN_PF_THREADS, 0, s>>>(xc, ab, dt, a, S, yr, sq, nk, nv, vmap, C);
+            k_gdn_pf_norm<<<dim3(C, nv), HS, 0, s>>>(qkvz, nw, sq, yr, nk, nv, eps);
+            y_ref.resize(ny), s_ref.resize(ns);
+            cudaMemcpyAsync(y_ref.data(), yr, ny * 4, cudaMemcpyDeviceToHost, s);
+            cudaMemcpyAsync(s_ref.data(), S, ns * 4, cudaMemcpyDeviceToHost, s);
+            cudaMemcpyAsync(S, s0, ns * 4, cudaMemcpyDeviceToDevice, s);
+            cudaStreamSynchronize(s);
+            cudaFree(s0), cudaFree(yr);
+        }
+        if (gdn_wmma_run(qkvz, ab, dt, a, nw, S, nk, nv, vmap, C, eps, xc, y32, chw, s)) {
+            if (check) {
+                std::vector<float> y(ny), sn(ns);
+                cudaMemcpyAsync(y.data(), y32, ny * 4, cudaMemcpyDeviceToHost, s);
+                cudaMemcpyAsync(sn.data(), S, ns * 4, cudaMemcpyDeviceToHost, s);
+                cudaStreamSynchronize(s);
+                auto rel = [](const std::vector<float>& r, const std::vector<float>& x) {
+                    double md = 0, mv = 0;
+                    for (size_t i = 0; i < r.size(); ++i) md = std::max(md, (double) std::fabs(r[i] - x[i])), mv = std::max(mv, (double) std::fabs(r[i]));
+                    return md / std::max(mv, 1e-30);
+                };
+                std::fprintf(stderr, "gdn wmma check: C %d, outputs %.3g, end state %.3g (largest difference over largest value)\n", C,
+                             rel(y_ref, y), rel(s_ref, sn));
+            }
+            ck_launch("gdn_prompt");
+            return;
+        }
     }
 #endif
     static const bool chunked = [] {

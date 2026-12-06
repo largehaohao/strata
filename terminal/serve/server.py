@@ -307,6 +307,15 @@ from serve.server_parts.http_api import (  # noqa: F401  (moved unchanged, file 
     warn_tight_ram,
     with_component_engine,
     with_current_reader,
+    MISSING_MMPROJ_NOTE,
+    MISSING_REQUIRED_NOTE,
+    bare_vision_args,
+    has_vision_block,
+    mmproj_gone,
+    qwen4_required_files_missing,
+    strip_vision_flags,
+    text_only_after_reader_failure,
+    vision_policy,
     with_history_tools,
 )
 from serve.server_parts.openai_api import (  # noqa: F401  (moved unchanged, file split)
@@ -3744,10 +3753,28 @@ def engine_args(cfg: dict, exe: str | None = None, *, announce: bool = True) -> 
     # "mtp": false (the Models settings, `strata launch --mtp off`, or by hand): no draft layer, whatever the args say.  A setup run
     # that writes --mtp back into the args cannot undo it, because this is applied at every start. (A DFlash2 start keeps its own --mtp DIR, which only names
     # the vocabulary for an engine that takes it that way.)
-    if draft_layer.is_off(cfg) and not decision.flags:
+    if (draft_layer.is_off(cfg) or str(cfg.get("qwen4_mtp_mode") or "").lower() == "off") and not decision.flags:
         args, removed = draft_layer.strip(args)
         if removed:
             print(f'[strata] "mtp": false - starting without the draft layer ({" ".join(removed)} left out)', flush=True)
+    if _is_qwen4_cfg(cfg):
+        on_gguf = (
+            "--native" in args
+            or "--native-dense-gguf" in args
+            or "--ple-gguf" in args
+            or "gguf" in str(cfg.get("model_name") or "").lower()
+            or "ud-" in str(cfg.get("model_name") or "").lower()
+        )
+        if on_gguf and "--vision" in args:
+            args = bare_vision_args(args)
+        if has_vision_block(cfg) and mmproj_gone(cfg):
+            if announce:
+                print(f"[strata] Qwen4-35B-A3B: {MISSING_MMPROJ_NOTE.format(Path(str(cfg['vision']['mmproj'])).name)}", flush=True)
+            args = strip_vision_flags(args)
+            cfg = {k: v for k, v in cfg.items() if k != "vision"}
+        if announce:
+            for path in qwen4_required_files_missing(args):
+                print(f"[strata] Qwen4-35B-A3B: {MISSING_REQUIRED_NOTE.format(path)}", flush=True)
     # #1322: a config with a "vision" section but without --vision in its args (written by an older setup run, or edited by
     # hand) advertised images and then refused every picture ("this engine was started without --vision").  The section
     # says images are wanted: start the engine with them, and keep the encoder's VRAM free as setup does for a GPU encoder
@@ -3809,6 +3836,19 @@ def _strip_cli_flag(args: list[str], flag: str) -> list[str]:
 def loop_adapter_args(cfg: dict, args: list[str]) -> list[str]:
     """Opt-in loop adapter flags from config (`loop_adapter` / `loop_passes`) appended after saved engine args."""
     out = list(args)
+    loop_off = (
+        cfg.get("loop") is False
+        or str(cfg.get("loop") or "").lower() == "off"
+        or cfg.get("loop_adapter") is False
+        or str(cfg.get("loop_adapter") or "").lower() == "off"
+        or cfg.get("qwen4_loop") is False
+        or str(cfg.get("qwen4_loop") or "").lower() == "off"
+    )
+    if loop_off:
+        for flag in ("--loop-adapter", "--loop-passes", "--loop-coda"):
+            out = _strip_cli_flag(out, flag)
+        out = [x for x in out if x != "--loop-direct-t1" and not x.startswith("--loop-direct-t1=")]
+        return out
     adapter = cfg.get("loop_adapter")
     passes = cfg.get("loop_passes")
     has_adapter = _has_cli_flag(out, "--loop-adapter")
@@ -9506,7 +9546,11 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
             loop_adapter_args(cfg, list(cfg.get("args") or []))
         except ValueError as e:
             raise SystemExit(f"[strata] config {e}")
-        cfg = apply_vision_defaults(with_component_engine(cfg))
+        cfg = vision_policy(apply_vision_defaults(with_component_engine(cfg)))          # (#5266: Read pictures off = no --vision and no reader, whatever the args say)
+        if _is_qwen4_cfg(cfg) and has_vision_block(cfg) and mmproj_gone(cfg):
+            print(f"[strata] Qwen4-35B-A3B: {MISSING_MMPROJ_NOTE.format(Path(str(cfg['vision']['mmproj'])).name)}", flush=True)
+            cfg = {k: v for k, v in cfg.items() if k != "vision"}
+            cfg["args"] = strip_vision_flags(list(cfg.get("args") or []))
         vision = None
         # The engine's own environment. It carries the offline policy too: an engine that fetched a
         # missing shard or a plugin would break the promise the flag makes.
@@ -9539,8 +9583,12 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
                 print('[strata] images: on a layer split the expert cache cannot make room for the image encoder (the '
                       'engine turns --vram-elastic off); keep its VRAM free with "--vram-reserve-mib" on the '
                       "encoder's GPU, or the first picture may not get it", flush=True)
-            vision = Vision(vcfg, log=appendlog.open_append(cfg["log"]) if cfg.get("log") else None,
-                            env=vision_env(cfg, env), lazy=lazy)
+            try:
+                vision = Vision(vcfg, log=appendlog.open_append(cfg["log"]) if cfg.get("log") else None,
+                                env=vision_env(cfg, env), lazy=lazy)
+            except (RuntimeError, OSError) as e:             # #5266: a reader that does not start (GPU, then CPU) never stops the engine: text only, one plain line
+                cfg = text_only_after_reader_failure(cfg, e)
+                vision = None
         print("model unloaded; the first request loads it ..." if lazy else
               "loading the model (the first start takes a minute or two) ...", flush=True)
         warn_budget_over_ram(engine_args(cfg, announce=False) if "args" in cfg else [])      # #1080
@@ -9667,13 +9715,19 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
         raise SystemExit(f"[strata] config \"prevent_sleep\" must be true or false, not {cfg['prevent_sleep']!r}")
     from serve.keepawake import KeepAwake
     svc.keep_awake = KeepAwake.create(cfg.get("prevent_sleep") is True)      # #1727: opt-in, Windows only
+    level_source = None
+    if svc.family == "qwen4" and cfg.get("reasoning_effort") in (None, ""):
+        level_source = qwen4_dialect.config_effort_source(cfg)
+        q4_default = qwen4_dialect.config_effort_default(cfg)
+        if q4_default is not None:
+            cfg["reasoning_effort"] = q4_default
     if cfg.get("reasoning_effort") is not None:         # #1641: the thinking level of requests that name none
         try:
             svc.config_effort = clean_shared_defaults({"reasoning_effort": cfg["reasoning_effort"]}, hy4=hy4_kind.is_hy4(cfg), qwen4=(svc.family == "qwen4")).get("reasoning_effort")
         except ValueError as e:
             raise SystemExit(f"[strata] config {e}")
         if svc.config_effort:
-            print(f"[strata] thinking level: {svc.config_effort} (reasoning_effort in the config; a request, or the "
+            print(f"[strata] thinking level: {svc.config_effort} ({level_source or 'reasoning_effort in the config'}; a request, or the "
                   "Chat settings shared with other apps, can set its own)", flush=True)
     svc.codex_thread_titles = cfg.get("codex_thread_titles") is True    # #923: opt-in, off by default
     svc.codex_compaction_cache = cfg.get("codex_compaction_cache") is True   # #924: opt-in, off by default

@@ -15,6 +15,8 @@ transcripts: every prompt token count equal, 8 turns up to 55,708 tokens):
 """
 from __future__ import annotations
 
+import json
+
 SIGNATURE = "Reasoning effort is set to"            # the system header every Qwen4 prompt starts with (template source)
 EFFORTS = ("xhigh", "high", "low", "off")
 EOS_IDS = (248046, 248044)                          # <|im_end|>, <|endoftext|>
@@ -70,3 +72,57 @@ def thinking_enabled(kwargs: dict) -> bool:
     """Does the rendered generation prompt end inside `<think>` (the parser then starts in reasoning)?  Off is `enable_thinking=False` or `reasoning_effort='off'`."""
     kw = kwargs or {}
     return kw.get("enable_thinking") is not False and str(kw.get("reasoning_effort")).lower() != "off"
+
+
+#: Config-level effort / thinking switch parsing (backported from main ca4837d9 / 36743a2c / c41053f0).
+THINKING_WRITTEN_KEY = "ui_thinking_written"
+_CONFIG_WORDS = {
+    "off": "off", "none": "off", "minimal": "off", "disabled": "off", "false": "off", "no": "off", "0": "off",
+    "on": "high", "true": "high", "yes": "high", "1": "high",
+    "low": "low", "medium": "high", "high": "high", "xhigh": "xhigh", "x-high": "xhigh", "max": "xhigh", "maximum": "xhigh",
+}
+
+
+def config_effort_word(value) -> str | None:
+    """Normalize a run-config `effort` or `thinking` value to one of EFFORTS, or None when unset/unknown."""
+    if value is None or value == "":
+        return None
+    if isinstance(value, bool):
+        return "high" if value else "off"
+    return _CONFIG_WORDS.get(str(value).strip().lower())
+
+
+def _thinking_is_user_override(cfg: dict) -> bool:
+    """`thinking: off` beats a non-off `effort` when `ui_thinking_written` recorded it was written as on (hand edit)."""
+    written = config_effort_word(cfg.get(THINKING_WRITTEN_KEY))
+    return written is not None and written != "off"
+
+
+def config_effort_default(cfg: dict) -> str | None:
+    """Default `reasoning_effort` for Qwen4 requests that name none, derived from `effort` / `thinking` when `reasoning_effort` is absent."""
+    if not isinstance(cfg, dict) or cfg.get("reasoning_effort") not in (None, ""):
+        return None
+    effort = config_effort_word(cfg.get("effort"))
+    switch = config_effort_word(cfg.get("thinking"))
+    if switch == "off" and effort not in (None, "off") and _thinking_is_user_override(cfg):
+        level = "off"
+    else:
+        level = effort or switch
+    if level is None:
+        return None
+    return "none" if level == "off" else level
+
+
+def config_effort_source(cfg: dict) -> str | None:
+    """Human-readable source of the Qwen4 default thinking level for the server start-up line."""
+    if not isinstance(cfg, dict):
+        return None
+    if cfg.get("reasoning_effort") not in (None, ""):
+        return "reasoning_effort in the config"
+    effort_raw, thinking_raw = cfg.get("effort"), cfg.get("thinking")
+    effort, switch = config_effort_word(effort_raw), config_effort_word(thinking_raw)
+    if switch == "off" and effort not in (None, "off") and _thinking_is_user_override(cfg):
+        return f'thinking {json.dumps(thinking_raw)} in the config, which wins over effort {json.dumps(effort_raw)}'
+    if effort:
+        return f'effort {json.dumps(effort_raw)} in the config'
+    return f'thinking {json.dumps(thinking_raw)} in the config' if switch else None

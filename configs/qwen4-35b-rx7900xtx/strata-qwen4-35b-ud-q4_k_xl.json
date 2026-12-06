@@ -113,6 +113,9 @@
     "FNX_PF_QSA_WIDE": "1",
     "FNX_PF_QSA_SAMPLE": "1",
     "FNX_PF_QSA_SAMPLE_LONG": "1",
-    "FNX_PF_QSA_QUERY_SPLIT": "1"
+    "FNX_PF_QSA_QUERY_SPLIT": "1",
+    "FNX_PF_GDN_WMMA": "1",
+    "FNX_LOOKUP_CONS": "6",
+    "FNX_NUM_DRAFT": "15"
   }
 }
