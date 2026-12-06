@@ -119,7 +119,7 @@
     "FNX_NUM_DRAFT": "15",
     "FNX_PF_GDN_WMMA_TILES": "4",
     "FNX_PF_GDN_ROWS": "1",
-    "FNX_PF_DENSE_I8": "2",
+    "FNX_PF_DENSE_I8": "0",
     "FNX_Q4K_FAST_SUM": "1",
     "FNX_RR_SH_KS": "2",
     "FNX_GDN_EIGHT_MIN_T": "2"

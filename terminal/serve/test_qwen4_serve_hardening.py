@@ -26,7 +26,7 @@ class LoopAndMtpOffTest(unittest.TestCase):
 
     def test_qwen4_mtp_mode_off_strips_draft_flags(self) -> None:
         cfg = {
-            "exe": "/nonexistent/strata-split-qwen4-35b-2",
+            "exe": "/nonexistent/strata",
             "arch": "qwen4exp",
             "model_name": "qwen4-35b-a3b-ud-q4_k_xl",
             "draft_costs": False,
@@ -39,6 +39,22 @@ class LoopAndMtpOffTest(unittest.TestCase):
         self.assertNotIn("--mtp", out)
         self.assertNotIn("--spec-min-p", out)
         self.assertIn("--spec", out)
+
+    def test_qwen4_mtp_mode_off_split_engine_keeps_mtp_and_sets_spec_zero(self) -> None:
+        cfg = {
+            "exe": "/nonexistent/strata-split-qwen4-35b-2",
+            "arch": "qwen4exp",
+            "model_name": "qwen4-35b-a3b-ud-q4_k_xl",
+            "draft_costs": False,
+            "qwen4_mtp_mode": "off",
+            "args": ["--native", "m.gguf", "--mtp", "nextn", "--spec", "4", "--spec-min-p", "0.2"],
+        }
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            out = server.engine_args(cfg, announce=True)
+        self.assertIn("--mtp", out)
+        self.assertNotIn("--spec-min-p", out)
+        self.assertEqual(out[out.index("--spec") + 1], "0")
 
 
 class Qwen4GgufBareVisionTest(unittest.TestCase):

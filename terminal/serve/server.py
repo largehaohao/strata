@@ -3754,9 +3754,17 @@ def engine_args(cfg: dict, exe: str | None = None, *, announce: bool = True) -> 
     # that writes --mtp back into the args cannot undo it, because this is applied at every start. (A DFlash2 start keeps its own --mtp DIR, which only names
     # the vocabulary for an engine that takes it that way.)
     if (draft_layer.is_off(cfg) or str(cfg.get("qwen4_mtp_mode") or "").lower() == "off") and not decision.flags:
-        args, removed = draft_layer.strip(args)
-        if removed:
-            print(f'[strata] "mtp": false - starting without the draft layer ({" ".join(removed)} left out)', flush=True)
+        exe_name = os.path.basename(str(exe or cfg.get("exe") or "")).lower()
+        if exe_name.startswith("strata-split"):
+            # sfnx requires --mtp when not using --draft dflash2; disable speculative drafting via --spec 0 instead.
+            args = _strip_cli_flag(_strip_cli_flag(args, "--spec"), "--spec-min-p")
+            args.extend(["--spec", "0"])
+            if announce:
+                print('[strata] "mtp": false - split engine keeps --mtp and disables speculation (--spec 0)', flush=True)
+        else:
+            args, removed = draft_layer.strip(args)
+            if removed:
+                print(f'[strata] "mtp": false - starting without the draft layer ({" ".join(removed)} left out)', flush=True)
     if _is_qwen4_cfg(cfg):
         on_gguf = (
             "--native" in args

@@ -3421,7 +3421,7 @@ static void gdn_prompt_impl(const float* qkvz, const float* ab, float* hist, con
     // FNX_PF_GDN_WMMA: default on (1) on gfx11 HIP when C >= 64; set FNX_PF_GDN_WMMA=0 to restore the sub-chunk FP32 path.
     static const bool gdn_wmma = fnx::env_int("FNX_PF_GDN_WMMA", 1) != 0;
     if (gdn_wmma && C >= 64 && gdn_wmma_gfx11_supported()) {
-        static const bool check = std::getenv("FNX_PF_GDN_CHECK") != nullptr;
+        static const bool check = env_flag("FNX_PF_GDN_CHECK");
         std::vector<float> y_ref, s_ref;
         const size_t ns = (size_t) nv * HS * HS, ny = (size_t) C * nv * HS;
         if (check) {
@@ -3476,7 +3476,7 @@ static void gdn_prompt_impl(const float* qkvz, const float* ab, float* hist, con
         }
         // FNX_PF_GDN_CHECK=1 (debugging): the row-by-row kernel on the same inputs first, then how far the sub-chunk
         // path's outputs and end state are from its (largest difference over the largest value)
-        static const bool check = std::getenv("FNX_PF_GDN_CHECK") != nullptr;
+        static const bool check = env_flag("FNX_PF_GDN_CHECK");
         std::vector<float> y_ref, s_ref;
         const size_t ns = (size_t) nv * HS * HS, ny = (size_t) C * nv * HS;
         if (check) {
