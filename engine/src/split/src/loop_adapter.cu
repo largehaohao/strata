@@ -11,13 +11,27 @@ __device__ __forceinline__ float loop_bf16_to_f32(uint16_t h) {
     return __uint_as_float((uint32_t) h << 16);
 }
 
+__device__ __forceinline__ float loop_warp_sum(float v) {
+#if defined(__HIP_DEVICE_COMPILE__) && defined(__AMDGCN_WAVEFRONT_SIZE) && __AMDGCN_WAVEFRONT_SIZE == 64
+    v += __shfl_xor(v, 32, 64);
+#endif
+    v += __shfl_xor_sync(0xffffffffu, v, 16);
+    v += __shfl_xor_sync(0xffffffffu, v, 8);
+    v += __shfl_xor_sync(0xffffffffu, v, 4);
+    v += __shfl_xor_sync(0xffffffffu, v, 2);
+    v += __shfl_xor_sync(0xffffffffu, v, 1);
+    return v;
+}
+
 __device__ __forceinline__ float loop_block_sum(float v, float* sm) {
-    for (int o = 16; o > 0; o >>= 1) v += __shfl_xor_sync(0xffffffffu, v, o);
-    const int lane = threadIdx.x & 31, w = threadIdx.x >> 5;
+    v = loop_warp_sum(v);
+    const int ws = warpSize;
+    const int lane = threadIdx.x & (ws - 1), w = threadIdx.x / ws;
+    const int nw = (int) blockDim.x / ws;
     if (lane == 0) sm[w] = v;
     __syncthreads();
-    float t = lane < (int) (blockDim.x >> 5) ? sm[lane] : 0.0f;
-    for (int o = 16; o > 0; o >>= 1) t += __shfl_xor_sync(0xffffffffu, t, o);
+    float t = lane < nw ? sm[lane] : 0.0f;
+    t = loop_warp_sum(t);
     __syncthreads();
     return t;
 }
@@ -32,7 +46,7 @@ __global__ void k_loop_entry_norm_concat(const float* __restrict__ anchor, const
                                          const float* __restrict__ norm_a_w, const float* __restrict__ norm_s_w,
                                          float* __restrict__ cat, float* __restrict__ stats,
                                          int HC, int H, float eps) {
-    __shared__ float sm[8];
+    __shared__ float sm[16];
     const int h = blockIdx.x, t = blockIdx.y;
     const int D = HC * H;
     const size_t row_off = (size_t) t * D + (size_t) h * H;
@@ -114,7 +128,8 @@ __global__ void __launch_bounds__(256) k_loop_bf16_gemv_a(const float* __restric
                                                            float* __restrict__ y, int in_dim, int out_dim, int T) {
     __shared__ float sm[TM][8];
     const int r = blockIdx.x;
-    const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
+    const int ws = warpSize;
+    const int lane = threadIdx.x & (ws - 1), warp = threadIdx.x / ws, nw = 256 / ws;
     const uint16_t* wr = w + (size_t) r * in_dim;
     float acc[TM];
 #pragma unroll
@@ -157,16 +172,14 @@ __global__ void __launch_bounds__(256) k_loop_bf16_gemv_a(const float* __restric
 #pragma unroll
     for (int t = 0; t < TM; ++t) {
         if (t < T) {
-            float v = acc[t];
-            for (int o = 16; o > 0; o >>= 1) v += __shfl_xor_sync(0xffffffffu, v, o);
+            const float v = loop_warp_sum(acc[t]);
             if (lane == 0) sm[t][warp] = v;
         }
     }
     __syncthreads();
     if ((int) threadIdx.x < T) {
         float s = 0.0f;
-#pragma unroll
-        for (int widx = 0; widx < 8; ++widx) s += sm[threadIdx.x][widx];
+        for (int widx = 0; widx < nw; ++widx) s += sm[threadIdx.x][widx];
         y[(size_t) threadIdx.x * out_dim + r] = s;
     }
 }
@@ -259,7 +272,7 @@ __global__ void k_loop_entry_apply(const float* __restrict__ anchor, const float
                                    const float* __restrict__ gs_eff, const float* __restrict__ gm_eff,
                                    float* __restrict__ out, int HC, int H,
                                    bool s_hat_rms_match, bool delta_rms_match, float eps) {
-    __shared__ float sm[8];
+    __shared__ float sm[16];
     const int h = blockIdx.x, t = blockIdx.y;
     const int D = HC * H;
     const size_t off = (size_t) t * D + (size_t) h * H;
@@ -321,7 +334,7 @@ __global__ void k_loop_entry_apply(const float* __restrict__ anchor, const float
 // u = norm(m_prev)  with (1 + norm_w)
 __global__ void k_loop_mixer_norm(const float* __restrict__ m_prev, const float* __restrict__ norm_w,
                                   float* __restrict__ u, int HC, int H, float eps) {
-    __shared__ float sm[8];
+    __shared__ float sm[16];
     const int h = blockIdx.x, t = blockIdx.y;
     const int D = HC * H;
     const size_t off = (size_t) t * D + (size_t) h * H;
@@ -367,7 +380,7 @@ __global__ void k_loop_mixer_apply(const float* __restrict__ x_in, const float* 
                                    const float* __restrict__ one_plus_dkappa, const float* __restrict__ gamma,
                                    float* __restrict__ out, int HC, int H, bool delta_rms_match, float eps,
                                    const float* __restrict__ bo_f, const float* __restrict__ inj_f) {
-    __shared__ float sm[8];
+    __shared__ float sm[16];
     const int h = blockIdx.x, t = blockIdx.y;
     const int D = HC * H;
     const size_t off = (size_t) t * D + (size_t) h * H;
