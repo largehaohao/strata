@@ -457,13 +457,25 @@ __global__ void k_loop_mixer_apply(const float* __restrict__ x_in, const float* 
 
 void launch_proj_pair(const float* x, const uint16_t* w_a, const uint16_t* w_b_t,
                       float* tmp, float* delta, int in_dim, int R, int D, int Tr,
-                      cudaStream_t st, void* blas_void, float* w_f32, size_t w_f32_floats) {
-    if (blas_void != nullptr && w_f32 != nullptr && Tr >= 16 &&
-        w_f32_floats >= (size_t) R * in_dim && w_f32_floats >= (size_t) R * D) {
+                      cudaStream_t st, void* blas_void, float* w_f32, size_t w_f32_floats,
+                      bool w_preconverted = false) {
+    const size_t n_a = (size_t) R * in_dim;
+    const size_t n_b = (size_t) R * D;
+    if (blas_void != nullptr && w_f32 != nullptr && w_preconverted) {
         cublasHandle_t blas = static_cast<cublasHandle_t>(blas_void);
         const float one = 1.0f, zero = 0.0f;
-        const size_t n_a = (size_t) R * in_dim;
-        const size_t n_b = (size_t) R * D;
+        cublasStatus_t s1 = cublasSgemm(blas, CUBLAS_OP_T, CUBLAS_OP_N, R, Tr, in_dim, &one, w_f32, in_dim, x, in_dim, &zero, tmp, R);
+        if (s1 != CUBLAS_STATUS_SUCCESS)
+            throw std::runtime_error("loop_adapter: cublasSgemm A failed: " + std::to_string((int) s1));
+        cublasStatus_t s2 = cublasSgemm(blas, CUBLAS_OP_N, CUBLAS_OP_N, D, Tr, R, &one, w_f32 + n_a, D, tmp, R, &zero, delta, D);
+        if (s2 != CUBLAS_STATUS_SUCCESS)
+            throw std::runtime_error("loop_adapter: cublasSgemm B failed: " + std::to_string((int) s2));
+        return;
+    }
+    if (blas_void != nullptr && w_f32 != nullptr && Tr >= 16 &&
+        w_f32_floats >= n_a && w_f32_floats >= n_b) {
+        cublasHandle_t blas = static_cast<cublasHandle_t>(blas_void);
+        const float one = 1.0f, zero = 0.0f;
         const unsigned g_a = (unsigned) std::min<size_t>(4096, ((n_a + 7) / 8 + 255) / 256);
         const unsigned g_b = (unsigned) std::min<size_t>(4096, ((n_b + 7) / 8 + 255) / 256);
         k_loop_bf16_to_f32<<<g_a, 256, 0, st>>>(w_a, n_a, w_f32);
@@ -484,6 +496,8 @@ void launch_proj_pair(const float* x, const uint16_t* w_a, const uint16_t* w_b_t
         if (sub == 1) k_loop_bf16_gemv_a<1><<<R, 256, 0, st>>>(xs, w_a, tmps, in_dim, R, sub);
         else if (sub <= 2) k_loop_bf16_gemv_a<2><<<R, 256, 0, st>>>(xs, w_a, tmps, in_dim, R, sub);
         else if (sub <= 4) k_loop_bf16_gemv_a<4><<<R, 256, 0, st>>>(xs, w_a, tmps, in_dim, R, sub);
+        else if (sub == 5) k_loop_bf16_gemv_a<5><<<R, 256, 0, st>>>(xs, w_a, tmps, in_dim, R, sub);
+        else if (sub == 6) k_loop_bf16_gemv_a<6><<<R, 256, 0, st>>>(xs, w_a, tmps, in_dim, R, sub);
         else k_loop_bf16_gemv_a<8><<<R, 256, 0, st>>>(xs, w_a, tmps, in_dim, R, sub);
     }
 
@@ -492,6 +506,8 @@ void launch_proj_pair(const float* x, const uint16_t* w_a, const uint16_t* w_b_t
         if (Tr == 1) k_loop_bf16_gemv_b<1><<<dim3(gx, 1), 32, 0, st>>>(tmp, w_b_t, delta, R, D, Tr);
         else if (Tr <= 2) k_loop_bf16_gemv_b<2><<<dim3(gx, 1), 32, 0, st>>>(tmp, w_b_t, delta, R, D, Tr);
         else if (Tr <= 4) k_loop_bf16_gemv_b<4><<<dim3(gx, 1), 32, 0, st>>>(tmp, w_b_t, delta, R, D, Tr);
+        else if (Tr == 5) k_loop_bf16_gemv_b<5><<<dim3(gx, 1), 32, 0, st>>>(tmp, w_b_t, delta, R, D, Tr);
+        else if (Tr == 6) k_loop_bf16_gemv_b<6><<<dim3(gx, 1), 32, 0, st>>>(tmp, w_b_t, delta, R, D, Tr);
         else k_loop_bf16_gemv_b<8><<<dim3(gx, (Tr + 7) / 8), 32, 0, st>>>(tmp, w_b_t, delta, R, D, Tr);
     } else {
         k_loop_bf16_mm_small_k<<<dim3((D + 255) / 256, Tr), 256, 0, st>>>(tmp, w_b_t, delta, R, D);
@@ -605,13 +621,21 @@ void LoopAdapterDev::launch_entry(const float* anchor, const float* m_prev, floa
     const int HC = cfg.hc, H = cfg.hidden, D = cfg.D(), R = cfg.rank;
     const int pslot = std::min(std::max(pass, 1), loaded_extra_passes) - 1;
     const int slice = std::max(1, sc.max_rows);
+    const size_t n_a = (size_t) R * (2 * D), n_b = (size_t) R * D;
+    const bool hoist_w = (blas != nullptr && w_f32 != nullptr && T >= 16 && w_f32_floats >= n_a + n_b);
+    if (hoist_w) {
+        const unsigned g_a = (unsigned) std::min<size_t>(4096, ((n_a + 7) / 8 + 255) / 256);
+        const unsigned g_b = (unsigned) std::min<size_t>(4096, ((n_b + 7) / 8 + 255) / 256);
+        k_loop_bf16_to_f32<<<g_a, 256, 0, st>>>(entry_a, n_a, w_f32);
+        k_loop_bf16_to_f32<<<g_b, 256, 0, st>>>(entry_b_t, n_b, w_f32 + n_a);
+    }
     for (int t0 = 0; t0 < T; t0 += slice) {
         const int Tr = std::min(slice, T - t0);
         const float* a_s = anchor + (size_t) t0 * D;
         const float* m_s = m_prev + (size_t) t0 * D;
         float* o_s = out + (size_t) t0 * D;
         k_loop_entry_norm_concat<<<dim3(HC, Tr), 256, 0, st>>>(a_s, m_s, norm_a_w, norm_s_w, sc.cat, sc.stats, HC, H, cfg.eps);
-        launch_proj_pair(sc.cat, entry_a, entry_b_t, sc.tmp, sc.delta, 2 * D, R, D, Tr, st, blas, w_f32, w_f32_floats);
+        launch_proj_pair(sc.cat, entry_a, entry_b_t, sc.tmp, sc.delta, 2 * D, R, D, Tr, st, blas, w_f32, w_f32_floats, hoist_w);
         k_loop_entry_apply<<<dim3(HC, Tr), 256, 0, st>>>(a_s, sc.cat, sc.delta, sc.stats,
                                                          gs_eff[(size_t) pslot], gm_eff[(size_t) pslot],
                                                          o_s, HC, H, cfg.s_hat_rms_match, cfg.delta_rms_match, cfg.eps);
@@ -626,6 +650,14 @@ void LoopAdapterDev::launch_mixer(const float* x_in, const float* m_prev, float*
     const int pslot = std::min(std::max(pass, 1), loaded_extra_passes) - 1;
     const MixerDev& dm = mixers[(size_t) mixer_idx];
     const int slice = std::max(1, sc.max_rows);
+    const size_t n_a = (size_t) R * D, n_b = (size_t) R * D;
+    const bool hoist_w = (blas != nullptr && w_f32 != nullptr && T >= 16 && w_f32_floats >= n_a + n_b);
+    if (hoist_w) {
+        const unsigned g_a = (unsigned) std::min<size_t>(4096, ((n_a + 7) / 8 + 255) / 256);
+        const unsigned g_b = (unsigned) std::min<size_t>(4096, ((n_b + 7) / 8 + 255) / 256);
+        k_loop_bf16_to_f32<<<g_a, 256, 0, st>>>(dm.mix_a, n_a, w_f32);
+        k_loop_bf16_to_f32<<<g_b, 256, 0, st>>>(dm.mix_b_t, n_b, w_f32 + n_a);
+    }
     for (int t0 = 0; t0 < T; t0 += slice) {
         const int Tr = std::min(slice, T - t0);
         const float* x_s = x_in + (size_t) t0 * D;
@@ -634,7 +666,7 @@ void LoopAdapterDev::launch_mixer(const float* x_in, const float* m_prev, float*
         const float* bo_s = bo_f ? (bo_f + (size_t) t0 * H) : nullptr;
         const float* inj_s = inj_f ? (inj_f + (size_t) t0 * HC) : nullptr;
         k_loop_mixer_norm<<<dim3(HC, Tr), 256, 0, st>>>(m_s, dm.norm_w, sc.cat, HC, H, cfg.eps);
-        launch_proj_pair(sc.cat, dm.mix_a, dm.mix_b_t, sc.tmp, sc.delta, D, R, D, Tr, st, blas, w_f32, w_f32_floats);
+        launch_proj_pair(sc.cat, dm.mix_a, dm.mix_b_t, sc.tmp, sc.delta, D, R, D, Tr, st, blas, w_f32, w_f32_floats, hoist_w);
         k_loop_mixer_apply<<<dim3(HC, Tr), 256, 0, st>>>(x_s, sc.delta,
                                                          dm.one_plus_dkappa_eff[(size_t) pslot], dm.gamma_eff[(size_t) pslot],
                                                          o_s, HC, H, cfg.delta_rms_match, cfg.eps, bo_s, inj_s);
