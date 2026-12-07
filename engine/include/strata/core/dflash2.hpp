@@ -217,6 +217,7 @@ private:
     int N_ = 2560, L_ = 5, NH_ = 32, NKV_ = 8, HD_ = 128, I_ = 7680, window_ = 2048, group_ = 16, rank_ = 256, mask_token_ = 0;
     float theta_ = 10000.0f, eps_ = 1e-6f;
     bool qwen4_dmtp_ = false;
+    bool kv_f16_ = false;
     int rot_dim_ = 128, hc_count_ = 4, hc_lowrank_ = 256, dmtp_rank_ = 0, scored_slots_ = kDrafts;
     bool use_attn_gate_ = false, use_final_hc_mixer_ = false, zero_centered_gamma_ = false, dmtp_norm_zc_ = false;
     float clip_mlp_ = 0.0f, dmtp_eps_ = 1e-6f;

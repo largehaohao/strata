@@ -19,6 +19,7 @@ struct Bridge::Impl {
     std::vector<std::unique_ptr<Dflash2Drafter>> d;
     std::vector<float*> stage;              // per lane: the block's embeddings [kRows][N] on the card (row 0 the anchor, the rest the mask token)
     std::vector<float*> anchor;             // per lane, pinned host: anchor (+ T1 when DMTP) embedding rows
+    std::vector<int> anchor_tok;            // per lane: token id currently pre-embedded in anchor[lane][0..N-1], -1 if none
     std::vector<float> mask;                // the mask token's embedding row
     std::function<void(int, float*)> embed;
     uint8_t* head = nullptr;
@@ -89,6 +90,7 @@ bool Bridge::load(const std::string& pack, int device, int lanes, const std::vec
         }
         std::memset(ap, 0, (size_t) (2 * N) * sizeof(float));
         I.anchor.push_back(ap);
+        I.anchor_tok.push_back(-1);
     }
     if (!parent.bind_raw(fn, I.head, head_type, (int64_t) vocab.size(), vocab, err)) return false;
     for (int i = 1; i < lanes; ++i)
@@ -125,11 +127,22 @@ bool Bridge::context(int lane, const float* taps_dev, int64_t n, int64_t pos0, s
     return p_->d[(size_t) lane]->context(taps_dev, n, pos0, err);
 }
 
-bool Bridge::context_start(int lane, int n_new, int64_t pos0, std::string& err) {
+bool Bridge::context_wait(int lane, std::string& err) {
+    Impl& I = *p_;
+    if (cudaSetDevice(I.device) != cudaSuccess) { err = "dflash2: cannot select the card"; return false; }
+    return I.d[(size_t) lane]->context_wait(err);
+}
+
+bool Bridge::context_start(int lane, int n_new, int64_t pos0, std::string& err, int anchor) {
     Impl& I = *p_;
     if (cudaSetDevice(I.device) != cudaSuccess) { err = "dflash2: cannot select the card"; return false; }
     Dflash2Drafter& d = *I.d[(size_t) lane];
-    return d.context_launch_graph(d.landing(), n_new, pos0, err);
+    if (!d.context_launch_graph(d.landing(), n_new, pos0, err)) return false;
+    if (anchor >= 0 && I.anchor_tok[(size_t) lane] != anchor) {
+        I.embed(anchor, I.anchor[(size_t) lane]);
+        I.anchor_tok[(size_t) lane] = anchor;
+    }
+    return true;
 }
 
 bool Bridge::launch(int lane, int n_new, int64_t pos0, int anchor, std::string& err, const SampleSpec& ss,
@@ -139,7 +152,10 @@ bool Bridge::launch(int lane, int n_new, int64_t pos0, int anchor, std::string& 
     Dflash2Drafter& d = *I.d[(size_t) lane];
     const size_t N = (size_t) d.n_embd();
     float* a = I.anchor[(size_t) lane];
-    I.embed(anchor, a);
+    if (!(ctx_started && I.anchor_tok[(size_t) lane] == anchor)) {
+        I.embed(anchor, a);
+        I.anchor_tok[(size_t) lane] = anchor;
+    }
     const bool use_t1 = d.is_dmtp() && t1 >= 0;
     if (use_t1) I.embed(t1, a + N);
     else if (d.is_dmtp()) std::memcpy(a + N, I.mask.data(), N * sizeof(float));

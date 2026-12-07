@@ -1072,23 +1072,6 @@ void check_test_prompt() {
     std::fprintf(stderr, "sfnx: SFNX_TEST_PROMPT: every text request reads %s instead of its own tokens\n", tp);
 }
 
-float half_bits_to_float(uint16_t h) {
-    const uint32_t sign = (uint32_t) (h & 0x8000u) << 16;
-    uint32_t e = (h >> 10) & 0x1f, mant = h & 0x3ffu, bits;
-    if (e == 0) {
-        if (mant == 0) bits = sign;
-        else {   // subnormal
-            e = 127 - 15 + 1;
-            while (!(mant & 0x400u)) mant <<= 1, --e;
-            bits = sign | (e << 23) | ((mant & 0x3ffu) << 13);
-        }
-    } else if (e == 31) bits = sign | 0x7f800000u | (mant << 13);
-    else bits = sign | ((e + 127 - 15) << 23) | (mant << 13);
-    float f;
-    std::memcpy(&f, &bits, 4);
-    return f;
-}
-
 // DFlash2 (src/df2_bridge.hpp): the pack, the draft vocabulary's rows of output.weight and the embedding of a token (the model's Q8_0 rows, dequantized as
 // Engine::embed_token does) handed to the bridge, which puts them on the first card
 void load_dflash2(fnx::df2::Bridge& br, const fnx::Model& m, const Args& a) {
@@ -1129,12 +1112,7 @@ void load_dflash2(fnx::df2::Bridge& br, const fnx::Model& m, const Args& a) {
     auto embed = [te, &m](int tok, float* o) {
         if (tok < 0 || tok >= m.vocab) throw std::runtime_error("dflash2: embedding of token " + std::to_string(tok));
         const uint8_t* row = te->data + (size_t) tok * te->row_bytes();
-        for (int b = 0; b < fnx::N / 32; ++b) {
-            uint16_t dh;
-            std::memcpy(&dh, row + b * 34, 2);
-            const float d = half_bits_to_float(dh);
-            for (int j = 0; j < 32; ++j) o[b * 32 + j] = d * (float) (int8_t) row[b * 34 + 2 + j];
-        }
+        fnx::conv::dequantize(te->type, row, (size_t) fnx::N, o);
     };
     std::string err;
     if (!br.load(a.draft_model, m.cards[0].dev, a.batch, vocab, rows.data(), rb, head_type, embed, err)) throw std::runtime_error(err);

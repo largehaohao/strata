@@ -761,8 +761,14 @@ Finish Session::generate(int max_new, const Sampling& s, const std::function<voi
             const int ds = (mtp_tail > 0 && !sample && used > mtp_tail) ? std::min(used - mtp_tail, mtp_kv_filled) : 0;
             const int dt = used - ds;
             mtp_kv_filled = 0;
+            if (!speculate) {
+                e_.draft_catch_up(dt, ds, std::vector<int>(o.begin() + ds, o.begin() + used), p + ds);
+                e_.df2_defer(Engine::Df2Req{lane_, 0, used, p, x});
+                drafts.clear(), qs.clear();
+                continue;
+            }
             static const bool lookup_first = env_flag("FNX_LOOKUP_BEFORE_DRAFT");
-            if (speculate && (!penalize || lookup_pen) && ((lookup_first && !sample) || lookup_before_min > 0)) {
+            if ((!penalize || lookup_pen) && ((lookup_first && !sample) || lookup_before_min > 0)) {
                 std::vector<int> lk = lookup(-1);
                 const bool accept_lk = (lookup_first && !sample) ? !lk.empty() : ((int) lk.size() >= lookup_before_min);
                 if (accept_lk) {
@@ -777,15 +783,10 @@ Finish Session::generate(int max_new, const Sampling& s, const std::function<voi
                     continue;
                 }
             }
-            const bool ctx_started = dmtp_overlap && e_.df2_context_start(lane_, 0, used, p);
+            const bool ctx_started = dmtp_overlap && e_.df2_context_start(lane_, 0, used, p, x);
             const auto* draft_pen = pen_drafts ? &window->row : nullptr;
             Dist q1;
             const int d1 = draft_one(dt, true, ds, std::vector<int>(o.begin() + ds, o.begin() + used), p + ds, draft_pen, q1);
-            if (!speculate) {
-                if (!ctx_started) e_.df2_defer(Engine::Df2Req{lane_, 0, used, p, x});
-                drafts.clear(), qs.clear();
-                continue;
-            }
             drafts = lookup(d1);
             if (!drafts.empty()) {
                 if (!ctx_started) e_.df2_defer(Engine::Df2Req{lane_, 0, used, p, x});

@@ -99,13 +99,15 @@ void df2_kv_ring(const float* kin, const float* vin, const float* gk, const int3
 /// HD=256 Q/K RMS norm + partial RoPE (rot_dim <= 256, neox rotate_half on dims 0..rot_dim-1; dims rot_dim..255 pass through).
 void df2_norm_rope_qk_hd256(const float* q, const float* k, const float* gq, const float* gk, const float* table, int rot_dim, float* qo, float* ko,
                             int rows, int q_heads, int k_heads, float eps, void* stream);
-/// HD=256 context K (norm + partial RoPE) and V write into head-major rings [heads][slots][256].
+/// True when HD=256 DMTP KV rings should be stored in FP16 (gfx11 WMMA active, STRATA_DF2_KV_F16 != 0).
+bool df2_hd256_kv_f16_enabled();
+/// HD=256 context K (norm + partial RoPE) and V write into head-major rings [heads][slots][256] (FP16 when kv_f16 is true).
 void df2_kv_ring_hd256(const float* kin, const float* vin, const float* gk, const int32_t* pos, const float* table, int rot_dim, float* kring, float* vring,
-                       int slots, int rows, int heads, float eps, void* stream, int64_t* tag = nullptr, const int32_t* epoch = nullptr);
+                       int slots, int rows, int heads, float eps, void* stream, int64_t* tag = nullptr, const int32_t* epoch = nullptr, bool kv_f16 = false);
 /// HD=256 attention for NKV=2, NH=16 (GQA=8), kRows=8 with optional elementwise output gate sigmoid(gate[row][4096]) fused into planar quantization.
 void df2_attention_hd256(const float* q, const float* kring, const float* vring, const float* kblk, const float* vblk, const float* gate,
                          const int32_t* anchor_pos, int ring_slots, int window, bool full_attn, float* part, void* xq, float* xd, void* stream,
-                         const int64_t* tag = nullptr, const int32_t* epoch = nullptr);
+                         const int64_t* tag = nullptr, const int32_t* epoch = nullptr, bool kv_f16 = false);
 /// Replicate single-stream embeddings h[rows][N] across hc streams into R[rows][hc][N].
 void df2_hc_expand(const float* h, float* R, int rows, int N, int hc, void* stream);
 /// Per-branch RMSNorm of R[rows][hc][N] with hc_norm[hc*N] -> xn[rows][hc*N], planar quantize xn -> xq/xd, and optionally compute per-branch partial dot products inj_out[rows][hc][hc] for w_inj[hc][hc*N] (summed in df2_conv_hc_write).

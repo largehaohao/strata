@@ -2035,7 +2035,8 @@ void Engine::prefill_pass(const std::vector<PfChunk>& chunks, bool staging, bool
     for (const PfChunk& ck : chunks)
         if ((int) ck.tokens.size() < 512 || (pf_[0]->hcs_mode == 1 && (!pf_[0]->down_lt || (int) ck.tokens.size() != 4096))) hs = false;
 #if FNX_DF2
-    const bool df2_need_final_tap = df2_ && df2_tap_block_ && (size_t) NL < df2_slot_.size() && df2_slot_[(size_t) NL] >= 0;
+    const bool df2_need_final_tap = df2_ && df2_tap_block_ && (size_t) NL < df2_slot_.size() &&
+                                    df2_slot_[(size_t) NL] >= 0 && (pos_ + rows > df2_seg_end_ - df2::kRing);
 #else
     const bool df2_need_final_tap = false;
 #endif

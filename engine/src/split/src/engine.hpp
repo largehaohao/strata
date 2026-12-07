@@ -152,7 +152,7 @@ public:
         float cand_scores[df2::kDrafts * 16] = {};
     };
     // start DFlash2's context update graph asynchronously before running MTP T1 (returns false if deferred rows or used > kRows)
-    bool df2_context_start(int lane, int row0, int used, int pos0);
+    bool df2_context_start(int lane, int row0, int used, int pos0, int anchor = -1);
     // one round for each lane in turn (launched together, finished together). Throws on a failure of the drafter
     void df2_draft(std::vector<Df2Req>& reqs);
     // the kept rows' taps (as df2_draft takes them) put by without a drafter round: they wait in the lane's host ring and the next round replays them
@@ -418,6 +418,9 @@ private:
     bool df2_tap_block_ = false;     // --draft-tap block-input: read next layer's pre-attention `mixed` instead of FFN completed output
     std::vector<int> df2_slot_;      // layer -> tap slot, -1 none
     float* df2_tapw_ = nullptr;      // the drafter's card: [MAXT][kTaps][N], the last window's taps
+    void* df2_tap_ev_ = nullptr;     // card 0 cudaEvent_t: set after df2_context_start finishes copying df2_tapw_ -> landing
+    bool df2_tap_ev_pending_ = false;
+    int df2_tap_ev_lane_ = -1;
     struct Df2Lane {
         float* ring = nullptr;       // pinned host (mapped): [kRing][kTaps][N], position % kRing
         long lo = 0, hi = 0;         // the positions the ring holds (a contiguous run)

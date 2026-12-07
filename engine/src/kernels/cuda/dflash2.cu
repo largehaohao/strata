@@ -1859,6 +1859,7 @@ __global__ void norm_rope_qk_hd256_kernel(const float* __restrict__ q, const flo
     out[((size_t) r * heads + h) * HD256 + d] = res;
 }
 
+template <bool KV_F16>
 __global__ void kv_ring_hd256_kernel(const float* __restrict__ kin, const float* __restrict__ vin, const float* __restrict__ gk, const int32_t* __restrict__ pos,
                                      const float* __restrict__ table, int rot_dim, float* __restrict__ kring, float* __restrict__ vring, int slots, int heads,
                                      float eps, int64_t* __restrict__ tag, const int32_t* __restrict__ epoch_ptr) {
@@ -1885,8 +1886,14 @@ __global__ void kv_ring_hd256_kernel(const float* __restrict__ kin, const float*
     }
     const int slot = (int) (pos[r] % slots);
     const size_t at = ((size_t) h * slots + slot) * HD256 + d;
-    kring[at] = res;
-    vring[at] = vin[((size_t) r * heads + h) * HD256 + d];
+    const float vv = vin[((size_t) r * heads + h) * HD256 + d];
+    if constexpr (KV_F16) {
+        reinterpret_cast<__half*>(kring)[at] = __float2half(res);
+        reinterpret_cast<__half*>(vring)[at] = __float2half(vv);
+    } else {
+        kring[at] = res;
+        vring[at] = vv;
+    }
     if (tag != nullptr && h == 0 && d == 0) tag[slot] = ((int64_t) *epoch_ptr << 32) | (int64_t) pos[r];
 }
 
@@ -2031,6 +2038,7 @@ constexpr int AS256_H = 264;   // 256 + 8 pad (16-byte aligned FP16 Q/K stride)
 constexpr int VS256_H = 40;    // 32 + 8 pad (16-byte aligned FP16 V^T stride)
 constexpr int PS256_H = 40;    // 32 + 8 pad (16-byte aligned FP16 P stride)
 
+template <bool KV_F16>
 __global__ void __launch_bounds__(128) attn_part_hd256_wmma_gfx11_kernel(
     const float* __restrict__ q, const float* __restrict__ kring, const float* __restrict__ vring,
     const float* __restrict__ kblk, const float* __restrict__ vblk,
@@ -2095,11 +2103,21 @@ __global__ void __launch_bounds__(128) attn_part_hd256_wmma_gfx11_kernel(
 #pragma unroll
         for (int u = 0; u < 16; ++u) {
             const int i = tid + u * 128, t = i / (HD256 / 4), d4 = i % (HD256 / 4), k = k0 + t;
-            float4 v = make_float4(0.f, 0.f, 0.f, 0.f);
-            if (k < nctx) v = *reinterpret_cast<const float4*>(kring + ((size_t) kvh * ring_slots + (lo + k) % ring_slots) * HD256 + d4 * 4);
-            else if (k < nkeys) v = *reinterpret_cast<const float4*>(kblk + ((size_t) (k - nctx) * NKV2 + kvh) * HD256 + d4 * 4);
-            _Float16 h4[4] = {(_Float16) v.x, (_Float16) v.y, (_Float16) v.z, (_Float16) v.w};
-            *reinterpret_cast<uint2*>(&KV.Ks[t * AS256_H + d4 * 4]) = *reinterpret_cast<const uint2*>(h4);
+            uint2 pk = make_uint2(0u, 0u);
+            if (k < nctx) {
+                if constexpr (KV_F16) {
+                    pk = *reinterpret_cast<const uint2*>(reinterpret_cast<const _Float16*>(kring) + ((size_t) kvh * ring_slots + (lo + k) % ring_slots) * HD256 + d4 * 4);
+                } else {
+                    const float4 v = *reinterpret_cast<const float4*>(kring + ((size_t) kvh * ring_slots + (lo + k) % ring_slots) * HD256 + d4 * 4);
+                    _Float16 h4[4] = {(_Float16) v.x, (_Float16) v.y, (_Float16) v.z, (_Float16) v.w};
+                    pk = *reinterpret_cast<const uint2*>(h4);
+                }
+            } else if (k < nkeys) {
+                const float4 v = *reinterpret_cast<const float4*>(kblk + ((size_t) (k - nctx) * NKV2 + kvh) * HD256 + d4 * 4);
+                _Float16 h4[4] = {(_Float16) v.x, (_Float16) v.y, (_Float16) v.z, (_Float16) v.w};
+                pk = *reinterpret_cast<const uint2*>(h4);
+            }
+            *reinterpret_cast<uint2*>(&KV.Ks[t * AS256_H + d4 * 4]) = pk;
         }
         if (tid < 32) {
             const int k = k0 + tid;
@@ -2163,13 +2181,23 @@ __global__ void __launch_bounds__(128) attn_part_hd256_wmma_gfx11_kernel(
 #pragma unroll
         for (int u = 0; u < 16; ++u) {
             const int i = tid + u * 128, t = i / (HD256 / 4), d4 = i % (HD256 / 4), kv_idx = k0 + t;
-            float4 v = make_float4(0.f, 0.f, 0.f, 0.f);
-            if (kv_idx < nctx) v = *reinterpret_cast<const float4*>(vring + ((size_t) kvh * ring_slots + (lo + kv_idx) % ring_slots) * HD256 + d4 * 4);
-            else if (kv_idx < nkeys) v = *reinterpret_cast<const float4*>(vblk + ((size_t) (kv_idx - nctx) * NKV2 + kvh) * HD256 + d4 * 4);
-            KV.Vt[(d4 * 4 + 0) * VS256_H + t] = (_Float16) v.x;
-            KV.Vt[(d4 * 4 + 1) * VS256_H + t] = (_Float16) v.y;
-            KV.Vt[(d4 * 4 + 2) * VS256_H + t] = (_Float16) v.z;
-            KV.Vt[(d4 * 4 + 3) * VS256_H + t] = (_Float16) v.w;
+            _Float16 h4[4] = {(_Float16) 0.f, (_Float16) 0.f, (_Float16) 0.f, (_Float16) 0.f};
+            if (kv_idx < nctx) {
+                if constexpr (KV_F16) {
+                    const uint2 pk = *reinterpret_cast<const uint2*>(reinterpret_cast<const _Float16*>(vring) + ((size_t) kvh * ring_slots + (lo + kv_idx) % ring_slots) * HD256 + d4 * 4);
+                    *reinterpret_cast<uint2*>(h4) = pk;
+                } else {
+                    const float4 v = *reinterpret_cast<const float4*>(vring + ((size_t) kvh * ring_slots + (lo + kv_idx) % ring_slots) * HD256 + d4 * 4);
+                    h4[0] = (_Float16) v.x; h4[1] = (_Float16) v.y; h4[2] = (_Float16) v.z; h4[3] = (_Float16) v.w;
+                }
+            } else if (kv_idx < nkeys) {
+                const float4 v = *reinterpret_cast<const float4*>(vblk + ((size_t) (kv_idx - nctx) * NKV2 + kvh) * HD256 + d4 * 4);
+                h4[0] = (_Float16) v.x; h4[1] = (_Float16) v.y; h4[2] = (_Float16) v.z; h4[3] = (_Float16) v.w;
+            }
+            KV.Vt[(d4 * 4 + 0) * VS256_H + t] = h4[0];
+            KV.Vt[(d4 * 4 + 1) * VS256_H + t] = h4[1];
+            KV.Vt[(d4 * 4 + 2) * VS256_H + t] = h4[2];
+            KV.Vt[(d4 * 4 + 3) * VS256_H + t] = h4[3];
         }
         __syncthreads();
 
@@ -2321,12 +2349,22 @@ __global__ void __launch_bounds__(256) hc_up_mix_kernel(
     const float* __restrict__ xn, float* __restrict__ mixed, int rows, int N, int hc,
     int8_t* __restrict__ xq_out, float* __restrict__ xd_out) {
     __shared__ __align__(16) int4 s_xq[8][16];
+    __shared__ int s_xsum[8][16];
     __shared__ float s_xd[8][8];
     __shared__ float s_mix[8][32];
     const int tid = threadIdx.x;
     const int4* xqv = reinterpret_cast<const int4*>(xq_in);
-    for (int idx = tid; idx < rows * 16; idx += 256)
-        s_xq[idx >> 4][idx & 15] = xqv[idx];
+    for (int idx = tid; idx < rows * 16; idx += 256) {
+        const int4 x = xqv[idx];
+        s_xq[idx >> 4][idx & 15] = x;
+        if constexpr (Q4) {
+            int xs = STRATA_DP4A(0x01010101, x.x, 0);
+            xs = STRATA_DP4A(0x01010101, x.y, xs);
+            xs = STRATA_DP4A(0x01010101, x.z, xs);
+            xs = STRATA_DP4A(0x01010101, x.w, xs);
+            s_xsum[idx >> 4][idx & 15] = xs;
+        }
+    }
     for (int idx = tid; idx < rows * 8; idx += 256)
         s_xd[idx >> 3][idx & 7] = xd_in[idx];
     __syncthreads();
@@ -2359,11 +2397,7 @@ __global__ void __launch_bounds__(256) hc_up_mix_kernel(
                 isum = STRATA_DP4A(w.w, x.w, isum);
                 float acc;
                 if constexpr (Q4) {
-                    int xsum = STRATA_DP4A(0x01010101, x.x, 0);
-                    xsum = STRATA_DP4A(0x01010101, x.y, xsum);
-                    xsum = STRATA_DP4A(0x01010101, x.z, xsum);
-                    xsum = STRATA_DP4A(0x01010101, x.w, xsum);
-                    acc = dw * xs * (float) (isum - 8 * xsum);
+                    acc = dw * xs * (float) (isum - 8 * s_xsum[r][l16]);
                 } else {
                     acc = dw * xs * (float) isum;
                 }
@@ -2391,9 +2425,17 @@ __global__ void __launch_bounds__(256) hc_up_mix_kernel(
 
 __global__ void conv_hc_write_kernel(const float* __restrict__ x, const float* __restrict__ dyn, int dyn_stride, const float* __restrict__ base,
                                      const float* __restrict__ inj, float* __restrict__ R, int rows, int H, int group, int hc, float clip) {
-    const int i = blockIdx.x * blockDim.x + threadIdx.x;
-    if (i >= rows * H) return;
-    const int b = i / H, col = i % H;
+    (void) rows;
+    __shared__ float s_g[4];
+    const int b = blockIdx.y;
+    const int col = blockIdx.x * blockDim.x + threadIdx.x;
+    if (threadIdx.x < hc) {
+        float inj_val = 0.0f;
+        for (int s = 0; s < hc; ++s) inj_val += inj[((size_t) b * hc + s) * hc + threadIdx.x];
+        s_g[threadIdx.x] = 2.0f / (1.0f + __expf(-inj_val / (float) hc));
+    }
+    __syncthreads();
+    if (col >= H) return;
     const int groups = H / group;
     float acc = 0.0f;
 #pragma unroll
@@ -2404,11 +2446,8 @@ __global__ void conv_hc_write_kernel(const float* __restrict__ x, const float* _
     }
     if (clip > 0.0f) acc = fminf(fmaxf(acc, -clip), clip);
     for (int c = 0; c < hc; ++c) {
-        float inj_val = 0.0f;
-        for (int s = 0; s < hc; ++s) inj_val += inj[((size_t) b * hc + s) * hc + c];
-        const float g = 2.0f / (1.0f + __expf(-inj_val / (float) hc));
         const size_t idx = ((size_t) b * hc + c) * H + col;
-        R[idx] = fmaf(acc, g, R[idx]);
+        R[idx] = fmaf(acc, s_g[c], R[idx]);
     }
 }
 
@@ -2782,23 +2821,44 @@ void df2_norm_rope_qk_hd256(const float* q, const float* k, const float* gq, con
     check("norm_rope_qk_hd256");
 }
 
+bool df2_hd256_kv_f16_enabled() {
+#if defined(__HIP_PLATFORM_AMD__)
+    static const int env = [] {
+        const char* v = std::getenv("STRATA_DF2_KV_F16");
+        if (v == nullptr || v[0] == '\0') return -1;
+        return v[0] != '0' ? 1 : 0;
+    }();
+    if (env == 0) return false;
+    return df2_attn_wmma_enabled();
+#else
+    return false;
+#endif
+}
+
 void df2_kv_ring_hd256(const float* kin, const float* vin, const float* gk, const int32_t* pos, const float* table, int rot_dim, float* kring, float* vring,
-                       int slots, int rows, int heads, float eps, void* stream, int64_t* tag, const int32_t* epoch) {
-    kv_ring_hd256_kernel<<<dim3(rows, heads), 256, 0, (cudaStream_t) stream>>>(kin, vin, gk, pos, table, rot_dim, kring, vring, slots, heads, eps, tag, epoch);
+                       int slots, int rows, int heads, float eps, void* stream, int64_t* tag, const int32_t* epoch, bool kv_f16) {
+    if (kv_f16) kv_ring_hd256_kernel<true><<<dim3(rows, heads), 256, 0, (cudaStream_t) stream>>>(kin, vin, gk, pos, table, rot_dim, kring, vring, slots, heads, eps, tag, epoch);
+    else kv_ring_hd256_kernel<false><<<dim3(rows, heads), 256, 0, (cudaStream_t) stream>>>(kin, vin, gk, pos, table, rot_dim, kring, vring, slots, heads, eps, tag, epoch);
     check("kv_ring_hd256");
 }
 
 void df2_attention_hd256(const float* q, const float* kring, const float* vring, const float* kblk, const float* vblk, const float* gate,
                          const int32_t* anchor_pos, int ring_slots, int window, bool full_attn, float* part, void* xq, float* xd, void* stream,
-                         const int64_t* tag, const int32_t* epoch) {
+                         const int64_t* tag, const int32_t* epoch, bool kv_f16) {
 #if defined(__HIP_PLATFORM_AMD__)
     if (df2_attn_wmma_enabled()) {
-        attn_part_hd256_wmma_gfx11_kernel<<<dim3(8, kDf2MaxChunks), 128, 0, (cudaStream_t) stream>>>(
-            q, kring, vring, kblk, vblk, anchor_pos, ring_slots, window, full_attn ? 1 : 0, part, tag, epoch);
+        if (kv_f16) {
+            attn_part_hd256_wmma_gfx11_kernel<true><<<dim3(8, kDf2MaxChunks), 128, 0, (cudaStream_t) stream>>>(
+                q, kring, vring, kblk, vblk, anchor_pos, ring_slots, window, full_attn ? 1 : 0, part, tag, epoch);
+        } else {
+            attn_part_hd256_wmma_gfx11_kernel<false><<<dim3(8, kDf2MaxChunks), 128, 0, (cudaStream_t) stream>>>(
+                q, kring, vring, kblk, vblk, anchor_pos, ring_slots, window, full_attn ? 1 : 0, part, tag, epoch);
+        }
         check("attn_part_hd256_wmma_gfx11");
     } else
 #endif
     {
+        if (kv_f16) throw std::invalid_argument("df2_attention_hd256: kv_f16 requires gfx11 WMMA");
         attn_part_hd256_kernel<<<dim3(8, kDf2MaxChunks), 256, 0, (cudaStream_t) stream>>>(
             q, kring, vring, kblk, vblk, anchor_pos, ring_slots, window, full_attn ? 1 : 0, part, tag, epoch);
         check("attn_part_hd256");
@@ -2846,8 +2906,8 @@ void df2_hc_up_mix(const void* w_up, bool q4, const void* xq_in, const float* xd
 
 void df2_conv_hc_write(const float* x, const float* dyn, int dyn_stride, const float* base, const float* inj, float* R, int rows, int H, int group,
                        int hc, float clip, void* stream) {
-    const int n = rows * H;
-    conv_hc_write_kernel<<<(n + 255) / 256, 256, 0, (cudaStream_t) stream>>>(x, dyn, dyn_stride, base, inj, R, rows, H, group, hc, clip);
+    if (hc < 1 || hc > 4) throw std::invalid_argument("df2_conv_hc_write: unsupported hc");
+    conv_hc_write_kernel<<<dim3((unsigned) ((H + 255) / 256), (unsigned) rows), 256, 0, (cudaStream_t) stream>>>(x, dyn, dyn_stride, base, inj, R, rows, H, group, hc, clip);
     check("conv_hc_write");
 }
 

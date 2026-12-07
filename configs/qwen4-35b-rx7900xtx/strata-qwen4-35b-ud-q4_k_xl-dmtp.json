@@ -134,6 +134,7 @@
     "FNX_DMTP_SKIP_T1_CONF": "0.35",
     "FNX_DMTP_ROUND_EXTRA_MS": "0.8",
     "STRATA_DFLASH_WMMA": "1",
+    "STRATA_DF2_KV_F16": "1",
     "STRATA_DF2_HC_FUSED": "0"
   }
 }

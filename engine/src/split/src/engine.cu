@@ -1765,6 +1765,11 @@ void Engine::df2_attach(df2::Bridge& br, bool tap_block_input) {
     }
     ck(cudaSetDevice(cb_[0]->dev), "set");
     df2_tapw_ = dalloc<float>((size_t) MAXT * df2::kTaps * df2::kNEmbd);
+    cudaEvent_t ev = nullptr;
+    ck(cudaEventCreateWithFlags(&ev, cudaEventDisableTiming), "df2 tap event");
+    df2_tap_ev_ = ev;
+    df2_tap_ev_pending_ = false;
+    df2_tap_ev_lane_ = -1;
     df2_lane_.assign((size_t) br.lanes(), Df2Lane{});
     df2_ = &br;
 }

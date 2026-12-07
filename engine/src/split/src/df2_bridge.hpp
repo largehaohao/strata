@@ -59,8 +59,10 @@ public:
         int top_k = 0;
         float u[kDrafts] = {};
     };
-    // start only the context update graph asynchronously on lane's stream
-    bool context_start(int lane, int n_new, int64_t pos0, std::string& err);
+    // wait for any prior async context update on lane's stream before writing new landing taps
+    bool context_wait(int lane, std::string& err);
+    // start only the context update graph asynchronously on lane's stream (and pre-embed anchor on host when >= 0)
+    bool context_start(int lane, int n_new, int64_t pos0, std::string& err, int anchor = -1);
     // one round: rows 0..n_new-1 of landing(lane) are the committed rows at pos0 ..., anchor the last committed token (at pos0 + n_new)
     bool launch(int lane, int n_new, int64_t pos0, int anchor, std::string& err, const SampleSpec& ss,
                 int t1 = -1, const float* h_mtp_dev = nullptr, bool ctx_started = false);

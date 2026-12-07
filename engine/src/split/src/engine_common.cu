@@ -568,6 +568,11 @@ void Engine::vp_collect() {
 // destructor must not throw, and the process may be on its way out)
 Engine::~Engine() {
     vp_destroy();
+    if (df2_tap_ev_ && !cb_.empty()) {
+        cudaSetDevice(cb_[0]->dev);
+        cudaEventDestroy((cudaEvent_t) df2_tap_ev_);
+        df2_tap_ev_ = nullptr;
+    }
     for (CardBuf* b : cb_) {
         cudaSetDevice(b->dev);
         cudaDeviceSynchronize();
@@ -1060,6 +1065,11 @@ void Engine::prefill_via_decode(const std::vector<int>& tokens, int after) {
         }
         on_cards([&](int c) {
             CardBuf& b = *cb_[c];
+            if (c == 0 && df2_tap_ev_pending_ && df2_tap_ev_) {
+                ck(cudaStreamWaitEvent(b.st, (cudaEvent_t) df2_tap_ev_, 0), "df2 tap wait");
+                df2_tap_ev_pending_ = false;
+                df2_tap_ev_lane_ = -1;
+            }
             rows_upload(b, T);
             ck(cudaMemcpyAsync(b.ctl, h_.ctl, 2 * sizeof(int), cudaMemcpyHostToDevice, b.st), "ctl");
             ck(cudaGraphLaunch(b.win_prefill_graphs[T].exec, b.st), "graph launch");
@@ -1137,7 +1147,12 @@ std::vector<int> Engine::verify_impl(const std::vector<int>& tokens, int samplin
     const bool idle_events = skip_idle_events();
     const bool vp = verify_prof_ != nullptr && !dump;
     const bool graph_sample_topk = sample_graph_topk && sampling && sampling_stride == 0 && !shared_sample_graph && !dump && !vp;
-    auto upload = [&](int, CardBuf& b, const CardW&) {
+    auto upload = [&](int c, CardBuf& b, const CardW&) {
+        if (c == 0 && df2_tap_ev_pending_ && df2_tap_ev_) {
+            ck(cudaStreamWaitEvent(b.st, (cudaEvent_t) df2_tap_ev_, 0), "df2 tap wait");
+            df2_tap_ev_pending_ = false;
+            df2_tap_ev_lane_ = -1;
+        }
         if (!idle_events) ck(cudaEventRecord(b.ev0, b.st), "event");
         rows_upload(b, T);
         ck(cudaMemcpyAsync(b.ctl, h_.ctl, 2 * sizeof(int), cudaMemcpyHostToDevice, b.st), "ctl");
@@ -1275,7 +1290,12 @@ std::vector<int> Engine::step(const std::vector<int>& lanes, const std::vector<i
             f(c, *cb_[c], m_.cards[c]);
         }
     };
-    each([&](int, CardBuf& b, const CardW&) {
+    each([&](int c, CardBuf& b, const CardW&) {
+        if (c == 0 && df2_tap_ev_pending_ && df2_tap_ev_) {
+            ck(cudaStreamWaitEvent(b.st, (cudaEvent_t) df2_tap_ev_, 0), "df2 tap wait");
+            df2_tap_ev_pending_ = false;
+            df2_tap_ev_lane_ = -1;
+        }
         ck(cudaEventRecord(b.ev0, b.st), "event");
         rows_upload(b, T);
         ck(cudaMemcpyAsync(b.ctl, h_.ctl, 2 * sizeof(int), cudaMemcpyHostToDevice, b.st), "ctl");
@@ -1468,7 +1488,12 @@ std::vector<int> Engine::verify_rows(const std::vector<int>& lanes, const std::v
             f(c, *cb_[c], m_.cards[c]);
         }
     };
-    each([&](int, CardBuf& b, const CardW&) {
+    each([&](int c, CardBuf& b, const CardW&) {
+        if (c == 0 && df2_tap_ev_pending_ && df2_tap_ev_) {
+            ck(cudaStreamWaitEvent(b.st, (cudaEvent_t) df2_tap_ev_, 0), "df2 tap wait");
+            df2_tap_ev_pending_ = false;
+            df2_tap_ev_lane_ = -1;
+        }
         ck(cudaEventRecord(b.ev0, b.st), "event");
         rows_upload(b, T);
         ck(cudaMemcpyAsync(b.ctl, h_.ctl, 2 * sizeof(int), cudaMemcpyHostToDevice, b.st), "ctl");
@@ -2086,6 +2111,10 @@ void Engine::df2_forget(int lane) {
     static const bool trace = env_flag("FNX_DF2_TRACE");
     if (trace) std::fprintf(stderr, "df2: lane %d forgotten (drafter ring_hi %ld, host ring [%ld, %ld))\n", lane, (long) df2_->ring_hi(lane), df2_lane_[(size_t) lane].lo, df2_lane_[(size_t) lane].hi);
     df2_->reset(lane);
+    if (df2_tap_ev_lane_ == lane) {
+        df2_tap_ev_pending_ = false;
+        df2_tap_ev_lane_ = -1;
+    }
     df2_lane_[(size_t) lane].lo = df2_lane_[(size_t) lane].hi = 0;
 }
 
@@ -2148,17 +2177,24 @@ void Engine::df2_defer(const Df2Req& r) {
     else L.lo = r.pos0, L.hi = e;
 }
 
-bool Engine::df2_context_start(int lane, int row0, int used, int pos0) {
+bool Engine::df2_context_start(int lane, int row0, int used, int pos0, int anchor) {
     if (!df2_ || used < 1 || used > df2::kRows || row0 < 0 || row0 + used > MAXT) return false;
     df2::Bridge& B = *df2_;
     if (lane < 0 || lane >= B.lanes()) return false;
     if ((long) B.ring_hi(lane) != pos0) return false;   // drafter ring needs catch-up first: let df2_draft handle it
     ck(cudaSetDevice(cb_[0]->dev), "set");
+    std::string err;
+    if (!B.context_wait(lane, err)) throw std::runtime_error("dflash2: " + err);
     constexpr size_t rowf = (size_t) df2::kTaps * df2::kNEmbd;
     const float* src = df2_tapw_ + (size_t) row0 * rowf;
-    ck(cudaMemcpyAsync(B.landing(lane), src, (size_t) used * rowf * 4, cudaMemcpyDeviceToDevice, (cudaStream_t) B.stream(lane)), "df2 ctx taps");
-    std::string err;
-    if (!B.context_start(lane, used, pos0, err)) throw std::runtime_error("dflash2: " + err);
+    cudaStream_t dst_st = (cudaStream_t) B.stream(lane);
+    ck(cudaMemcpyAsync(B.landing(lane), src, (size_t) used * rowf * 4, cudaMemcpyDeviceToDevice, dst_st), "df2 ctx taps");
+    if (df2_tap_ev_) {
+        ck(cudaEventRecord((cudaEvent_t) df2_tap_ev_, dst_st), "df2 tap event record");
+        df2_tap_ev_pending_ = true;
+        df2_tap_ev_lane_ = lane;
+    }
+    if (!B.context_start(lane, used, pos0, err, anchor)) throw std::runtime_error("dflash2: " + err);
     return true;
 }
 
@@ -2198,9 +2234,14 @@ void Engine::df2_draft(std::vector<Df2Req>& reqs) {
         r.n_tokens = B.scored_slots();
         if (!B.launch(r.lane, n, p0, r.anchor, err, ss, r.t1, hmtp, r.ctx_started)) throw std::runtime_error("dflash2: " + err);
     }
-    for (Df2Req& r : reqs)
+    for (Df2Req& r : reqs) {
         if (!B.finish(r.lane, r.tokens, r.probs, err, r.sample ? r.cand_tokens : nullptr, r.sample ? r.cand_scores : nullptr))
             throw std::runtime_error("dflash2: " + err);
+        if (r.ctx_started && df2_tap_ev_lane_ == r.lane) {
+            df2_tap_ev_pending_ = false;
+            df2_tap_ev_lane_ = -1;
+        }
+    }
     last_df2_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
     static const bool trace = env_flag("FNX_DF2_TRACE");
     if (trace) {   // the mean wall time of a call by the number of lanes in it, every 400 calls
@@ -2221,7 +2262,7 @@ void Engine::df2_forget(int) {}
 bool Engine::df2_is_dmtp() const { return false; }
 Engine::Df2Info Engine::df2_info(int) const { return {}; }
 void Engine::df2_catch_up(int, int) {}
-bool Engine::df2_context_start(int, int, int, int) { return false; }
+bool Engine::df2_context_start(int, int, int, int, int) { return false; }
 void Engine::df2_draft(std::vector<Df2Req>&) { throw std::runtime_error("this engine was built without DFlash2"); }
 void Engine::df2_defer(const Df2Req&) {}
 #endif
