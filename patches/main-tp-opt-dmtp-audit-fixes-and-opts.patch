@@ -1,0 +1,306 @@
+diff --git a/configs/pi-decode-rx7900xtx/ud-iq2_xs-dmtp.env b/configs/pi-decode-rx7900xtx/ud-iq2_xs-dmtp.env
+index 0d55dc6..c8508dd 100644
+--- a/configs/pi-decode-rx7900xtx/ud-iq2_xs-dmtp.env
++++ b/configs/pi-decode-rx7900xtx/ud-iq2_xs-dmtp.env
+@@ -31,8 +31,17 @@ export FNX_HC_ROW_GROUP=80
+ export FNX_MTP_EXPERTS=q4_0
+ export FNX_MTP_HEAD_Q4=1
+ export FNX_MTP_HEAD_MODE=3
++export FNX_MTP_SAMPLE_HEAD=1
+ export FNX_MTP_LAST_HEAD=1
++export FNX_VERIFY_SAMPLE=1
++export FNX_DRAFT_SAMPLE_IO=2
++export FNX_TOPK_EXACT_FAST=2
++export FNX_TOPK_PARTS=32
+ export FNX_SAMPLE_GRAPH_TOPK=1
++export FNX_LOOKUP_INDEX=1
++export FNX_SH_FUSE_IQ=1
++export FNX_SKIP_IDLE_EVENTS=1
++export FNX_DECODE_TIMING=0
+ export FNX_PACKED_Q2_DOWN=1
+ export FNX_IQ_REUSE=1
+ export FNX_IQ_GROUP=16
+diff --git a/engine/src/core/dflash2.cpp b/engine/src/core/dflash2.cpp
+index 4da163a..017bbd8 100644
+--- a/engine/src/core/dflash2.cpp
++++ b/engine/src/core/dflash2.cpp
+@@ -679,7 +679,8 @@ bool Dflash2Drafter::capture(int n, const float* taps, std::string& err) {
+ bool Dflash2Drafter::capture_ctx(int n, const float* taps, std::string& err) {
+     if (exec_ctx_[n]) return true;
+     if (cudaStreamBeginCapture(cs_, cudaStreamCaptureModeThreadLocal) != cudaSuccess) { err = "dflash2: begin capture ctx"; return false; }
+-    kernels::copy_i32_from_mapped(d_meta_, m_meta_, 20, cs_);
++    kernels::copy_i32_from_mapped(d_meta_, m_meta_, 8, cs_);
++    kernels::copy_i32_from_mapped(d_meta_ + 18, m_meta_ + 18, 1, cs_);
+     kernels::df2_rope_table_inv(d_meta_, n, rope_inv_, rt_ctx_, cs_);
+     fork_ = false;
+     bool ok = record_context(taps, n, cs_, err, false);
+@@ -1255,7 +1256,8 @@ bool Dflash2Drafter::context_launch_graph(const float* taps, int n_new, int64_t
+     std::atomic_thread_fence(std::memory_order_seq_cst);
+     log_stage(pos0, n_new);
+     if (prof_) {
+-        kernels::copy_i32_from_mapped(d_meta_, m_meta_, 20, cs_);
++        kernels::copy_i32_from_mapped(d_meta_, m_meta_, 8, cs_);
++        kernels::copy_i32_from_mapped(d_meta_ + 18, m_meta_ + 18, 1, cs_);
+         if (!record_context(taps, n_new, cs_, err)) return false;
+     } else if (cudaGraphLaunch(exec_ctx_[n_new], cs_) != cudaSuccess) {
+         err = std::string("dflash2 ctx: ") + cudaGetErrorString(cudaGetLastError());
+@@ -1297,12 +1299,18 @@ bool Dflash2Drafter::draft_block_launch(int n_new, int64_t pos0, int32_t anchor,
+                 return false;
+             }
+         } else if (dmtp_hmtp_ != nullptr) {
+-            cudaMemsetAsync(dmtp_hmtp_, 0, (size_t) N_ * sizeof(float), cs_);
++            if (cudaMemsetAsync(dmtp_hmtp_, 0, (size_t) N_ * sizeof(float), cs_) != cudaSuccess) {
++                err = "dflash2: h_MTP zero failed";
++                return false;
++            }
+         }
+     } else {
+         for (int i = 1; i < 8; ++i) h_meta_[24 + i] = mask_token_;
+-        if (dmtp_t1_fusion_ && dmtp_hmtp_ != nullptr)
+-            cudaMemsetAsync(dmtp_hmtp_, 0, (size_t) N_ * sizeof(float), cs_);
++        if (dmtp_t1_fusion_ && dmtp_hmtp_ != nullptr &&
++            cudaMemsetAsync(dmtp_hmtp_, 0, (size_t) N_ * sizeof(float), cs_) != cudaSuccess) {
++            err = "dflash2: h_MTP zero failed";
++            return false;
++        }
+     }
+     h_meta_[32] = sp.enabled ? 1 : 0;
+     if (sp.enabled) {
+diff --git a/engine/src/split/src/df2_bridge.cpp b/engine/src/split/src/df2_bridge.cpp
+index 4bf1748..980759c 100644
+--- a/engine/src/split/src/df2_bridge.cpp
++++ b/engine/src/split/src/df2_bridge.cpp
+@@ -139,6 +139,9 @@ bool Bridge::launch(int lane, int n_new, int64_t pos0, int anchor, std::string&
+     if (t1 >= 0) {
+         I.embed(t1, a + N);
+         up_rows = 2;
++    } else if (d.is_dmtp()) {
++        std::memcpy(a + N, I.mask.data(), N * 4);
++        up_rows = 2;
+     }
+     // rows 0..up_rows-1 of the lane's block staging (the rest stays the mask row); ordered before the graph on the drafter's own stream
+     if (cudaMemcpyAsync(I.stage[(size_t) lane], a, up_rows * N * 4, cudaMemcpyHostToDevice, d.stream()) != cudaSuccess) {
+diff --git a/engine/src/split/src/engine.cu b/engine/src/split/src/engine.cu
+index aa82401..b204d8c 100644
+--- a/engine/src/split/src/engine.cu
++++ b/engine/src/split/src/engine.cu
+@@ -1635,6 +1635,8 @@ void Engine::df2_attach(df2::Bridge& br) {
+     }
+     ck(cudaSetDevice(cb_[0]->dev), "set");
+     df2_tapw_ = dalloc<float>((size_t) MAXT * df2::kTaps * df2::kNEmbd);
++    ck(cudaEventCreateWithFlags(&cb_[0]->df2_tap_done, cudaEventDisableTiming), "df2 tap event");
++    own_event(cb_[0]->df2_tap_done);
+     if (br.is_dmtp()) cb_[0]->df2_hmtp = dalloc<float>(N);
+     df2_lane_.assign((size_t) br.lanes(), Df2Lane{});
+     df2_ = &br;
+diff --git a/engine/src/split/src/engine.hpp b/engine/src/split/src/engine.hpp
+index ba89f9e..c50ee97 100644
+--- a/engine/src/split/src/engine.hpp
++++ b/engine/src/split/src/engine.hpp
+@@ -409,6 +409,7 @@ private:
+     df2::Bridge* df2_ = nullptr;
+     std::vector<int> df2_slot_;      // layer -> tap slot, -1 none
+     float* df2_tapw_ = nullptr;      // the drafter's card: [MAXT][kTaps][N], the last window's taps
++    bool df2_tap_busy_ = false;      // true while B.stream(lane) has an async D2D read of df2_tapw_ in flight
+     struct Df2Lane {
+         float* ring = nullptr;       // pinned host (mapped): [kRing][kTaps][N], position % kRing
+         long lo = 0, hi = 0;         // the positions the ring holds (a contiguous run)
+diff --git a/engine/src/split/src/engine_common.cu b/engine/src/split/src/engine_common.cu
+index a97d900..72bc763 100644
+--- a/engine/src/split/src/engine_common.cu
++++ b/engine/src/split/src/engine_common.cu
+@@ -1051,6 +1051,10 @@ void Engine::prefill_via_decode(const std::vector<int>& tokens, int after) {
+         }
+         on_cards([&](int c) {
+             CardBuf& b = *cb_[c];
++            if (c == 0 && df2_tap_busy_ && b.df2_tap_done) {
++                ck(cudaStreamWaitEvent(b.st, b.df2_tap_done, 0), "df2 tap wait");
++                df2_tap_busy_ = false;
++            }
+             rows_upload(b, T);
+             ck(cudaMemcpyAsync(b.ctl, h_.ctl, 2 * sizeof(int), cudaMemcpyHostToDevice, b.st), "ctl");
+             ck(cudaGraphLaunch(b.win_prefill_graphs[T].exec, b.st), "graph launch");
+@@ -1127,7 +1131,11 @@ std::vector<int> Engine::verify_impl(const std::vector<int>& tokens, int samplin
+     const bool idle_events = skip_idle_events();
+     const bool vp = verify_prof_ != nullptr && !dump;
+     const bool graph_sample_topk = sample_graph_topk && sampling && sampling_stride == 0 && !shared_sample_graph && !dump && !vp;
+-    auto upload = [&](int, CardBuf& b, const CardW&) {
++    auto upload = [&](int c, CardBuf& b, const CardW&) {
++        if (c == 0 && df2_tap_busy_ && b.df2_tap_done) {
++            ck(cudaStreamWaitEvent(b.st, b.df2_tap_done, 0), "df2 tap wait");
++            df2_tap_busy_ = false;
++        }
+         if (!idle_events) ck(cudaEventRecord(b.ev0, b.st), "event");
+         rows_upload(b, T);
+         ck(cudaMemcpyAsync(b.ctl, h_.ctl, 2 * sizeof(int), cudaMemcpyHostToDevice, b.st), "ctl");
+@@ -2118,6 +2126,10 @@ bool Engine::df2_context_start(int lane, int row0, int used, int pos0) {
+     constexpr size_t rowf = (size_t) df2::kTaps * df2::kNEmbd;
+     const float* src = df2_tapw_ + (size_t) row0 * rowf;
+     ck(cudaMemcpyAsync(B.landing(lane), src, (size_t) used * rowf * 4, cudaMemcpyDeviceToDevice, (cudaStream_t) B.stream(lane)), "df2 ctx taps");
++    if (cb_[0]->df2_tap_done) {
++        ck(cudaEventRecord(cb_[0]->df2_tap_done, (cudaStream_t) B.stream(lane)), "df2 tap done");
++        df2_tap_busy_ = true;
++    }
+     std::string err;
+     if (!B.context_start(lane, used, pos0, err)) throw std::runtime_error("dflash2: " + err);
+     return true;
+@@ -2161,6 +2173,7 @@ void Engine::df2_draft(std::vector<Df2Req>& reqs) {
+     for (Df2Req& r : reqs)
+         if (!B.finish(r.lane, r.tokens, r.probs, err, r.sample ? r.cand_tokens : nullptr, r.sample ? r.cand_scores : nullptr))
+             throw std::runtime_error("dflash2: " + err);
++    df2_tap_busy_ = false;
+     last_df2_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+     static const bool trace = env_flag("FNX_DF2_TRACE");
+     if (trace) {   // the mean wall time of a call by the number of lanes in it, every 400 calls
+diff --git a/engine/src/split/src/engine_impl.hpp b/engine/src/split/src/engine_impl.hpp
+index f404ed1..c4b7435 100644
+--- a/engine/src/split/src/engine_impl.hpp
++++ b/engine/src/split/src/engine_impl.hpp
+@@ -142,6 +142,7 @@ struct CardBuf {
+     uint16_t *mtp_kc = nullptr, *mtp_vc = nullptr;   // f16
+     float *mtp_emb = nullptr, *mtp_en, *mtp_e2, *mtp_src, *mtp_hn, *mtp_h2, *mtp_R, *mtp_logits, *mtp_bv;
+     float* df2_hmtp = nullptr;
++    cudaEvent_t df2_tap_done = nullptr;
+     int *mtp_bi, *mtp_ctl;
+     // the batched draft layer (Engine::draft_lanes): per lane [pos0, tag], per row its cell, and the rows' pointer table (the main window's lane_rows, for the draft rows)
+     int *mtp_lctl = nullptr, *mtp_row_pos = nullptr;
+diff --git a/engine/src/split/src/kernels.cu b/engine/src/split/src/kernels.cu
+index 5ac9323..ac23108 100644
+--- a/engine/src/split/src/kernels.cu
++++ b/engine/src/split/src/kernels.cu
+@@ -992,7 +992,7 @@ __global__ void k_ring_a2a(Ring r, float* x, int T, const unsigned* tagp, int ca
+         const float2 v = ring_x2(x, m, T, t, p);
+         if (!(fabsf(v.x) <= RING_MAX && fabsf(v.y) <= RING_MAX)) atomicOr(r.err, 2u);   // out of range (or NaN)
+         const __half2 h = __floats2half2_rn(v.x, v.y);
+-        *(volatile unsigned long long*) (mine + e) = (unsigned long long) *reinterpret_cast<const unsigned*>(&h) | ((unsigned long long) tag << 32);   // volatile: system-coherent, as the ring's words
++        ring_store_sys(mine + e, (unsigned long long) *reinterpret_cast<const unsigned*>(&h) | ((unsigned long long) tag << 32));
+         float2 sum = make_float2(0.f, 0.f);
+ #pragma unroll
+         for (int src = 0; src < NCARD; ++src) {
+@@ -1023,7 +1023,7 @@ __global__ void k_ring_a2a_push(Ring r, float* x, int T, const unsigned* tagp, i
+         const unsigned long long word = (unsigned long long) *reinterpret_cast<const unsigned*>(&h) | ((unsigned long long) tag << 32);
+ #pragma unroll
+         for (int d = 0; d < NCARD; ++d)
+-            if (d != g) *(volatile unsigned long long*) ((unsigned long long*) r.peer_pk[d] + off + (size_t) g * slot + e) = word;
++            if (d != g) ring_store_sys((unsigned long long*) r.peer_pk[d] + off + (size_t) g * slot + e, word);
+         float2 sum = make_float2(0.f, 0.f);
+ #pragma unroll
+         for (int src = 0; src < NCARD; ++src) {
+@@ -1836,7 +1836,7 @@ __device__ __forceinline__ void rb_signal(unsigned* flag, unsigned tag) {
+     __syncthreads();
+     if (threadIdx.x == 0) {
+         __threadfence_system();
+-        *(volatile unsigned*) flag = tag;
++        ring_store_sys(flag, tag);
+     }
+ }
+ __device__ __forceinline__ void rb_wait(const unsigned* flag, unsigned tag, unsigned* err, unsigned long long limit) {
+diff --git a/engine/src/split/src/pf_common.cuh b/engine/src/split/src/pf_common.cuh
+index 2b99909..9e5df06 100644
+--- a/engine/src/split/src/pf_common.cuh
++++ b/engine/src/split/src/pf_common.cuh
+@@ -178,7 +178,7 @@ static __global__ void k_pfa_push(const float4* __restrict__ x, int n4, float4*
+         *counter = 0u;
+ #pragma unroll
+         for (int d = 0; d < NCARD; ++d)
+-            if (d != g) *(volatile unsigned*) (peer_flag[d] + g) = seq;
++            if (d != g) ring_store_sys(peer_flag[d] + g, seq);
+         __threadfence_system();
+     }
+ }
+diff --git a/engine/src/split/src/prefill.cu b/engine/src/split/src/prefill.cu
+index 7954498..62bcb14 100644
+--- a/engine/src/split/src/prefill.cu
++++ b/engine/src/split/src/prefill.cu
+@@ -2462,7 +2462,10 @@ void Engine::prefill_pass(const std::vector<PfChunk>& chunks, bool staging, bool
+     unsigned err = 0;
+     // bounded: a copy-engine ring step waits on its flag without a timeout of its own
+     const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(120);
+-    each([&](int c, CardBuf& b, const CardW&, Pf& p) {
++    for (int c = 0; c < NCARD; ++c) {
++        CardBuf& b = *cb_[c];
++        Pf& p = *pf_[c];
++        ckc(cudaSetDevice(b.dev), "set");
+         for (;;) {
+             const cudaError_t q = cudaStreamQuery(b.st);
+             if (q == cudaSuccess) break;
+@@ -2480,7 +2483,7 @@ void Engine::prefill_pass(const std::vector<PfChunk>& chunks, bool staging, bool
+             if (stats[0]) throw std::runtime_error("prefill: decode cache weight bytes differ from immutable model weights");
+             std::fprintf(stderr,"prefill cache check: card %d, %llu routed cached experts, %llu bytes exact\n",c,stats[1],stats[2]);
+         }
+-    });
++    }
+     if (const char* reason = window_error(err, false))
+         throw std::runtime_error("prefill: ring error " + std::to_string(err) + " (" + reason + ")");
+     const auto t_main = std::chrono::steady_clock::now();
+diff --git a/engine/src/split/src/qsa.cuh b/engine/src/split/src/qsa.cuh
+index bd32073..6fb357d 100644
+--- a/engine/src/split/src/qsa.cuh
++++ b/engine/src/split/src/qsa.cuh
+@@ -302,8 +302,9 @@ __global__ void __launch_bounds__(256) k_idx_score_tc(const float* __restrict__
+         const int r = e / QSA_DIM, d = e % QSA_DIM;
+         const float x = t0 + r / QSA_HEADS < T ? q[(size_t) t0 * QSA_HEADS * QSA_DIM + e] : 0.f;
+         const __half h = __float2half_rn(x);
++        const float hf = __half2float(h);
+         qh[r][d] = h;
+-        ql[r][d] = __float2half_rn(x - __half2float(h));
++        ql[r][d] = isfinite(hf) ? __float2half_rn(x - hf) : __float2half_rn(0.f);
+     }
+     __syncthreads();
+     const float w = rsqrtf((float) QSA_DIM);
+diff --git a/engine/src/split/src/ring_wait.cuh b/engine/src/split/src/ring_wait.cuh
+index d993e5c..15e9094 100644
+--- a/engine/src/split/src/ring_wait.cuh
++++ b/engine/src/split/src/ring_wait.cuh
+@@ -42,4 +42,12 @@ __device__ __forceinline__ T ring_load_sys(const T* p) {
+     return *reinterpret_cast<const volatile T*>(p);
+ #endif
+ }
++template <typename T>
++__device__ __forceinline__ void ring_store_sys(T* p, T v) {
++#if FNX_HIP
++    __hip_atomic_store(p, v, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
++#else
++    *reinterpret_cast<volatile T*>(p) = v;
++#endif
++}
+ }
+diff --git a/engine/src/split/src/session.cpp b/engine/src/split/src/session.cpp
+index 514d89f..be0394a 100644
+--- a/engine/src/split/src/session.cpp
++++ b/engine/src/split/src/session.cpp
+@@ -579,7 +579,8 @@ Finish Session::generate(int max_new, const Sampling& s, const std::function<voi
+         double best_rate = -1.0, expect = 1.0, reach = 1.0;
+         for (int k = 1; k <= K_; ++k) {
+             reach *= stood[(size_t) k - 1] / tried[(size_t) k - 1], expect += reach;
+-            const double rate = expect / (round_ms + dmtp_extra_ms + k * row_ms);
++            const double extra = k >= 2 ? dmtp_extra_ms : 0.0;
++            const double rate = expect / (round_ms + extra + k * row_ms);
+             if (rate > best_rate) best_rate = rate, best = k;
+         }
+         return best;
+diff --git a/engine/src/split/tools/sfnx.cpp b/engine/src/split/tools/sfnx.cpp
+index 9a7ade7..84cb513 100644
+--- a/engine/src/split/tools/sfnx.cpp
++++ b/engine/src/split/tools/sfnx.cpp
+@@ -1111,11 +1111,15 @@ void load_dflash2(fnx::df2::Bridge& br, const fnx::Model& m, const Args& a) {
+     auto embed = [te, &m](int tok, float* o) {
+         if (tok < 0 || tok >= m.vocab) throw std::runtime_error("dflash2: embedding of token " + std::to_string(tok));
+         const uint8_t* row = te->data + (size_t) tok * te->row_bytes();
+-        for (int b = 0; b < fnx::N / 32; ++b) {
+-            uint16_t dh;
+-            std::memcpy(&dh, row + b * 34, 2);
+-            const float d = half_bits_to_float(dh);
+-            for (int j = 0; j < 32; ++j) o[b * 32 + j] = d * (float) (int8_t) row[b * 34 + 2 + j];
++        if (te->type == fnx::T_Q8_0) {
++            for (int b = 0; b < fnx::N / 32; ++b) {
++                uint16_t dh;
++                std::memcpy(&dh, row + b * 34, 2);
++                const float d = half_bits_to_float(dh);
++                for (int j = 0; j < 32; ++j) o[b * 32 + j] = d * (float) (int8_t) row[b * 34 + 2 + j];
++            }
++        } else {
++            fnx::conv::dequantize(te->type, row, (size_t) fnx::N, o);
+         }
+     };
+     std::string err;
