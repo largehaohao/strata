@@ -25,7 +25,9 @@
     0,
     1
   ],
-  "port": 8080,
+  "port": 8081,
+  "host": "0.0.0.0",
+  "api_key": "strata-key-100",
   "model": "Qwen4-35B-A3B-UD-Q4_K_XL",
   "model_name": "qwen4-35b-a3b-ud-q4_k_xl",
   "backend": "hip",
