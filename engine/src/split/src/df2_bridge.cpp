@@ -139,6 +139,9 @@ bool Bridge::launch(int lane, int n_new, int64_t pos0, int anchor, std::string& 
     if (t1 >= 0) {
         I.embed(t1, a + N);
         up_rows = 2;
+    } else if (d.is_dmtp()) {
+        std::memcpy(a + N, I.mask.data(), N * 4);
+        up_rows = 2;
     }
     // rows 0..up_rows-1 of the lane's block staging (the rest stays the mask row); ordered before the graph on the drafter's own stream
     if (cudaMemcpyAsync(I.stage[(size_t) lane], a, up_rows * N * 4, cudaMemcpyHostToDevice, d.stream()) != cudaSuccess) {

@@ -409,6 +409,7 @@ private:
     df2::Bridge* df2_ = nullptr;
     std::vector<int> df2_slot_;      // layer -> tap slot, -1 none
     float* df2_tapw_ = nullptr;      // the drafter's card: [MAXT][kTaps][N], the last window's taps
+    bool df2_tap_busy_ = false;      // true while B.stream(lane) has an async D2D read of df2_tapw_ in flight
     struct Df2Lane {
         float* ring = nullptr;       // pinned host (mapped): [kRing][kTaps][N], position % kRing
         long lo = 0, hi = 0;         // the positions the ring holds (a contiguous run)

@@ -178,7 +178,7 @@ static __global__ void k_pfa_push(const float4* __restrict__ x, int n4, float4* 
         *counter = 0u;
 #pragma unroll
         for (int d = 0; d < NCARD; ++d)
-            if (d != g) *(volatile unsigned*) (peer_flag[d] + g) = seq;
+            if (d != g) ring_store_sys(peer_flag[d] + g, seq);
         __threadfence_system();
     }
 }

@@ -42,4 +42,20 @@ __device__ __forceinline__ T ring_load_sys(const T* p) {
     return *reinterpret_cast<const volatile T*>(p);
 #endif
 }
+template <typename T>
+__device__ __forceinline__ void ring_store_sys(T* p, T v) {
+#if FNX_HIP
+    __hip_atomic_store(p, v, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
+#else
+    *reinterpret_cast<volatile T*>(p) = v;
+#endif
+}
+template <typename T>
+__device__ __forceinline__ void ring_store_sys_relaxed(T* p, T v) {
+#if FNX_HIP
+    __hip_atomic_store(p, v, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
+#else
+    *reinterpret_cast<volatile T*>(p) = v;
+#endif
+}
 }

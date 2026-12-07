@@ -679,7 +679,8 @@ bool Dflash2Drafter::capture(int n, const float* taps, std::string& err) {
 bool Dflash2Drafter::capture_ctx(int n, const float* taps, std::string& err) {
     if (exec_ctx_[n]) return true;
     if (cudaStreamBeginCapture(cs_, cudaStreamCaptureModeThreadLocal) != cudaSuccess) { err = "dflash2: begin capture ctx"; return false; }
-    kernels::copy_i32_from_mapped(d_meta_, m_meta_, 20, cs_);
+    kernels::copy_i32_from_mapped(d_meta_, m_meta_, 8, cs_);
+    kernels::copy_i32_from_mapped(d_meta_ + 18, m_meta_ + 18, 1, cs_);
     kernels::df2_rope_table_inv(d_meta_, n, rope_inv_, rt_ctx_, cs_);
     fork_ = false;
     bool ok = record_context(taps, n, cs_, err, false);
@@ -1255,7 +1256,8 @@ bool Dflash2Drafter::context_launch_graph(const float* taps, int n_new, int64_t 
     std::atomic_thread_fence(std::memory_order_seq_cst);
     log_stage(pos0, n_new);
     if (prof_) {
-        kernels::copy_i32_from_mapped(d_meta_, m_meta_, 20, cs_);
+        kernels::copy_i32_from_mapped(d_meta_, m_meta_, 8, cs_);
+        kernels::copy_i32_from_mapped(d_meta_ + 18, m_meta_ + 18, 1, cs_);
         if (!record_context(taps, n_new, cs_, err)) return false;
     } else if (cudaGraphLaunch(exec_ctx_[n_new], cs_) != cudaSuccess) {
         err = std::string("dflash2 ctx: ") + cudaGetErrorString(cudaGetLastError());
@@ -1297,12 +1299,18 @@ bool Dflash2Drafter::draft_block_launch(int n_new, int64_t pos0, int32_t anchor,
                 return false;
             }
         } else if (dmtp_hmtp_ != nullptr) {
-            cudaMemsetAsync(dmtp_hmtp_, 0, (size_t) N_ * sizeof(float), cs_);
+            if (cudaMemsetAsync(dmtp_hmtp_, 0, (size_t) N_ * sizeof(float), cs_) != cudaSuccess) {
+                err = "dflash2: h_MTP zero failed";
+                return false;
+            }
         }
     } else {
         for (int i = 1; i < 8; ++i) h_meta_[24 + i] = mask_token_;
-        if (dmtp_t1_fusion_ && dmtp_hmtp_ != nullptr)
-            cudaMemsetAsync(dmtp_hmtp_, 0, (size_t) N_ * sizeof(float), cs_);
+        if (dmtp_t1_fusion_ && dmtp_hmtp_ != nullptr &&
+            cudaMemsetAsync(dmtp_hmtp_, 0, (size_t) N_ * sizeof(float), cs_) != cudaSuccess) {
+            err = "dflash2: h_MTP zero failed";
+            return false;
+        }
     }
     h_meta_[32] = sp.enabled ? 1 : 0;
     if (sp.enabled) {

@@ -411,7 +411,7 @@ __global__ void __launch_bounds__(256) k_moe_gu_exp8(
     const int bpr = w.ncols / qk, xb = w.ncols / QK8_1, r0 = bx * 32;
     const int iqs = vdr * (lane % ipb), kb0 = lane / ipb;
     const char* exp_base = moe_expert(w, jb.w);
-    block_q8_1* hq_dst = hq_out ? hq_out : &g_moe_hq[0][0];
+    block_q8_1* hq_dst = moe_hq_resolve(hq_out);
     block_q8_1* sx = STAGE_X ? reinterpret_cast<block_q8_1*>(exp8_sx) : nullptr;
 
 #pragma unroll 1
@@ -528,6 +528,7 @@ __global__ void __launch_bounds__(256) k_moe_gu_exp8(
     }
 }
 
+#if FNX_KPART == 2 || FNX_KPART == 99
 // Q4_K uses Q4K_LPR=8 lanes/row (16-byte uint4 loads and 64-value super-groups) so gate|up sums match k_moe_gu_q4k bit-for-bit.
 template <int NT_MAX, bool STAGE_X>
 __global__ void __launch_bounds__(Q4K_THREADS) k_moe_gu_exp8_q4k(
@@ -551,7 +552,7 @@ __global__ void __launch_bounds__(Q4K_THREADS) k_moe_gu_exp8_q4k(
     const char* exp_base = moe_expert(w, jb.w);
     const char* wg = exp_base + (size_t) (r0 + row_in_blk) * w.row_a;
     const char* wu = exp_base + (size_t) (ffs + r0 + row_in_blk) * w.row_a;
-    block_q8_1* hq_dst = hq_out ? hq_out : &g_moe_hq[0][0];
+    block_q8_1* hq_dst = moe_hq_resolve(hq_out);
     block_q8_1* sx = STAGE_X ? reinterpret_cast<block_q8_1*>(exp8_sx) : nullptr;
     const int sx_y[4] = {0, 1, 2, 3};
 
@@ -594,26 +595,27 @@ __global__ void __launch_bounds__(Q4K_THREADS) k_moe_gu_exp8_q4k(
         if (c0 + NT_MAX < jb.n) __syncthreads();
     }
 }
+#endif
 
 template <GgmlType TA, int NT_MAX, bool STAGE_X>
 void moe_exp8_launch_iq(const MoeW& w, const Job* jobs, const int* njobs, int njobs_max, const block_q8_1* x,
                         cudaStream_t s, size_t smem, bool stage_grid, const CacheDownCopy* copy,
-                        const CacheGateUpCopy* gu_copy, const int* job_idx) {
+                        const CacheGateUpCopy* gu_copy, const int* job_idx, block_q8_1* hq_out) {
     const int nxb = (w.nrows / 2) / 32;
     const dim3 grid(nxb, njobs_max);
     const dim3 fused_grid(nxb * njobs_max + (copy ? copy->blocks : 0));
     const CacheDownCopy empty_dn{};
     const CacheGateUpCopy empty_gu{};
     if (stage_grid) {
-        if (gu_copy && copy) k_moe_gu_exp8<TA, NT_MAX, STAGE_X, true, true, true><<<fused_grid, 256, smem, s>>>(w, jobs, njobs, x, *copy, *gu_copy, job_idx);
-        else if (gu_copy)    k_moe_gu_exp8<TA, NT_MAX, STAGE_X, true, false, true><<<grid, 256, smem, s>>>(w, jobs, njobs, x, empty_dn, *gu_copy, job_idx);
-        else if (copy)       k_moe_gu_exp8<TA, NT_MAX, STAGE_X, true, true, false><<<fused_grid, 256, smem, s>>>(w, jobs, njobs, x, *copy, empty_gu, job_idx);
-        else                 k_moe_gu_exp8<TA, NT_MAX, STAGE_X, true, false, false><<<grid, 256, smem, s>>>(w, jobs, njobs, x, empty_dn, empty_gu, job_idx);
+        if (gu_copy && copy) k_moe_gu_exp8<TA, NT_MAX, STAGE_X, true, true, true><<<fused_grid, 256, smem, s>>>(w, jobs, njobs, x, *copy, *gu_copy, job_idx, hq_out);
+        else if (gu_copy)    k_moe_gu_exp8<TA, NT_MAX, STAGE_X, true, false, true><<<grid, 256, smem, s>>>(w, jobs, njobs, x, empty_dn, *gu_copy, job_idx, hq_out);
+        else if (copy)       k_moe_gu_exp8<TA, NT_MAX, STAGE_X, true, true, false><<<fused_grid, 256, smem, s>>>(w, jobs, njobs, x, *copy, empty_gu, job_idx, hq_out);
+        else                 k_moe_gu_exp8<TA, NT_MAX, STAGE_X, true, false, false><<<grid, 256, smem, s>>>(w, jobs, njobs, x, empty_dn, empty_gu, job_idx, hq_out);
     } else {
-        if (gu_copy && copy) k_moe_gu_exp8<TA, NT_MAX, STAGE_X, false, true, true><<<fused_grid, 256, smem, s>>>(w, jobs, njobs, x, *copy, *gu_copy, job_idx);
-        else if (gu_copy)    k_moe_gu_exp8<TA, NT_MAX, STAGE_X, false, false, true><<<grid, 256, smem, s>>>(w, jobs, njobs, x, empty_dn, *gu_copy, job_idx);
-        else if (copy)       k_moe_gu_exp8<TA, NT_MAX, STAGE_X, false, true, false><<<fused_grid, 256, smem, s>>>(w, jobs, njobs, x, *copy, empty_gu, job_idx);
-        else                 k_moe_gu_exp8<TA, NT_MAX, STAGE_X, false, false, false><<<grid, 256, smem, s>>>(w, jobs, njobs, x, empty_dn, empty_gu, job_idx);
+        if (gu_copy && copy) k_moe_gu_exp8<TA, NT_MAX, STAGE_X, false, true, true><<<fused_grid, 256, smem, s>>>(w, jobs, njobs, x, *copy, *gu_copy, job_idx, hq_out);
+        else if (gu_copy)    k_moe_gu_exp8<TA, NT_MAX, STAGE_X, false, false, true><<<grid, 256, smem, s>>>(w, jobs, njobs, x, empty_dn, *gu_copy, job_idx, hq_out);
+        else if (copy)       k_moe_gu_exp8<TA, NT_MAX, STAGE_X, false, true, false><<<fused_grid, 256, smem, s>>>(w, jobs, njobs, x, *copy, empty_gu, job_idx, hq_out);
+        else                 k_moe_gu_exp8<TA, NT_MAX, STAGE_X, false, false, false><<<grid, 256, smem, s>>>(w, jobs, njobs, x, empty_dn, empty_gu, job_idx, hq_out);
     }
 }
 
@@ -628,38 +630,40 @@ void moe_exp8_launch_typed(const MoeW& w, const Job* jobs, const int* njobs, int
     const bool stage_grid = exp8_is_iq4<TA>() && (lds_mode == 1 || lds_mode == 2);
     const int nt = (T == 1) ? 1 : 4;
     const size_t smem = stage_x ? (size_t) (T < nt ? T : nt) * (w.ncols / QK8_1) * sizeof(block_q8_1) : 0;
+    block_q8_1* hq_out = moe_hq_ptr();
     if constexpr (TA == T_Q4_K) {
+#if FNX_KPART == 2 || FNX_KPART == 99
         const dim3 grid(nxb, njobs_max);
         if (nt == 1) {
-            if (stage_x) k_moe_gu_exp8_q4k<1, true><<<grid, Q4K_THREADS, smem, s>>>(w, jobs, njobs, x, job_idx);
-            else         k_moe_gu_exp8_q4k<1, false><<<grid, Q4K_THREADS, 0, s>>>(w, jobs, njobs, x, job_idx);
+            if (stage_x) k_moe_gu_exp8_q4k<1, true><<<grid, Q4K_THREADS, smem, s>>>(w, jobs, njobs, x, job_idx, hq_out);
+            else         k_moe_gu_exp8_q4k<1, false><<<grid, Q4K_THREADS, 0, s>>>(w, jobs, njobs, x, job_idx, hq_out);
         } else {
-            if (stage_x) k_moe_gu_exp8_q4k<4, true><<<grid, Q4K_THREADS, smem, s>>>(w, jobs, njobs, x, job_idx);
-            else         k_moe_gu_exp8_q4k<4, false><<<grid, Q4K_THREADS, 0, s>>>(w, jobs, njobs, x, job_idx);
+            if (stage_x) k_moe_gu_exp8_q4k<4, true><<<grid, Q4K_THREADS, smem, s>>>(w, jobs, njobs, x, job_idx, hq_out);
+            else         k_moe_gu_exp8_q4k<4, false><<<grid, Q4K_THREADS, 0, s>>>(w, jobs, njobs, x, job_idx, hq_out);
         }
+#endif
     } else if constexpr (exp8_is_iq4<TA>()) {
         if (nt == 1) {
-            if (stage_x) moe_exp8_launch_iq<TA, 1, true>(w, jobs, njobs, njobs_max, x, s, smem, stage_grid, copy, gu_copy, job_idx);
-            else         moe_exp8_launch_iq<TA, 1, false>(w, jobs, njobs, njobs_max, x, s, 0, stage_grid, copy, gu_copy, job_idx);
+            if (stage_x) moe_exp8_launch_iq<TA, 1, true>(w, jobs, njobs, njobs_max, x, s, smem, stage_grid, copy, gu_copy, job_idx, hq_out);
+            else         moe_exp8_launch_iq<TA, 1, false>(w, jobs, njobs, njobs_max, x, s, 0, stage_grid, copy, gu_copy, job_idx, hq_out);
         } else {
-            if (stage_x) moe_exp8_launch_iq<TA, 4, true>(w, jobs, njobs, njobs_max, x, s, smem, stage_grid, copy, gu_copy, job_idx);
-            else         moe_exp8_launch_iq<TA, 4, false>(w, jobs, njobs, njobs_max, x, s, 0, stage_grid, copy, gu_copy, job_idx);
+            if (stage_x) moe_exp8_launch_iq<TA, 4, true>(w, jobs, njobs, njobs_max, x, s, smem, stage_grid, copy, gu_copy, job_idx, hq_out);
+            else         moe_exp8_launch_iq<TA, 4, false>(w, jobs, njobs, njobs_max, x, s, 0, stage_grid, copy, gu_copy, job_idx, hq_out);
         }
     } else {
         const dim3 grid(nxb, njobs_max);
         if (nt == 1) {
-            if (stage_x) k_moe_gu_exp8<TA, 1, true, false><<<grid, 256, smem, s>>>(w, jobs, njobs, x, {}, {}, job_idx);
-            else         k_moe_gu_exp8<TA, 1, false, false><<<grid, 256, 0, s>>>(w, jobs, njobs, x, {}, {}, job_idx);
+            if (stage_x) k_moe_gu_exp8<TA, 1, true, false><<<grid, 256, smem, s>>>(w, jobs, njobs, x, {}, {}, job_idx, hq_out);
+            else         k_moe_gu_exp8<TA, 1, false, false><<<grid, 256, 0, s>>>(w, jobs, njobs, x, {}, {}, job_idx, hq_out);
         } else {
-            if (stage_x) k_moe_gu_exp8<TA, 4, true, false><<<grid, 256, smem, s>>>(w, jobs, njobs, x, {}, {}, job_idx);
-            else         k_moe_gu_exp8<TA, 4, false, false><<<grid, 256, 0, s>>>(w, jobs, njobs, x, {}, {}, job_idx);
+            if (stage_x) k_moe_gu_exp8<TA, 4, true, false><<<grid, 256, smem, s>>>(w, jobs, njobs, x, {}, {}, job_idx, hq_out);
+            else         k_moe_gu_exp8<TA, 4, false, false><<<grid, 256, 0, s>>>(w, jobs, njobs, x, {}, {}, job_idx, hq_out);
         }
     }
 }
 
-void moe_exp8_dispatch(uint32_t type, const MoeW& w, const Job* jobs, const int* njobs, int njobs_max,
-                       const block_q8_1* x, cudaStream_t s, int T, const CacheDownCopy* copy = nullptr,
-                       const CacheGateUpCopy* gu_copy = nullptr, const int* job_idx = nullptr) {
+inline void moe_exp8_validate(uint32_t type, const MoeW& w, int njobs_max, int T,
+                              const CacheDownCopy* copy, const CacheGateUpCopy* gu_copy, const int* job_idx) {
     if (!moe_gu_can_exp8_type(type))
         throw std::runtime_error("moe_gate_up (exp8): unsupported weight type " + std::to_string(type));
     if (w.ncols != N || (w.nrows % 64) != 0 || (w.nrows / 2) / 32 > DN_MAXB)
@@ -677,6 +681,13 @@ void moe_exp8_dispatch(uint32_t type, const MoeW& w, const Job* jobs, const int*
                     (copy && gu_copy->list != copy->list) ||
                     gu_copy->layer < 0 || gu_copy->layer >= NL || !w.ep))
         throw std::runtime_error("invalid EXP8 IQ gate/up copy descriptor");
+}
+
+#if FNX_KPART == 99
+void moe_exp8_dispatch(uint32_t type, const MoeW& w, const Job* jobs, const int* njobs, int njobs_max,
+                       const block_q8_1* x, cudaStream_t s, int T, const CacheDownCopy* copy = nullptr,
+                       const CacheGateUpCopy* gu_copy = nullptr, const int* job_idx = nullptr) {
+    moe_exp8_validate(type, w, njobs_max, T, copy, gu_copy, job_idx);
     const int lds_mode = moe_lds_mode();
     switch (type) {
         case T_IQ2_XXS: moe_exp8_launch_typed<T_IQ2_XXS>(w, jobs, njobs, njobs_max, x, s, T, lds_mode, copy, gu_copy, job_idx); break;
@@ -691,3 +702,4 @@ void moe_exp8_dispatch(uint32_t type, const MoeW& w, const Job* jobs, const int*
         default: throw std::runtime_error("moe_gate_up (exp8): unhandled weight type");
     }
 }
+#endif

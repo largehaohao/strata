@@ -1111,11 +1111,15 @@ void load_dflash2(fnx::df2::Bridge& br, const fnx::Model& m, const Args& a) {
     auto embed = [te, &m](int tok, float* o) {
         if (tok < 0 || tok >= m.vocab) throw std::runtime_error("dflash2: embedding of token " + std::to_string(tok));
         const uint8_t* row = te->data + (size_t) tok * te->row_bytes();
-        for (int b = 0; b < fnx::N / 32; ++b) {
-            uint16_t dh;
-            std::memcpy(&dh, row + b * 34, 2);
-            const float d = half_bits_to_float(dh);
-            for (int j = 0; j < 32; ++j) o[b * 32 + j] = d * (float) (int8_t) row[b * 34 + 2 + j];
+        if (te->type == fnx::T_Q8_0) {
+            for (int b = 0; b < fnx::N / 32; ++b) {
+                uint16_t dh;
+                std::memcpy(&dh, row + b * 34, 2);
+                const float d = half_bits_to_float(dh);
+                for (int j = 0; j < 32; ++j) o[b * 32 + j] = d * (float) (int8_t) row[b * 34 + 2 + j];
+            }
+        } else {
+            fnx::conv::dequantize(te->type, row, (size_t) fnx::N, o);
         }
     };
     std::string err;

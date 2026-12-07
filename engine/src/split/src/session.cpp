@@ -579,7 +579,8 @@ Finish Session::generate(int max_new, const Sampling& s, const std::function<voi
         double best_rate = -1.0, expect = 1.0, reach = 1.0;
         for (int k = 1; k <= K_; ++k) {
             reach *= stood[(size_t) k - 1] / tried[(size_t) k - 1], expect += reach;
-            const double rate = expect / (round_ms + dmtp_extra_ms + k * row_ms);
+            const double extra = k >= 2 ? dmtp_extra_ms : 0.0;
+            const double rate = expect / (round_ms + extra + k * row_ms);
             if (rate > best_rate) best_rate = rate, best = k;
         }
         return best;
@@ -745,6 +746,15 @@ Finish Session::generate(int max_new, const Sampling& s, const std::function<voi
                 mtp_round = true;
                 continue;
             }
+            const int max_extra = std::min(K_ - 1, df2::kDrafts);
+            const int adapt_extra = !adapt ? max_extra : std::min(max_extra, std::max(0, dmtp_chain_len() - 1) + (++mtp_chains % 4 ? 0 : 1));
+            if (adapt_extra <= 0) {
+                if (!ctx_started) e_.df2_defer(Engine::Df2Req{lane_, 0, used, p, x});
+                drafts.assign(1, d1);
+                qs.assign(1, std::move(q1));
+                mtp_round = true;
+                continue;
+            }
             static const bool df2_sample_on = env_int("FNX_DF2_SAMPLE", 1) != 0;
             const bool df2_samp = df2_sample_on && sample;
             std::vector<Engine::Df2Req> rq(1);
@@ -771,14 +781,13 @@ Finish Session::generate(int max_new, const Sampling& s, const std::function<voi
                 });
                 return make_dist(c16, s);
             };
-            const int max_extra = std::min(K_ - 1, df2::kDrafts);
             int kmax = 0;
             double cum = 1.0;
             for (; kmax < max_extra; ++kmax) {
                 cum *= (double) rq[0].probs[kmax];
                 if (cum < dmtp_conf) break;
             }
-            const int k_extra = !adapt ? kmax : std::min(kmax, std::max(0, dmtp_chain_len() - 1) + (++mtp_chains % 4 ? 0 : 1));
+            const int k_extra = std::min(kmax, adapt_extra);
             mtp_round = true;
             drafts.clear();
             drafts.push_back(d1);

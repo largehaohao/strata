@@ -2462,7 +2462,10 @@ void Engine::prefill_pass(const std::vector<PfChunk>& chunks, bool staging, bool
     unsigned err = 0;
     // bounded: a copy-engine ring step waits on its flag without a timeout of its own
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(120);
-    each([&](int c, CardBuf& b, const CardW&, Pf& p) {
+    for (int c = 0; c < NCARD; ++c) {
+        CardBuf& b = *cb_[c];
+        Pf& p = *pf_[c];
+        ckc(cudaSetDevice(b.dev), "set");
         for (;;) {
             const cudaError_t q = cudaStreamQuery(b.st);
             if (q == cudaSuccess) break;
@@ -2480,7 +2483,7 @@ void Engine::prefill_pass(const std::vector<PfChunk>& chunks, bool staging, bool
             if (stats[0]) throw std::runtime_error("prefill: decode cache weight bytes differ from immutable model weights");
             std::fprintf(stderr,"prefill cache check: card %d, %llu routed cached experts, %llu bytes exact\n",c,stats[1],stats[2]);
         }
-    });
+    }
     if (const char* reason = window_error(err, false))
         throw std::runtime_error("prefill: ring error " + std::to_string(err) + " (" + reason + ")");
     const auto t_main = std::chrono::steady_clock::now();

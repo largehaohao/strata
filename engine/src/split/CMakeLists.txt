@@ -93,9 +93,9 @@ set_source_files_properties(${_sp}/src/gguf.cpp ${_sp}/src/model.cpp ${_sp}/src/
 if(_fnx_hip)
   set_source_files_properties(${_sp}/src/moe_mma.cu ${_sp}/src/engine.cu ${_sp}/src/engine_common.cu ${_sp}/src/prefill.cu ${_sp}/src/selftest.cu PROPERTIES LANGUAGE HIP)
 endif()
-# kernels.cu is compiled in nine parts (FNX_KPART), each with its share of the launchers, so the build runs in parallel
+# kernels.cu is compiled in 25 parts (FNX_KPART 0..24), splitting MoE templates by expert type and call path so the build runs in parallel
 set(_sp_kparts "")
-foreach(_p RANGE 0 8)
+foreach(_p RANGE 0 24)
   set(_f ${CMAKE_CURRENT_BINARY_DIR}/kernels_p${_p}.cu)
   file(GENERATE OUTPUT ${_f} CONTENT "#define FNX_KPART ${_p}\n#include \"${_sp}/src/kernels.cu\"\n")
   if(_fnx_hip)

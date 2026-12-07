@@ -1635,6 +1635,8 @@ void Engine::df2_attach(df2::Bridge& br) {
     }
     ck(cudaSetDevice(cb_[0]->dev), "set");
     df2_tapw_ = dalloc<float>((size_t) MAXT * df2::kTaps * df2::kNEmbd);
+    ck(cudaEventCreateWithFlags(&cb_[0]->df2_tap_done, cudaEventDisableTiming), "df2 tap event");
+    own_event(cb_[0]->df2_tap_done);
     if (br.is_dmtp()) cb_[0]->df2_hmtp = dalloc<float>(N);
     df2_lane_.assign((size_t) br.lanes(), Df2Lane{});
     df2_ = &br;

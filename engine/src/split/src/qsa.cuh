@@ -302,8 +302,9 @@ __global__ void __launch_bounds__(256) k_idx_score_tc(const float* __restrict__ 
         const int r = e / QSA_DIM, d = e % QSA_DIM;
         const float x = t0 + r / QSA_HEADS < T ? q[(size_t) t0 * QSA_HEADS * QSA_DIM + e] : 0.f;
         const __half h = __float2half_rn(x);
+        const float hf = __half2float(h);
         qh[r][d] = h;
-        ql[r][d] = __float2half_rn(x - __half2float(h));
+        ql[r][d] = isfinite(hf) ? __float2half_rn(x - hf) : __float2half_rn(0.f);
     }
     __syncthreads();
     const float w = rsqrtf((float) QSA_DIM);

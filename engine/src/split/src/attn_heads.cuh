@@ -2,6 +2,7 @@
 // cache head slot p holds this card's single KV head for virtual partition p.
 // The computation and reduction order match the original kernels in kernels.cu
 // and attn_prompt.cuh; only the head and page addresses differ.
+#if FNX_KPART == 5 || FNX_KPART == 99
 template<bool FixedQ8 = false>
 __global__ void __launch_bounds__(HD) k_attn_part_head(const float* qg, const __half* kc, const __half* vc, KvPages g, float* acc_out,
                                                   AttPart* mz_out, int nq, int q0, int nkv, int kv0, const int* pos0p,
@@ -341,7 +342,9 @@ __global__ void __launch_bounds__(HD) k_pf_attn_merge_head(const float* __restri
     const int hg = hl;
     out[((size_t) t * ATT_OWN + hl) * HD + i] = a / z * sigm(qg[((size_t) t * ATT_OWN + hg) * 2 * HD + HD + i]);
 }
+#endif
 
+#if FNX_KPART == 0 || FNX_KPART == 99
 __global__ void k_kv_append_head(const float* k, const float* v, __half* kc, __half* vc, KvPages g, int card, const int* pos0p) {
     const int t = blockIdx.y, p = *pos0p + t, j = p / 4;
     const int partition = kv_card(j);
@@ -400,3 +403,4 @@ __global__ void __launch_bounds__(HD) k_attn_prep_append_head(float* qg, float* 
     }
     cache[kvp_row(g, r) + ce] = __float2half_rn(x);
 }
+#endif

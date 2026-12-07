@@ -914,7 +914,7 @@ def line(drafter: str, reason: str = "") -> str:
     """``Drafting: DFlash2``, ``Drafting: MTP (DFlash2 isn't available in this mode)``, ``Drafting: off (no drafter is downloaded yet)``, ``Drafting: none in parallel slots (...)``."""
     if reason == NONE_IN_SLOTS:
         return f"Drafting: {NONE_IN_SLOTS}"
-    word = {"mtp": "MTP", "dflash2": "DFlash2", "off": "off"}.get(drafter, drafter)
+    word = {"mtp": "MTP", "dflash2": "DFlash2", "dmtp": "DMTP", "off": "off"}.get(drafter, drafter)
     return f"Drafting: {word} ({reason})" if reason else f"Drafting: {word}"
 
 
@@ -1702,8 +1702,9 @@ def apply(cfg: dict[str, Any], *, klass: str = "other", data_dir: str | Path | N
     `engine` is the engine program that will start (None: not known, the usual flags): an engine that only takes `--mtp DIR` for the vocabulary gets that
     (still without the MTP layer), and an engine without `--draft-fallback` gets no DFlash2 flag at all (the MTP, said in one line)."""
     args = [str(a) for a in cfg.get("args") or []]
-    if cfg.get("split_engine_note") and _flag_value(args, "--draft") == "dflash2":   # the all-cards split engine started with DFlash2 as its drafter (split_engine.split_config): its flags are its own, nothing is added or taken out
-        return Decision("dflash2", "dflash2")
+    if _flag_value(args, "--draft") == "dmtp" or (cfg.get("split_engine_note") and _flag_value(args, "--draft") == "dflash2"):
+        chosen = _flag_value(args, "--draft")
+        return Decision(chosen, chosen)
     name = cfg.get("model_name")
     fit = ""
     if not supported_model(name, family):
@@ -1858,10 +1859,13 @@ def engine_info(args: list[Any], log_text: str = "", note: str = "") -> dict[str
     start loads (``--draft dflash2`` without ``--mtp``, ``--draft dspark``, ``--mtp`` without ``--draft``), and why it is not the one asked for. The engine's own log wins over the choice."""
     items = [str(a) for a in args]
     asked_dflash2 = any(items[i] == "--draft" and i + 1 < len(items) and items[i + 1] == "dflash2" for i in range(len(items)))
+    asked_dmtp = any(items[i] == "--draft" and i + 1 < len(items) and items[i + 1] == "dmtp" for i in range(len(items)))
     asked_dspark = any(items[i] == "--draft" and i + 1 < len(items) and items[i + 1] == "dspark" for i in range(len(items)))
     fell_back = fallback_note(log_text) if asked_dflash2 else ""
     drafter = "mtp" if "--mtp" in items else "off"
-    if asked_dflash2 and not fell_back:
+    if asked_dmtp:
+        drafter = "dmtp"
+    elif asked_dflash2 and not fell_back:
         drafter = "dflash2"
     elif asked_dspark and "Skipping DSpark drafter" not in str(log_text or ""):
         drafter = "dspark"
