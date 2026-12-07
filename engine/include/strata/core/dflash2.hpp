@@ -144,9 +144,19 @@ public:
         float u[kDrafts] = {};
     };
 
+    bool is_dmtp() const { return dmtp_t1_fusion_; }
+    /// Async split context update: captures/launches `exec_ctx_[n_new]` on `taps_dev` while MTP T1 runs.
+    bool context_launch_graph(const float* taps_dev, int n_new, int64_t pos0, std::string& err);
+    bool draft_block_launch(int n_new, int64_t pos0, int32_t anchor, std::string& err, const SampleParams& sp,
+                            int32_t t1 = -1, const float* h_mtp_dev = nullptr);
+    bool draft_block_launch(int n_new, int64_t pos0, int32_t anchor, std::string& err) {
+        return draft_block_launch(n_new, pos0, anchor, err, SampleParams{});
+    }
+
     /// draft() in two halves: draft_launch queues the round's graph and returns, draft_finish waits and reads the picks.  Several drafters (batch slots, each on its
     /// own stream) can launch first and finish after, so their graphs run at the same time.
-    bool draft_launch(const float* taps_dev, int n_new, int64_t pos0, int32_t anchor, std::string& err, const SampleParams& sp);
+    bool draft_launch(const float* taps_dev, int n_new, int64_t pos0, int32_t anchor, std::string& err, const SampleParams& sp,
+                      int32_t t1 = -1, const float* h_mtp_dev = nullptr);
     bool draft_launch(const float* taps_dev, int n_new, int64_t pos0, int32_t anchor, std::string& err) {
         return draft_launch(taps_dev, n_new, pos0, anchor, err, SampleParams{});
     }
@@ -184,6 +194,8 @@ private:
     bool record_context(const float* taps, int n, cudaStream_t cs, std::string& err, bool rope = true);
     bool record_block(cudaStream_t cs, std::string& err, bool rope = true);
     bool capture(int n, const float* taps, std::string& err);
+    bool capture_ctx(int n, const float* taps, std::string& err);
+    bool capture_blk(std::string& err);
     bool alloc(std::string& err);
     struct Prof;
     Prof* prof_ = nullptr;
@@ -203,6 +215,7 @@ private:
     bool make_streams(std::string& err);
     uint64_t vram_ = 0;
     bool q4_ = false;   // the pack's matrices are Q4_0 (tools/dflash2_pack.py --q4_0)
+    bool dmtp_t1_fusion_ = false;   // Piggy12/Qwen3.8-next-120b-dmtp: mtp_prefix_conditioner T1 fusion residual
     int N_ = 2560, L_ = 5, NH_ = 32, NKV_ = 8, HD_ = 128, I_ = 7680, window_ = 2048, group_ = 16, rank_ = 256, mask_token_ = 0;
     float theta_ = 10000.0f, eps_ = 1e-6f;
     std::vector<int> taps_;
@@ -240,11 +253,13 @@ private:
     bool fork_ = false;             ///< recording the forked graph: layer l's attention waits for ev_ctx_[l]
     float *fcy_ = nullptr, *hctx_ = nullptr, *kc_ = nullptr, *vc_ = nullptr;
     float *h_ = nullptr, *xn_ = nullptr, *xc_ = nullptr, *dyn_ = nullptr, *q_ = nullptr, *qn_ = nullptr, *k_ = nullptr, *v_ = nullptr, *kblk_ = nullptr;
-    float *ao_ = nullptr, *o_ = nullptr, *gate_ = nullptr, *up_ = nullptr, *mlp_ = nullptr, *part_ = nullptr, *fn_ = nullptr;
+    float *ao_ = nullptr, *o_ = nullptr, *gate_ = nullptr, *up_ = nullptr, *mlp_ = nullptr, *part_ = nullptr, *fn_ = nullptr, *dmtp_hmtp_ = nullptr;
     float *logits_ = nullptr, *topval_ = nullptr, *hsel_ = nullptr, *out_prob_ = nullptr, *out_cand_sc_ = nullptr;
     int32_t *toptok_ = nullptr, *out_tok_ = nullptr, *out_cand_tok_ = nullptr;
     uint32_t* topscratch_ = nullptr;
     cudaGraphExec_t exec_[kRows + 1] = {};
+    cudaGraphExec_t exec_ctx_[kRows + 1] = {};
+    cudaGraphExec_t exec_blk_ = nullptr;
     const float* graph_taps_ = nullptr;
     int ndraft_ = kDrafts;          ///< drafts a window can use (set_max_drafts)
     int64_t have_ctx_ = 0;

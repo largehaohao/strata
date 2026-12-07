@@ -1739,6 +1739,11 @@ __global__ void tap_gr_kernel(const float* __restrict__ R, int64_t R_stride, con
     out[(size_t) r * out_stride + i] = (rs + bo[(size_t) r * bo_stride + i] * wsum) / (float) hc;
 }
 
+__global__ void add_row_kernel(float* __restrict__ dst, const float* __restrict__ src, int N) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < N) dst[i] += src[i];
+}
+
 }  // namespace
 
 void df2_tap_gr(const float* R, int64_t R_stride, const float* bo, int64_t bo_stride, const float* inject, int64_t inj_stride, float* out, int64_t out_stride,
@@ -2074,6 +2079,11 @@ void df2_select(const float* hp, const float* unary, const int32_t* tok, const u
 void df2_tap_rows(const float* R, float* out, int64_t out_stride, int64_t n_embd, int hc, int rows, void* stream) {
     tap_rows_kernel<<<dim3((unsigned) ((n_embd + 255) / 256), rows), 256, 0, (cudaStream_t) stream>>>(R, out, out_stride, n_embd, hc);
     check("tap_rows");
+}
+
+void df2_add_row(float* dst, const float* src, int N, void* stream) {
+    add_row_kernel<<<(N + 255) / 256, 256, 0, (cudaStream_t) stream>>>(dst, src, N);
+    check("add_row");
 }
 
 }  // namespace strata::kernels

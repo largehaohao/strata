@@ -143,6 +143,9 @@ def pack(st_path, cfg_path, out_path, say=print, q4=False, q4_selector=False):
             vec(p + n + ".weight")
         vec(p + "attention_conv.base_kernel")
         vec(p + "mlp_conv.base_kernel")
+    is_dmtp = bool(dc.get("mtp_t1_fusion") and dc.get("mtp_t1_residual")) or (
+        "mtp_prefix_conditioner.linear_fc.weight" in f.header
+    )
     mat("candidate_selector.hidden_projection.weight")
     for n in ("predecessor_codebook", "successor_codebook"):
         if q4_selector:   # --q4_0-selector: ggml Q4_0 rows in block order (NOT tiled): 8 blocks of 18 bytes a row of 256, the community GGUF's selector_* bytes
@@ -151,14 +154,22 @@ def pack(st_path, cfg_path, out_path, say=print, q4=False, q4_selector=False):
             continue
         a = raw_bf16(f, "candidate_selector." + n)
         add("candidate_selector." + n, "bf16", a.shape, a.tobytes())
+    if is_dmtp:
+        vec("mtp_prefix_conditioner.norm1.weight")
+        vec("mtp_prefix_conditioner.norm2.weight")
+        mat("mtp_prefix_conditioner.linear_fc.weight")
 
+    rope_theta = cfg["rope_parameters"]["rope_theta"] if "rope_parameters" in cfg else cfg["rope_theta"]
     meta = {
         "hidden": cfg["hidden_size"], "layers": L, "heads": cfg["num_attention_heads"], "kv_heads": cfg["num_key_value_heads"],
-        "head_dim": cfg["head_dim"], "inter": cfg["intermediate_size"], "window": cfg["sliding_window"], "rope_theta": cfg["rope_parameters"]["rope_theta"],
+        "head_dim": cfg["head_dim"], "inter": cfg["intermediate_size"], "window": dc.get("swa_window_size", cfg["sliding_window"]), "rope_theta": rope_theta,
         "eps": cfg["rms_norm_eps"], "block": dc["block_size"], "conv_group": dc["conv_group_size"], "conv_kernel": dc["conv_kernel_size"],
         "mask_token": dc["mask_token_id"], "rank": dc["selector_rank"], "top_k": dc["selector_top_k"], "taps": dc["target_layer_ids"],
-        "vocab": cfg["vocab_size"], "source": "incoai/Qwen3.8-Flash-Next-DFlash2 a22a1744",
+        "vocab": cfg["vocab_size"], "source": "Piggy12/Qwen3.8-next-120b-dmtp" if is_dmtp else "incoai/Qwen3.8-Flash-Next-DFlash2 a22a1744",
     }
+    if is_dmtp:
+        meta["mtp_t1_fusion"] = 1
+        meta["scored_slots"] = len(dc.get("scored_query_slots") or list(range(1, dc["block_size"])))
     # offsets: relative to the end of the (padded) index; 256-byte aligned
     off = 0
     for t in tensors:

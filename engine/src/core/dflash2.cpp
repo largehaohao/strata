@@ -45,6 +45,9 @@ Dflash2Drafter::~Dflash2Drafter() {
     if (cs_) cudaStreamSynchronize(cs_);
     for (cudaGraphExec_t& e : exec_)
         if (e) cudaGraphExecDestroy(e);
+    for (cudaGraphExec_t& e : exec_ctx_)
+        if (e) cudaGraphExecDestroy(e);
+    if (exec_blk_) cudaGraphExecDestroy(exec_blk_);
     auto fr = [](void* p) { if (p) cudaFree(p); };
     if (h_logq_) cudaFreeHost(h_logq_);
     if (h_logd_) cudaFreeHost(h_logd_);
@@ -53,7 +56,7 @@ Dflash2Drafter::~Dflash2Drafter() {
     fr(landing_); if (dpend_) cudaFreeHost(dpend_); fr(tag_); fr(d_meta_); fr(xq_); fr(xil_); fr(xqp_); fr(xdp_); fr(xqc_); fr(xdc_); fr(rt_ctx_); fr(rope_inv_);
     for (int l = 0; l < 8; ++l) { fr(kring_[l]); fr(vring_[l]); }
     fr(fcy_); fr(hctx_); fr(kc_); fr(vc_); fr(h_); fr(xn_); fr(xc_); fr(dyn_); fr(q_); fr(qn_); fr(k_); fr(v_); fr(kblk_); fr(ao_); fr(o_);
-    fr(gate_); fr(up_); fr(mlp_); fr(part_); fr(fn_); fr(logits_); fr(topval_); fr(hsel_); fr(toptok_); fr(topscratch_);
+    fr(gate_); fr(up_); fr(mlp_); fr(part_); fr(fn_); fr(dmtp_hmtp_); fr(logits_); fr(topval_); fr(hsel_); fr(toptok_); fr(topscratch_);
     if (!dhead_shared_ && !blob_shared_) { fr(dvocab_); fr(dhead_); }
     if (h_meta_) cudaFreeHost(h_meta_);
     if (h_out_) cudaFreeHost(h_out_);
@@ -218,6 +221,7 @@ bool Dflash2Drafter::load(const std::string& path, int device, std::string& err)
             else if (key == "rank") rank_ = std::atoi(c);
             else if (key == "mask_token") mask_token_ = std::atoi(c);
             else if (key == "vocab") vocab_ = std::atoll(c);
+            else if (key == "mtp_t1_fusion") dmtp_t1_fusion_ = std::atoi(c) != 0;
             else if (key == "taps") {
                 taps_.clear();
                 for (const char* q = c; *q;) { taps_.push_back(std::atoi(q)); while (*q && *q != ',') ++q; if (*q == ',') ++q; }
@@ -232,6 +236,10 @@ bool Dflash2Drafter::load(const std::string& path, int device, std::string& err)
     if (tensors_.empty() || NH_ != 32 || NKV_ != 8 || HD_ != 128 || rank_ != 256 || N_ != 2560 || L_ > 8 || window_ + 16 > kRing) {
         err = "dflash2: the pack's shape is not the Flash-Next drafter this engine was written for";
         return false;
+    }
+    if (!dmtp_t1_fusion_) {
+        for (const Tensor& t : tensors_)
+            if (t.name == "mtp_prefix_conditioner.linear_fc.weight") { dmtp_t1_fusion_ = true; break; }
     }
     if (cudaMalloc((void**) &blob_, total) != cudaSuccess) { err = "dflash2: the pack does not fit in VRAM (" + std::to_string(total >> 20) + " MiB)"; return false; }
     vram_ += total;
@@ -317,6 +325,7 @@ bool Dflash2Drafter::alloc(std::string& err) {
               dev(&part_, (size_t) kernels::kDf2MaxChunks * 8 * 32 * 130) && dev(&fn_, B * N_) && dev(&topval_, kDrafts * 16) && dev(&toptok_, kDrafts * 16) &&
               dev(&hsel_, kDrafts * rank_) && dev(&topscratch_, (size_t) kDrafts * kernels::kDf2TopBlocks * kernels::kDf2TopK * 2);
     ok = ok && dev(&landing_, (size_t) kRows * std::max<size_t>(taps_.size(), 1) * (size_t) N_);
+    if (dmtp_t1_fusion_) ok = ok && dev(&dmtp_hmtp_, N_);
     for (int l = 0; ok && l < L_; ++l) ok = dev(&kring_[l], (size_t) kRing * NKV_ * HD_) && dev(&vring_[l], (size_t) kRing * NKV_ * HD_);
     if (!ok) { err = "dflash2: the drafter's buffers do not fit in VRAM"; return false; }
     void* hd = nullptr;
@@ -343,6 +352,7 @@ bool Dflash2Drafter::alloc(std::string& err) {
     cudaMemset(xdp_, 0, ((size_t) 5 * N_ / 32 * 8 + 64) * 4);
     cudaMemset(xqc_, 0, (size_t) 5 * N_ * 8 + 4096);
     cudaMemset(xdc_, 0, ((size_t) 5 * N_ / 32 * 8 + 64) * 4);
+    if (dmtp_hmtp_) cudaMemset(dmtp_hmtp_, 0, (size_t) N_ * 4);
     for (int l = 0; l < L_; ++l) { cudaMemset(kring_[l], 0, (size_t) kRing * NKV_ * HD_ * 4); cudaMemset(vring_[l], 0, (size_t) kRing * NKV_ * HD_ * 4); }
     return cudaDeviceSynchronize() == cudaSuccess;
 }
@@ -547,6 +557,14 @@ bool Dflash2Drafter::record_block(cudaStream_t cs, std::string& err, bool rope) 
         stamp("df2_rope_table");
         embed_(d_meta_ + 24, B, h_, cs);
         stamp("embed_");
+        if (dmtp_t1_fusion_) {
+            df2_rms_quant(h_ + N_, f32("mtp_prefix_conditioner.norm1.weight"), nullptr, 1, N_, eps_, xqp_, xdp_, cs);
+            df2_rms_quant(dmtp_hmtp_, f32("mtp_prefix_conditioner.norm2.weight"), nullptr, 1, N_, eps_,
+                          xqp_ + N_, xdp_ + N_ / 32, cs);
+            gemm({"mtp_prefix_conditioner.linear_fc.weight"}, {o_}, 1, cs, xqp_, xdp_);
+            df2_add_row(h_ + N_, o_, N_, cs);
+            stamp("dmtp_cond");
+        }
         df2_rms_quant(h_, f32("layers.0.input_layernorm.weight"), xn_, B, N_, eps_, xqp_, xdp_, cs);
         stamp("df2_rms_quant");
         for (int l = 0; l < L_; ++l) {
@@ -658,13 +676,55 @@ bool Dflash2Drafter::capture(int n, const float* taps, std::string& err) {
     return true;
 }
 
+bool Dflash2Drafter::capture_ctx(int n, const float* taps, std::string& err) {
+    if (exec_ctx_[n]) return true;
+    if (cudaStreamBeginCapture(cs_, cudaStreamCaptureModeThreadLocal) != cudaSuccess) { err = "dflash2: begin capture ctx"; return false; }
+    kernels::copy_i32_from_mapped(d_meta_, m_meta_, 20, cs_);
+    kernels::df2_rope_table_inv(d_meta_, n, rope_inv_, rt_ctx_, cs_);
+    fork_ = false;
+    bool ok = record_context(taps, n, cs_, err, false);
+    cudaGraph_t graph = nullptr;
+    const cudaError_t ce = cudaStreamEndCapture(cs_, &graph);
+    if (!ok) { if (graph) cudaGraphDestroy(graph); return false; }
+    if (ce != cudaSuccess || cudaGraphInstantiate(&exec_ctx_[n], graph, 0) != cudaSuccess) {
+        if (graph) cudaGraphDestroy(graph);
+        err = std::string("dflash2: capture ctx: ") + cudaGetErrorString(ce);
+        return false;
+    }
+    cudaGraphDestroy(graph);
+    cudaGraphUpload(exec_ctx_[n], cs_);
+    cudaStreamSynchronize(cs_);
+    return true;
+}
+
+bool Dflash2Drafter::capture_blk(std::string& err) {
+    if (exec_blk_) return true;
+    if (cudaStreamBeginCapture(cs_, cudaStreamCaptureModeThreadLocal) != cudaSuccess) { err = "dflash2: begin capture blk"; return false; }
+    kernels::copy_i32_from_mapped(d_meta_ + 8, m_meta_ + 8, 40, cs_);
+    kernels::df2_rope_table_inv(d_meta_ + 8, kRows, rope_inv_, rt_blk_, cs_);
+    fork_ = false;
+    bool ok = record_block(cs_, err, false);
+    cudaGraph_t graph = nullptr;
+    const cudaError_t ce = cudaStreamEndCapture(cs_, &graph);
+    if (!ok) { if (graph) cudaGraphDestroy(graph); return false; }
+    if (ce != cudaSuccess || cudaGraphInstantiate(&exec_blk_, graph, 0) != cudaSuccess) {
+        if (graph) cudaGraphDestroy(graph);
+        err = std::string("dflash2: capture blk: ") + cudaGetErrorString(ce);
+        return false;
+    }
+    cudaGraphDestroy(graph);
+    cudaGraphUpload(exec_blk_, cs_);
+    cudaStreamSynchronize(cs_);
+    return true;
+}
+
 bool Dflash2Drafter::clone_alloc(const Dflash2Drafter& parent, std::string& err) {
     if (parent.blob_ == nullptr) { err = "dflash2: the parent drafter has no pack loaded"; return false; }
     device_ = parent.device_;
     const OnDevice on_device(device_);
     N_ = parent.N_; L_ = parent.L_; NH_ = parent.NH_; NKV_ = parent.NKV_; HD_ = parent.HD_; I_ = parent.I_; window_ = parent.window_;
     group_ = parent.group_; rank_ = parent.rank_; mask_token_ = parent.mask_token_; theta_ = parent.theta_; eps_ = parent.eps_;
-    taps_ = parent.taps_; vocab_ = parent.vocab_; q4_ = parent.q4_; tensors_ = parent.tensors_;
+    taps_ = parent.taps_; vocab_ = parent.vocab_; q4_ = parent.q4_; dmtp_t1_fusion_ = parent.dmtp_t1_fusion_; tensors_ = parent.tensors_;
     blob_ = parent.blob_; blob_shared_ = true;
     return make_streams(err) && alloc(err);
 }
@@ -748,6 +808,7 @@ void Dflash2Drafter::set_max_drafts(int n) {
     cudaDeviceSynchronize();
     for (auto& e : exec_)
         if (e) { cudaGraphExecDestroy(e); e = nullptr; }
+    if (exec_blk_) { cudaGraphExecDestroy(exec_blk_); exec_blk_ = nullptr; }
     graph_taps_ = nullptr;
     ndraft_ = n;
 }
@@ -757,9 +818,15 @@ bool Dflash2Drafter::prepare(const float* taps, std::string& err) {
     if (prof_ != nullptr) return true;   // the profile runs without graphs
     const OnDevice on_device(device_);
     const Clock::time_point t0 = Clock::now();
-    for (int i = 0; i < 8; ++i) h_meta_[i] = i;
+    for (int i = 0; i < 8; ++i) { h_meta_[i] = i; h_meta_[8 + i] = i + kRows; }
+    h_meta_[32] = 0;
     for (int n = 1; n <= kRows; ++n)
         if (!capture(n, taps, err)) return false;
+    if (dmtp_t1_fusion_) {
+        for (int n = 1; n <= kRows; ++n)
+            if (!capture_ctx(n, taps, err)) return false;
+        if (!capture_blk(err)) return false;
+    }
     graph_taps_ = taps;
     ms_capture = ms_since(t0);
     return true;
@@ -838,6 +905,8 @@ void Dflash2Drafter::init_ring_log() {
 }
 
 void Dflash2Drafter::reset() {
+    std::string tmp;
+    (void) context_wait(tmp);
     have_ctx_ = 0;
     cur_ = Lineage{};
     stash_.clear();
@@ -1170,11 +1239,111 @@ bool Dflash2Drafter::context_wait(std::string& err) {
     return true;
 }
 
+bool Dflash2Drafter::context_launch_graph(const float* taps, int n_new, int64_t pos0, std::string& err) {
+    if (!bound_) { err = "dflash2: not bound"; return false; }
+    if (n_new < 1 || n_new > kRows) { err = "dflash2: context_launch_graph rows out of range"; return false; }
+    if (!context_wait(err)) return false;
+    const OnDevice on_device(device_);
+    if (graph_taps_ != nullptr && graph_taps_ != taps) { err = "dflash2: the taps buffer moved after capture"; return false; }
+    if (!prof_ && !exec_ctx_[n_new]) {
+        for (int i = 0; i < 8; ++i) h_meta_[i] = (int32_t) (pos0 + i);
+        if (!capture_ctx(n_new, taps, err)) return false;
+        graph_taps_ = taps;
+    }
+    for (int i = 0; i < 8; ++i) h_meta_[i] = (int32_t) (pos0 + std::min(i, n_new - 1));
+    h_meta_[18] = epoch_;
+    std::atomic_thread_fence(std::memory_order_seq_cst);
+    log_stage(pos0, n_new);
+    if (prof_) {
+        kernels::copy_i32_from_mapped(d_meta_, m_meta_, 20, cs_);
+        if (!record_context(taps, n_new, cs_, err)) return false;
+    } else if (cudaGraphLaunch(exec_ctx_[n_new], cs_) != cudaSuccess) {
+        err = std::string("dflash2 ctx: ") + cudaGetErrorString(cudaGetLastError());
+        return false;
+    }
+    (void) cudaStreamQuery(cs_);
+    ctx_pending_ = true;
+    have_ctx_ = std::max<int64_t>(have_ctx_, pos0 + n_new);
+    ring_hi_ = std::max<int64_t>(ring_hi_, pos0 + n_new);
+    return true;
+}
+
+bool Dflash2Drafter::draft_block_launch(int n_new, int64_t pos0, int32_t anchor, std::string& err, const SampleParams& sp,
+                                        int32_t t1, const float* h_mtp_dev) {
+    if (!bound_) { err = "dflash2: not bound"; return false; }
+    if (n_new < 1 || n_new > kRows) { err = "dflash2: draft rows out of range"; return false; }
+    const OnDevice on_device(device_);
+    const Clock::time_point t0 = Clock::now();
+    if (!prof_ && !exec_blk_) {
+        if (!context_wait(err)) return false;
+        const int64_t s0 = pos0 + n_new;
+        for (int i = 0; i < 8; ++i) h_meta_[8 + i] = (int32_t) (s0 + i);
+        h_meta_[32] = 0;
+        if (!capture_blk(err)) return false;
+    }
+    ctx_pending_ = false;
+    const int64_t s = pos0 + n_new;
+    for (int i = 0; i < 8; ++i) h_meta_[8 + i] = (int32_t) (s + i);
+    const bool use_t1 = dmtp_t1_fusion_ && t1 >= 0;
+    h_meta_[16] = use_t1 ? t1 : anchor;
+    h_meta_[17] = (int32_t) s;
+    h_meta_[24] = anchor;
+    if (use_t1) {
+        h_meta_[25] = t1;
+        for (int i = 2; i < 8; ++i) h_meta_[24 + i] = mask_token_;
+        if (h_mtp_dev != nullptr && dmtp_hmtp_ != nullptr) {
+            if (cudaMemcpyAsync(dmtp_hmtp_, h_mtp_dev, (size_t) N_ * sizeof(float), cudaMemcpyDeviceToDevice, cs_) != cudaSuccess) {
+                err = "dflash2: h_MTP copy failed";
+                return false;
+            }
+        } else if (dmtp_hmtp_ != nullptr) {
+            cudaMemsetAsync(dmtp_hmtp_, 0, (size_t) N_ * sizeof(float), cs_);
+        }
+    } else {
+        for (int i = 1; i < 8; ++i) h_meta_[24 + i] = mask_token_;
+        if (dmtp_t1_fusion_ && dmtp_hmtp_ != nullptr)
+            cudaMemsetAsync(dmtp_hmtp_, 0, (size_t) N_ * sizeof(float), cs_);
+    }
+    h_meta_[32] = sp.enabled ? 1 : 0;
+    if (sp.enabled) {
+        h_meta_[33] = sp.top_k;
+        std::memcpy(&h_meta_[34], &sp.temp, 4);
+        std::memcpy(&h_meta_[35], &sp.top_p, 4);
+        std::memcpy(&h_meta_[36], &sp.min_p, 4);
+        for (int i = 0; i < kDrafts; ++i) std::memcpy(&h_meta_[37 + i], &sp.u[i], 4);
+    }
+    for (int i = 0; i < kDrafts; ++i) { ((volatile int32_t*) h_out_)[i] = -1; }
+    std::atomic_thread_fence(std::memory_order_seq_cst);
+    if (timing_) cudaEventRecord(ev_a_, cs_);
+    if (prof_) {
+        cudaStreamSynchronize(cs_);
+        log_flush();
+        for (cudaEvent_t e : prof_->ev) cudaEventDestroy(e);
+        prof_->ev.clear();
+        prof_->name.clear();
+        kernels::copy_i32_from_mapped(d_meta_ + 8, m_meta_ + 8, 40, cs_);
+        stamp("start");
+        if (!record_block(cs_, err)) return false;
+        prof_collect();
+    } else if (cudaGraphLaunch(exec_blk_, cs_) != cudaSuccess) {
+        err = std::string("dflash2 draft blk: ") + cudaGetErrorString(cudaGetLastError());
+        return false;
+    }
+    if (timing_) cudaEventRecord(ev_b_, cs_);
+    (void) cudaStreamQuery(cs_);
+    launch_t0_ = t0;
+    launch_n_ = n_new;
+    launch_pos0_ = pos0;
+    launched_ = true;
+    return true;
+}
+
 bool Dflash2Drafter::draft(const float* taps, int n_new, int64_t pos0, int32_t anchor, int32_t* drafts, float* probs, std::string& err) {
     return draft_launch(taps, n_new, pos0, anchor, err) && draft_finish(drafts, probs, err);
 }
 
-bool Dflash2Drafter::draft_launch(const float* taps, int n_new, int64_t pos0, int32_t anchor, std::string& err, const SampleParams& sp) {
+bool Dflash2Drafter::draft_launch(const float* taps, int n_new, int64_t pos0, int32_t anchor, std::string& err, const SampleParams& sp,
+                                  int32_t t1, const float* h_mtp_dev) {
     if (!bound_) { err = "dflash2: not bound"; return false; }
     if (!context_wait(err)) return false;
     if (n_new < 1 || n_new > kRows) { err = "dflash2: draft rows out of range"; return false; }
@@ -1190,11 +1359,27 @@ bool Dflash2Drafter::draft_launch(const float* taps, int n_new, int64_t pos0, in
     }
     const int64_t s = pos0 + n_new;
     for (int i = 0; i < 8; ++i) { h_meta_[i] = (int32_t) (pos0 + std::min(i, n_new - 1)); h_meta_[8 + i] = (int32_t) (s + i); }
-    h_meta_[16] = anchor;
+    const bool use_t1 = dmtp_t1_fusion_ && t1 >= 0;
+    h_meta_[16] = use_t1 ? t1 : anchor;
     h_meta_[18] = epoch_;
     h_meta_[17] = (int32_t) s;
     h_meta_[24] = anchor;
-    for (int i = 1; i < 8; ++i) h_meta_[24 + i] = mask_token_;
+    if (use_t1) {
+        h_meta_[25] = t1;
+        for (int i = 2; i < 8; ++i) h_meta_[24 + i] = mask_token_;
+        if (h_mtp_dev != nullptr && dmtp_hmtp_ != nullptr) {
+            if (cudaMemcpyAsync(dmtp_hmtp_, h_mtp_dev, (size_t) N_ * sizeof(float), cudaMemcpyDeviceToDevice, cs_) != cudaSuccess) {
+                err = "dflash2: h_MTP copy failed";
+                return false;
+            }
+        } else if (dmtp_hmtp_ != nullptr) {
+            cudaMemsetAsync(dmtp_hmtp_, 0, (size_t) N_ * sizeof(float), cs_);
+        }
+    } else {
+        for (int i = 1; i < 8; ++i) h_meta_[24 + i] = mask_token_;
+        if (dmtp_t1_fusion_ && dmtp_hmtp_ != nullptr)
+            cudaMemsetAsync(dmtp_hmtp_, 0, (size_t) N_ * sizeof(float), cs_);
+    }
     h_meta_[32] = sp.enabled ? 1 : 0;
     if (sp.enabled) {
         h_meta_[33] = sp.top_k;

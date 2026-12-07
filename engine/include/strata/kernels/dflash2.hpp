@@ -113,4 +113,7 @@ void df2_tap_gr(const float* R, int64_t R_stride, const float* bo, int64_t bo_st
 /// out[r][:n_embd] = the mean of the hc streams of row r of R ([rows][hc][n_embd]) written to out + r * out_stride (a tap slot).
 void df2_tap_rows(const float* R, float* out, int64_t out_stride, int64_t n_embd, int hc, int rows, void* stream);
 
+/// dst[i] += src[i] for i < N (used for DMTP T1 residual injection).
+void df2_add_row(float* dst, const float* src, int N, void* stream);
+
 }  // namespace strata::kernels

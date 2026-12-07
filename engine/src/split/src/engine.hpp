@@ -96,6 +96,7 @@ public:
     // the draft layer: its buffers and K/V on every card. Make the Mtp before this Engine: the Engine sizes its arena
     // from the VRAM left after the draft layer's weights are already on the cards
     void mtp_attach(const Mtp& mtp);
+    bool mtp_on() const { return mtp_ != nullptr; }
     // one draft-layer window: T rows of a source residual (from_main: rows src_row.. of the last verify window's final
     // residuals; else the draft layer's own row src_row from the window before), paired with tokens (the token after
     // each row), at cells pos0 .. pos0 + T - 1. Returns the draft for the token after the last row's: the draft head's
@@ -128,8 +129,12 @@ public:
     // segment into a host ring per lane that the drafter takes at its first round
     void df2_attach(df2::Bridge& br);
     bool df2_on() const { return df2_ != nullptr; }
+    bool df2_is_dmtp() const;
     struct Df2Req {
         int lane = 0, row0 = 0, used = 1, pos0 = 0, anchor = 0;   // rows row0 .. row0 + used - 1 of the last window were kept, the first at position pos0
+        int t1 = -1;
+        bool use_hmtp = false;
+        bool ctx_started = false;
         bool sample = false;
         float temp = 1.0f, top_p = 1.0f, min_p = 0.0f;
         int top_k = 0;
@@ -139,6 +144,7 @@ public:
         int cand_tokens[df2::kDrafts * 16] = {};
         float cand_scores[df2::kDrafts * 16] = {};
     };
+    bool df2_context_start(int lane, int row0, int used, int pos0);
     // one round for each lane in turn (launched together, finished together). Throws on a failure of the drafter
     void df2_draft(std::vector<Df2Req>& reqs);
     // the kept rows' taps (as df2_draft takes them) put by without a drafter round: they wait in the lane's host ring and the next round replays them

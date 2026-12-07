@@ -172,6 +172,45 @@ class PackWithoutTorch(unittest.TestCase):
         self.pack(b)
         self.assertEqual(a.read_bytes(), b.read_bytes(), "byte for byte the same file")
 
+    def test_qwen38_dmtp_t1_fusion_pack_and_selector_q4(self):
+        rng = np.random.default_rng(19)
+        r = lambda *shape: rng.standard_normal(shape).astype(np.float32) * 0.1
+        arr = tensors()
+        arr["mtp_prefix_conditioner.norm1.weight"] = r(H)
+        arr["mtp_prefix_conditioner.norm2.weight"] = r(H)
+        arr["mtp_prefix_conditioner.linear_fc.weight"] = r(H, H * 2)
+        cfg = json.loads(json.dumps(CFG))
+        cfg.pop("rope_parameters")
+        cfg["rope_theta"] = 10000.0
+        cfg["sliding_window"] = 2049
+        cfg["dflash_config"].update({
+            "swa_window_size": 2048,
+            "mtp_t1_fusion": True,
+            "mtp_t1_residual": True,
+            "scored_query_slots": [1, 2, 3, 4, 5, 6, 7],
+        })
+        st = self.dir / "dmtp.safetensors"
+        cp = self.dir / "dmtp_config.json"
+        write_safetensors(st, arr)
+        cp.write_text(json.dumps(cfg))
+        q4_bf16 = self.dir / "dmtp_q4.pack"
+        q4_sel = self.dir / "dmtp_selq4.pack"
+        new.pack(str(st), str(cp), str(q4_bf16), say=lambda *_: None, q4=True)
+        new.convert_selector_q4(str(q4_bf16), str(q4_sel), say=lambda *_: None)
+        data = q4_sel.read_bytes()
+        version, index_len = struct.unpack("<II", data[4:12])
+        self.assertEqual(version, 1)
+        index = data[12:12 + index_len].decode().splitlines()
+        self.assertIn("cfg window 2048", index)
+        self.assertIn("cfg mtp_t1_fusion 1", index)
+        self.assertIn("cfg scored_slots 7", index)
+        tmap = {l.split()[1]: l.split() for l in index if l.startswith("t ")}
+        self.assertEqual(tmap["mtp_prefix_conditioner.norm1.weight"][2], "f32")
+        self.assertEqual(tmap["mtp_prefix_conditioner.norm2.weight"][2], "f32")
+        self.assertEqual(tmap["mtp_prefix_conditioner.linear_fc.weight"][2], "q4_0")
+        self.assertEqual(tmap["candidate_selector.predecessor_codebook"][2], "q4_0")
+        self.assertEqual(tmap["candidate_selector.successor_codebook"][2], "q4_0")
+
 
 if __name__ == "__main__":
     unittest.main()

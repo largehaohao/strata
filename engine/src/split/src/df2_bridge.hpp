@@ -34,6 +34,7 @@ public:
               int head_type, std::function<void(int, float*)> embed, std::string& err);
     int device() const;
     int lanes() const;
+    bool is_dmtp() const;
     const std::vector<int>& tap_layers() const;   // {5, 15, 25, 35, 45}
     uint64_t vram_bytes() const;                  // everything it holds on its card
 
@@ -45,6 +46,8 @@ public:
     void* stream(int lane) const;
     // the committed rows' taps (device, [n][kTaps * kNEmbd]) for positions pos0 ... into lane's ring; waits
     bool context(int lane, const float* taps_dev, int64_t n, int64_t pos0, std::string& err);
+    // async context update for DMTP overlap (stages landing(lane) -> ring on drafter stream without waiting)
+    bool context_start(int lane, int n_new, int64_t pos0, std::string& err);
     struct SampleSpec {
         bool enabled = false;
         float temp = 1.0f, top_p = 1.0f, min_p = 0.0f;
@@ -52,7 +55,8 @@ public:
         float u[kDrafts] = {};
     };
     // one round: rows 0..n_new-1 of landing(lane) are the committed rows at pos0 ..., anchor the last committed token (at pos0 + n_new)
-    bool launch(int lane, int n_new, int64_t pos0, int anchor, std::string& err, const SampleSpec& ss);
+    bool launch(int lane, int n_new, int64_t pos0, int anchor, std::string& err, const SampleSpec& ss,
+                int t1 = -1, const float* h_mtp_dev = nullptr, bool ctx_started = false);
     bool launch(int lane, int n_new, int64_t pos0, int anchor, std::string& err) {
         return launch(lane, n_new, pos0, anchor, err, SampleSpec{});
     }

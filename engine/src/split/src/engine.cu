@@ -1635,6 +1635,7 @@ void Engine::df2_attach(df2::Bridge& br) {
     }
     ck(cudaSetDevice(cb_[0]->dev), "set");
     df2_tapw_ = dalloc<float>((size_t) MAXT * df2::kTaps * df2::kNEmbd);
+    if (br.is_dmtp()) cb_[0]->df2_hmtp = dalloc<float>(N);
     df2_lane_.assign((size_t) br.lanes(), Df2Lane{});
     df2_ = &br;
 }
@@ -1785,6 +1786,8 @@ void Engine::mtp_enqueue(int T, bool head, bool candidates, bool skip_pen, bool 
         const MtpCard& mc = mtp_->cards[c];
         ck(cudaSetDevice(b.dev), "set");
         hc_read(b.mtp_R, b.bo_f, b.inj_f, mc.mix_norm, mc.mix_down, mc.mix_up, nullptr, eps, b.mixed, b.inj_a, b.hcs, b.ring.err, T, b.st, b.xq);
+        if (c == 0 && b.df2_hmtp)
+            ck(cudaMemcpyAsync(b.df2_hmtp, b.mixed + (size_t) (T - 1) * N, (size_t) N * sizeof(float), cudaMemcpyDeviceToDevice, b.st), "df2 hmtp");
         if (mtp_last_head() && T > 1) {
             // draft_rows consumes only the final row. Keep its original output
             // slot for penalties, argmax, sampled candidates and host readback.
