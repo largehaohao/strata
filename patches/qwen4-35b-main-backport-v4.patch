@@ -1,0 +1,349 @@
+diff --git a/engine/src/kernels/cuda/fused_gr.cu b/engine/src/kernels/cuda/fused_gr.cu
+index 054e162..ba96ec9 100644
+--- a/engine/src/kernels/cuda/fused_gr.cu
++++ b/engine/src/kernels/cuda/fused_gr.cu
+@@ -10,6 +10,7 @@
+ #include "strata/core/bw_dense_defaults.hpp"
+ #include "strata/kernels/fused_gr.hpp"
+ #include "strata/kernels/bf16_bits.hpp"
++#include "strata/kernels/f16_bits.hpp"
+ #include "strata/kernels/verify_kernels.hpp"
+ #include "strata/kernels/gfx_arch.hpp"
+ #include "s26_tsum.cuh"
+@@ -4510,7 +4511,8 @@ __global__ void __launch_bounds__(256) gr_quantize_q8_0_kernel(const uint16_t* _
+     const float d = amax / 127.0f, id = d != 0.0f ? 1.0f / d : 0.0f;
+     uint8_t* o = out + b * 34;
+     if (lane == 0) {
+-        const unsigned short h = __half_as_ushort(__float2half_rn(d));
++        // Avoid nvcc/ptxas lowering __half_as_ushort(__float2half_rn(d)) + u8 byte store to F2I.U8.F16.TRUNC (see f16_bits.hpp).
++        const uint16_t h = strata::kernels::f16_from_f32(d);
+         o[0] = (uint8_t) (h & 255u);
+         o[1] = (uint8_t) (h >> 8);
+     }
+diff --git a/engine/src/kernels/cuda/s2_expert_grouped.cu b/engine/src/kernels/cuda/s2_expert_grouped.cu
+index e54c85e..5fbb96e 100644
+--- a/engine/src/kernels/cuda/s2_expert_grouped.cu
++++ b/engine/src/kernels/cuda/s2_expert_grouped.cu
+@@ -499,7 +499,8 @@ __global__ void cpu_order_quantize_kernel(const float* x, uint8_t* blocks, float
+     const float s = amax > 0.0f ? __fdiv_rn(amax, 127.0f) : 0.0f;
+     const float inv = s > 0.0f ? __fdiv_rn(1.0f, s) : 0.0f;
+     scales[c] = s;
+-    const uint16_t bits = __half_as_ushort(__float2half_rn(s));
++    // Avoid nvcc/ptxas lowering __half_as_ushort(__float2half_rn(s)) + u8 byte store to F2I.U8.F16.TRUNC (see f16_bits.hpp).
++    const uint16_t bits = strata::kernels::f16_from_f32(s);
+     out[0] = (uint8_t) bits;
+     out[1] = (uint8_t) (bits >> 8);
+     int sum = 0;
+diff --git a/engine/src/program/generate.cpp b/engine/src/program/generate.cpp
+index 26f7ecf..30871bf 100644
+--- a/engine/src/program/generate.cpp
++++ b/engine/src/program/generate.cpp
+@@ -9252,12 +9252,23 @@ int main(int argc, char** argv) {
+         // smaller K/IQ layers (1.3-3.1 MiB). Sizing auto slots from max_blob under-counts capacity by 40-150% and can
+         // push 6-12 GB cards below min_slots. Use the mean 256B-aligned layer blob when the pack is heterogeneous.
+         int64_t blob = max_blob;
+-        if (native_pack && !profile.empty() && !o.expert_cache_per_layer && g.n_layers > 0) {
++        if (native_pack && g.n_layers > 0) {
+             uint64_t sum_b = 0;
+-            for (int64_t l = 0; l < g.n_layers; ++l)
+-                sum_b += (((uint64_t) nib::slot_bytes(l) + 255ull) / 256ull) * 256ull;
++            int64_t min_b = max_blob;
++            for (int64_t l = 0; l < g.n_layers; ++l) {
++                const int64_t lb = (int64_t) ((((uint64_t) nib::slot_bytes(l) + 255ull) / 256ull) * 256ull);
++                sum_b += (uint64_t) lb;
++                if (lb < min_b) min_b = lb;
++            }
+             const int64_t avg_blob = (int64_t) (sum_b / (uint64_t) g.n_layers);
+-            if (avg_blob > 0 && avg_blob < max_blob) blob = avg_blob;
++            // REVIEW-NV M5: use the mean blob only where the cache opens with slots of that size: with a profile, with
++            // --expert-cache-per-layer, or for a heterogeneous pack without a profile when every expert fits at the per-layer size.
++            bool use_avg = !profile.empty() || o.expert_cache_per_layer;
++            if (!use_avg && min_b < max_blob && avg_blob > 0 && avg_blob < max_blob) {
++                const int64_t late_fit = strata::core::wddm_late_alloc_mib(wddm_discrete, strata::qwen_defaults_026(), strata::core::kLateAllocMib);
++                use_avg = strata::core::auto_cache_slots((int64_t) free_b, reserve, avg_blob, 1, late_fit).slots >= g.n_layers * g.n_expert;
++            }
++            if (use_avg && avg_blob > 0 && avg_blob < max_blob) blob = avg_blob;
+         }
+         // #496: the least a working cache needs (the verify window cannot start without one, #174): a cache too small to lend the prompt path a
+         // 256-token chunk's buffers (plus the 128 slots a loan leaves; one slot without --prefill) makes it allocate its own on top
+@@ -16459,6 +16470,7 @@ int main(int argc, char** argv) {
+         const int S_mtp_narrow = o.draft_auto ? std::min(S_mtp_wide, std::max(2, o.draft_mtp_spec)) : S_mtp_wide;
+         int S_mtp = S_mtp_wide;   // this request's (set when it starts)
+         int S_look = S;   // --draft auto: the widest window a prompt-lookup draft may make for this request (the MTP requests keep the MTP's width, as without DFlash2)
++        int df2_serve_win_cap = S;   // lowered at runtime if a DFlash2 verify window graph capture runs out of VRAM
+         if (use_mtp && S_mtp < S) mtp.set_max_drafts(S_mtp - 1);
+         // --pipeline-windows 2 loads the drafter with 8 rows: the serial loop's chain keeps its own length
+         else if (use_mtp && mtp.max_t() > S_mtp) mtp.set_max_drafts(S_mtp - 1);
+@@ -17165,7 +17177,9 @@ int main(int argc, char** argv) {
+         };
+         // one batch window over the active slots only (row t is the t-th active slot): an idle slot is not touched,
+         // so it keeps the conversation it holds
++        int batch_df2_win_cap = (int) strata::kernels::kVerifyMaxT;   // lowered at runtime if a batch DFlash2 graph capture runs out of VRAM
+         auto batch_step = [&]() -> bool {
++        retry_batch_df2:
+             int S = 0;
+             int rows[strata::kernels::kVerifyMaxT] = {};
+             int32_t tok[strata::kernels::kVerifyMaxT] = {}, outb[strata::kernels::kVerifyMaxT] = {};
+@@ -17175,7 +17189,9 @@ int main(int argc, char** argv) {
+             // Each MTP slot uses two rows; rotate slots when more than four are active.
+             int A = 0;
+             // (--batch-mtp: two rows a slot, at most kVerifyNarrowT; the plain windows hold up to kVerifyMaxT)
+-            const int win_cap = batch_mtp ? (int) strata::kernels::kVerifyNarrowT : (int) strata::kernels::kVerifyMaxT;
++            const int win_cap = batch_df2
++                                    ? std::min(batch_df2_win_cap, batch_mtp ? (int) strata::kernels::kVerifyNarrowT : (int) strata::kernels::kVerifyMaxT)
++                                    : batch_mtp ? (int) strata::kernels::kVerifyNarrowT : (int) strata::kernels::kVerifyMaxT;
+             int nrow[strata::kernels::kVerifyMaxT] = {};   // the rows slot a (the a-th active) holds: its token and its drafts
+             // DFlash2 slots: the rows beyond one a slot are SPARE; they carry the slots' drafts, shared evenly in slot order (so the layout of a window
+             // depends on which slots are active, not on the drafts: the captured batch graphs are reused).  More slots than rows: no drafts, the slots
+@@ -17228,6 +17244,7 @@ int main(int argc, char** argv) {
+                 }
+ #endif
+             }
++            const size_t saved_next_slot = next_slot;
+             for (size_t offset = 0; offset < bs.size(); ++offset) {
+                 const int b = (int) ((next_slot + offset) % bs.size());
+                 if (!bs[(size_t) b].active) continue;
+@@ -17294,6 +17311,14 @@ int main(int argc, char** argv) {
+             }
+             const Clock::time_point w0 = Clock::now();
+             if (!ver.run_slot_rows(rows, S, tok, pos, win_pool_fn, win_pool_user, outb, err) || drive.d.failed) {
++                if (batch_df2 && !drive.d.failed && S > A && err.find("out of memory") != std::string::npos) {
++                    batch_df2_win_cap = S - 1;
++                    std::fprintf(stderr, "strata batch: not enough VRAM left for an %d-row verify window: batch windows are %d rows at most from here\n",
++                                 S, batch_df2_win_cap);
++                    err.clear();
++                    next_slot = saved_next_slot;
++                    goto retry_batch_df2;
++                }
+                 std::printf("ERR %s\n", drive.d.failed && drive.d.fail ? drive.d.fail : err.c_str());
+                 return false;
+             }
+@@ -19070,8 +19095,8 @@ int main(int argc, char** argv) {
+                 }
+                 if (!req_df2 && !req_min_p_set && o.draft_mtp_min_p >= 0.0) req_spec_min_p = o.draft_mtp_min_p;
+                 if (req_df2 != policy_is_df2) { std::swap(policy, policy_idle); policy_is_df2 = req_df2; }
+-                S_mtp = req_df2 ? S_mtp_wide : S_mtp_narrow;
+-                S_look = req_df2 ? S : std::min(S, S_mtp_narrow);
++                S_mtp = req_df2 ? std::min(S_mtp_wide, df2_serve_win_cap) : S_mtp_narrow;
++                S_look = req_df2 ? std::min(S, df2_serve_win_cap) : std::min(S, S_mtp_narrow);
+                 if (use_mtp) mtp.set_max_drafts(S_mtp - 1);
+             }
+             if (req_prefill_only && (geni || o.batch > 0 || n < 2)) {
+@@ -22887,7 +22912,7 @@ int main(int argc, char** argv) {
+                     const int sx = policy.explore_window(T, std::min<int>(S_mtp, (int) drafts.size() + 1));
+                     if (sx > 0 && p + sx <= o.max_context) { T = sx; win_forced = true; }
+                 }
+-                const int T_mtp = T;
++                int T_mtp = T;
+                 T += chain_n;
+                 const bool timed_round = !first_window;
+                 const Clock::time_point round0 = Clock::now();
+@@ -23080,7 +23105,31 @@ int main(int argc, char** argv) {
+                 else if (strata::spec::mtp_q_applies(use_mtp, req_df2, use_mtp && mtp.prob(), from_sfx, first_window, T_mtp)) ver.set_spec_q(mtp.spec_q(), T_mtp - 1);   // only candidates the MTP drew
+                 const auto decode_pool_fn = use_mtp && mtp.prob() ? invariant_win_pool_fn : win_pool_fn;
+                 exit_if_gpu_fatal("");   // (the test hook counts windows here)
+-                if (!ver.run(T, window.data(), p, decode_pool_fn, win_pool_user, outv.data(), err) || drive.d.failed) {
++                bool run_ok = ver.run(T, window.data(), p, decode_pool_fn, win_pool_user, outv.data(), err);
++                while (!run_ok && !drive.d.failed && req_df2 && T > 1 && !first_window && !merged && !gated_proposal &&
++                       err.find("out of memory") != std::string::npos) {
++                    --T;
++                    T_mtp = std::min(T_mtp, T);
++                    chain_n = std::max(0, T - T_mtp);
++                    df2_serve_win_cap = T;
++                    S_mtp = std::min(S_mtp, T);
++                    S_look = std::min(S_look, T);
++                    policy.disable(T + 1);
++                    std::fprintf(stderr, "strata serve: not enough VRAM left for a %d-token verify window: windows are %d tokens at most from here\n", T + 1, T);
++                    err.clear();
++                    drive.d.layers = 0;
++                    drive.d.experts = 0;
++                    drive.d.failed = false;
++                    if (hist_n > 0) {
++                        strata::kernels::penalty_rows(consumed.data() + pen_gen0, (int64_t) (consumed.size() - pen_gen0), window.data(), T,
++                                                      hist_n, hist_stage.data());
++                        const strata::core::OnDevice on_h(hist_dev);
++                        cudaMemcpy(d_hist, hist_stage.data(), (size_t) T * (size_t) hist_n * sizeof(int32_t),
++                                   cudaMemcpyHostToDevice);
++                    }
++                    run_ok = ver.run(T, window.data(), p, decode_pool_fn, win_pool_user, outv.data(), err);
++                }
++                if (!run_ok || drive.d.failed) {
+                     exit_if_gpu_fatal(drive.d.failed && drive.d.fail ? drive.d.fail : err);
+                     std::printf("ERR %s\n", drive.d.failed && drive.d.fail ? drive.d.fail : err.c_str());
+                     return 1;
+diff --git a/engine/src/split/src/session.cpp b/engine/src/split/src/session.cpp
+index 127b068..62b1122 100644
+--- a/engine/src/split/src/session.cpp
++++ b/engine/src/split/src/session.cpp
+@@ -750,6 +750,11 @@ Finish Session::generate(int max_new, const Sampling& s, const std::function<voi
+             if (df2) e_.df2_defer(Engine::Df2Req{lane_, 0, used, p, x});
+             break;
+         }
++        if (stop && stop->load()) {
++            fin = Finish::cancel;
++            if (df2) e_.df2_defer(Engine::Df2Req{lane_, 0, used, p, x});
++            break;
++        }
+         if (window)
+             for (int j = 0; j < used; ++j) window->append(o[j]);
+         // the draft layer reads the kept rows either way (its cells stay current for later turns)
+diff --git a/terminal/serve/frontend.py b/terminal/serve/frontend.py
+index 9c1e57f..ae76182 100644
+--- a/terminal/serve/frontend.py
++++ b/terminal/serve/frontend.py
+@@ -2117,10 +2117,22 @@ class OutputParser:
+         head = self.line + self.buf[:i]
+         before = self.buf[i - 1] if i else self.line[-1:]
+         after = self.buf[i + len(THINK_END):]
++        if before == "`" and len(head) - len(head.rstrip("`")) >= 3:
++            # EMPTY-0229: three backticks or more right before the tag are a code fence the model closed (a draft block in the thinking, then
++            # `</think>` glued to its fence, then the answer: GSQ-RCO-IQ3_XXS writes "```</think>```python ..." in about a quarter of the turns), not
++            # an inline quote of the tag.  Quoting the tag in inline code is one backtick; the old pair rule made the answer reasoning and the reply empty.
++            return False
+         if before not in ('"', "'", "`"):
+             # #6218: a backtick span the model opened (an odd count in the paragraph so far) that the tag sits inside, written on its own line:
+             # "the marker `" + line break + tag + line break + "`" - the backtick after the tag closes the span the tag is quoted in
+-            if (head.rstrip().endswith("`") or not head.strip()) and (self.ticks + head.count("`")) % 2 == 1:
++            # EMPTY-0229: the parity is taken from the tracked state, as `_in_code` does, not from the backticks of `head`: a delta that holds a closing
++            # fence, the tag on the next line and the answer (several tokens at once, MTP drafts) counted that fence's three backticks as an open span
++            # when the fence's own opener had gone out in an earlier delta, and the thinking never ended (the same text in one piece, or token by token, ended it).
++            snap = self._snap()
++            self._track(self.buf[:i])
++            line_now, ticks_now = self.line, self.ticks
++            self._restore(snap)
++            if (line_now.rstrip().endswith("`") or not line_now.strip()) and (ticks_now + line_now.count("`")) % 2 == 1:
+                 if not after.strip():
+                     return None
+                 return after.lstrip().startswith("`")
+diff --git a/terminal/serve/test_parser_think_end_quotes.py b/terminal/serve/test_parser_think_end_quotes.py
+index 5aa161b..7c2f719 100644
+--- a/terminal/serve/test_parser_think_end_quotes.py
++++ b/terminal/serve/test_parser_think_end_quotes.py
+@@ -47,6 +47,55 @@ class ThinkEndQuotes(unittest.TestCase):
+         self.check("used `x`\n" + END + "\n\n`code` block", "used `x`\n", "`code` block")
+         self.check("plan\n" + END + "\n\n`code` block", "plan\n", "`code` block")
+ 
++    def test_a_closed_code_fence_glued_to_the_tag_ends_the_thinking_empty0229(self):
++        """GSQ-RCO-IQ3_XXS writes a draft code block in the thinking and ends it with the fence and the tag in one piece; the answer follows at once.  The pair rule
++        took the tag for a quote between two backtick runs: the whole turn stayed reasoning and the reply was empty (16 of 60)."""
++        fence = "`" * 3
++        draft = fence + "python\ndef f(n):\n    return n > 1\n" + fence
++        answer = fence + "python\ndef f(n):\n    return n > 1\n" + fence
++        self.check(draft + END + answer, draft, answer)
++        self.check("Simple.\n" + draft + END + "\n\n" + answer, "Simple.\n" + draft, answer)
++        self.check(draft + END + "x", draft, "x")
++        self.check("code: " + fence + END + "ok", "code: " + fence, "ok")
++
++    def test_a_fence_glued_tag_at_the_end_of_the_turn_is_still_the_end(self):
++        fence = "`" * 3
++        self.check(fence + "python\nx\n" + fence + END, fence + "python\nx\n" + fence, "")
++
++    def check_every_split(self, text, reasoning, content):
++        """The text fed in two pieces cut at every position (the tag and the fence cut in the middle included), and one character at a time."""
++        want = {"reasoning": reasoning, "content": content}
++        for k in range(len(text) + 1):
++            p = OutputParser(thinking=True)
++            ev = p.feed(text[:k]) + p.feed(text[k:]) + p.finish()
++            got = {kind: "".join(e.text for e in ev if e.kind == kind) for kind in ("reasoning", "content")}
++            self.assertEqual(got, want, (text, k))
++
++    def test_the_fence_forms_at_every_split_empty0229(self):
++        f3, f4 = "`" * 3, "`" * 4
++        body = "python\ndef f(n):\n    return n > 1\n"
++        for text, reasoning, content in (
++                (f3 + body + f3 + END + f3 + body + f3, f3 + body + f3, f3 + body + f3),                 # the form of the 16 empty turns
++                (f3 + body + f3 + END + "\n\n" + f3 + body + f3, f3 + body + f3, f3 + body + f3),
++                (f3 + body + f3 + "\n" + END + "\n" + f3 + body + f3, f3 + body + f3 + "\n", f3 + body + f3),     # on its own line: always ended it
++                (f3 + body + f4 + END + "ok", f3 + body + f4, "ok"),                                       # four backticks
++                ("x " + f3 + END + "ok", "x " + f3, "ok")):
++            with self.subTest(text=text[:30]):
++                self.check_every_split(text, reasoning, content)
++                self.check(text, reasoning, content)
++
++    def test_a_prose_quote_of_the_tag_stays_reasoning_empty0229(self):
++        quote = "the closing tag `" + END + "` ends the thinking"
++        for tail in ("", " and I keep going.\n"):
++            text = quote + tail + END + "\n\nanswer"
++            with self.subTest(tail=tail):
++                self.check_every_split(text, quote + tail, "answer")
++                self.check(text, quote + tail, "answer")
++
++    def test_one_backtick_before_the_tag_is_still_a_quote(self):
++        text = "plan call `" + END + "x` and on\n" + END + "\n\nanswer"
++        self.check(text, "plan call `" + END + "x` and on\n", "answer")
++
+     def test_no_quote_at_all(self):
+         self.check("plan" + END + "answer", "plan", "answer")
+         self.check("Simple.\n" + END + "\n\n2", "Simple.\n", "2")
+diff --git a/terminal/strata_control/loopback.py b/terminal/strata_control/loopback.py
+index 969c8db..6290d66 100644
+--- a/terminal/strata_control/loopback.py
++++ b/terminal/strata_control/loopback.py
+@@ -7,6 +7,8 @@ Everything that talks to a local server uses `urlopen` below; any other address
+ 
+ from __future__ import annotations
+ 
++import http.client
++import urllib.error
+ import urllib.request
+ from urllib.parse import urlsplit
+ 
+@@ -24,5 +26,11 @@ def is_loopback(url: str) -> bool:
+ def urlopen(request, timeout: float | None = None):
+     url = request if isinstance(request, str) else request.full_url
+     if is_loopback(url):
+-        return _OPENER.open(request, timeout=timeout)
++        try:
++            return _OPENER.open(request, timeout=timeout)
++        except http.client.HTTPException as exc:
++            # What answered is not an HTTP server (R2: while an engine restarts and nothing listens, a connect to a port in the
++            # ephemeral range can connect the socket to ITSELF on Windows and read its own request back as BadStatusLine
++            # 'GET /health HTTP/1.1'). That is "not ready yet", the same as a refused connection, never a crash.
++            raise urllib.error.URLError(f"{type(exc).__name__}: {exc}") from None
+     return urllib.request.urlopen(request, timeout=timeout)
+diff --git a/terminal/strata_control/runtime.py b/terminal/strata_control/runtime.py
+index 472853c..323dca8 100644
+--- a/terminal/strata_control/runtime.py
++++ b/terminal/strata_control/runtime.py
+@@ -611,6 +611,7 @@ STATUS_RPC_TIMEOUT = 10.0   # seconds one status question may take; a busy owner
+ VERIFY_BUDGET = 180.0       # seconds an engine that says it is up may take to answer its first token, whatever is left of the load wait (#5177 #5059)
+ STOP_KILL_GRACE = 8.0       # seconds past shutdown_timeout the host waits for its server to end before it kills the tree (Host._stop_child)
+ STOP_REAP_WAIT = 10.0       # seconds it then waits for the killed tree to be gone
++STOP_SETTLE = 12.0          # seconds a server that ended with a non-zero code is given to let go of its port before the stop is called failed (R3: rc=1, down seconds later)
+ MAX_START_WAIT = 1800     # seconds a start may wait for the model: a 250 GB set on a slow disk needs more than 10 minutes (#3949)
+ 
+ 
+@@ -1220,9 +1221,33 @@ class Host:
+         self._close_owner_pipe()
+         if self.ready_path is not None:
+             self.ready_path.unlink(missing_ok=True)
++        if code != 0 and self._port_let_go(STOP_SETTLE):
++            # the server ended on its way down with a code (the engine under it was still closing) and the port is free: it is stopped
++            return {"ok": True, "state": "stopped", "exit_code": 0, "server_exit_code": code}
+         return {"ok": code == 0, "state": "stopped" if code == 0 else "failed",
+                 "exit_code": code, "error": None if code == 0 else "server_stop_failed"}
+ 
++    def _port_let_go(self, wait: float) -> bool:
++        """True once nothing answers on the server's port (checked for up to `wait` seconds); False while something still listens, or when the port is not known."""
++        try:
++            host = self.args[self.args.index("--host") + 1]
++            port = int(self.args[self.args.index("--port") + 1])
++            host = "127.0.0.1" if host in ("0.0.0.0", "::", "") else host
++        except (ValueError, IndexError, TypeError):
++            return False
++        end = time.monotonic() + wait
++        while True:
++            try:
++                with socket.create_connection((host, port), timeout=1.0):
++                    pass
++            except TimeoutError:                             # something holds the port but does not answer (a full backlog): it is not let go
++                pass
++            except OSError:
++                return True
++            if time.monotonic() >= end:
++                return False
++            time.sleep(0.25)
++
+     def _close_owner_pipe(self) -> None:
+         if self.owner_write_fd is not None:
+             os.close(self.owner_write_fd)
