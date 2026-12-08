@@ -37,29 +37,36 @@ public:
     int previous(int i) const { return previous_[i]; }
 };
 
-inline std::vector<int> lookup_drafts(const std::vector<int>& ctx, int lk, int d1, int search, int image_token, LookupIndex* index = nullptr) {
+inline std::vector<int> lookup_drafts(const std::vector<int>& ctx, int lk, int d1, int search, int image_token, LookupIndex* index = nullptr,
+                                      int* out_match_len = nullptr) {
     constexpr int LOOKUP_N = 3, LOOKUP_MIN = 3;
     std::vector<int> r;
+    if (out_match_len) *out_match_len = 0;
     if (lk == 0 || (int) ctx.size() <= LOOKUP_N) return r;
     const size_t n0 = ctx.size() - LOOKUP_N;
     if (search < 0 || search > 64) throw std::runtime_error("lookup search must be in 0..64");
     const int limit = std::max(1, search);
-    int matched = 0;
+    int matched = 0, best_len = 0;
     for (int pos = index ? index->first(ctx, n0) : (int)n0 - 1; pos >= 0;
          pos = index ? index->previous(pos) : pos - 1) {
         if (!std::equal(ctx.begin() + pos, ctx.begin() + pos + LOOKUP_N, ctx.begin() + n0)) continue;
         if (d1 < 0 || ctx[pos + LOOKUP_N] == d1) {
             int extra = 0;
             while (LOOKUP_N + extra < lk && extra < pos && ctx[pos - 1 - extra] == ctx[n0 - 1 - extra]) ++extra;
-            const int k = std::min(lk, std::max(LOOKUP_MIN, LOOKUP_N + extra));
+            const int mlen = LOOKUP_N + extra;
+            const int k = std::min(lk, std::max(LOOKUP_MIN, mlen));
             const auto first = ctx.begin() + pos + LOOKUP_N;
             auto last = first + std::min<std::ptrdiff_t>(k, ctx.end() - first);
             last = std::find_if(first, last, [image_token](int t) { return t >= image_token; });
-            if ((size_t)(last - first) > r.size()) r.assign(first, last);
+            if ((size_t)(last - first) > r.size()) {
+                r.assign(first, last);
+                best_len = mlen;
+            }
             if ((int)r.size() == lk) break;
         }
         if (++matched >= limit) break;
     }
+    if (out_match_len) *out_match_len = best_len;
     return r;
 }
 
@@ -221,17 +228,21 @@ inline std::vector<int> numeric_progression_draft(const std::vector<int>& h, int
 
 // Consensus lookup (C1): with 2+ earlier matches, draft only the prefix they agree on;
 // a single match is taken only when backward match length >= cons_single.
+// Opt-in shadow=true extends voting to 8 ways and prefers consensus over the longest-matching occurrence group.
 inline std::vector<int> lookup_drafts_cons(const std::vector<int>& ctx, int lk, int d1, int search, int image_token,
-                                           int cons_single, LookupIndex* index = nullptr) {
-    if (cons_single <= 0) return lookup_drafts(ctx, lk, d1, search, image_token, index);
-    constexpr int LOOKUP_N = 3, MAX_MATCH = 64, WAYS = 4;
+                                           int cons_single, LookupIndex* index = nullptr,
+                                           bool shadow = false, int* out_match_len = nullptr) {
+    if (out_match_len) *out_match_len = 0;
+    if (cons_single <= 0 && !shadow) return lookup_drafts(ctx, lk, d1, search, image_token, index, out_match_len);
+    constexpr int LOOKUP_N = 3, MAX_MATCH = 64, MAX_WAYS = 8;
+    const int ways = shadow ? 8 : 4;
     if (lk == 0 || (int) ctx.size() <= LOOKUP_N) return {};
     const size_t n0 = ctx.size() - LOOKUP_N;
     if (search < 0 || search > 64) throw std::runtime_error("lookup search must be in 0..64");
-    const int limit = std::max(WAYS, search);
-    int firsts[WAYS] = {}, lens[WAYS] = {};
+    const int limit = std::max(ways, search);
+    int firsts[MAX_WAYS] = {}, lens[MAX_WAYS] = {};
     int m = 0, matched = 0;
-    for (int pos = index ? index->first(ctx, n0) : (int) n0 - 1; pos >= 0 && m < WAYS;
+    for (int pos = index ? index->first(ctx, n0) : (int) n0 - 1; pos >= 0 && m < ways;
          pos = index ? index->previous(pos) : pos - 1) {
         if (!std::equal(ctx.begin() + pos, ctx.begin() + pos + LOOKUP_N, ctx.begin() + n0)) continue;
         if (d1 < 0 || ctx[pos + LOOKUP_N] == d1) {
@@ -247,7 +258,39 @@ inline std::vector<int> lookup_drafts_cons(const std::vector<int>& ctx, int lk, 
     if (m == 0) return {};
     const int cur = (int) ctx.size() - 1;
     if (m >= 2) {
+        if (shadow) {
+            // Try longest-match subset first (hits within 1 token of best match) to prevent stale short hits from vetoing.
+            int max_len = lens[0];
+            for (int j = 1; j < m; ++j) max_len = std::max(max_len, lens[j]);
+            const int sub_thr = max_len >= 6 ? max_len - 1 : max_len;
+            int sub[MAX_WAYS], ns = 0, min_sub = MAX_MATCH;
+            for (int j = 0; j < m; ++j)
+                if (lens[j] >= sub_thr) {
+                    sub[ns++] = firsts[j];
+                    min_sub = std::min(min_sub, lens[j]);
+                }
+            if (ns >= 2) {
+                std::vector<int> r;
+                for (int k = 0; k < lk; ++k) {
+                    const int a = sub[0] + k;
+                    if (a > cur || ctx[a] >= image_token) break;
+                    bool ok = true;
+                    for (int j = 1; j < ns && ok; ++j) {
+                        const int b = sub[j] + k;
+                        ok = b <= cur && ctx[b] == ctx[a];
+                    }
+                    if (!ok) break;
+                    r.push_back(ctx[a]);
+                }
+                if (!r.empty()) {
+                    if (out_match_len) *out_match_len = min_sub;
+                    return r;
+                }
+            }
+        }
         std::vector<int> r;
+        int min_len = lens[0];
+        for (int j = 1; j < m; ++j) min_len = std::min(min_len, lens[j]);
         for (int k = 0; k < lk; ++k) {
             const int a = firsts[0] + k;
             if (a > cur || ctx[a] >= image_token) break;
@@ -259,12 +302,17 @@ inline std::vector<int> lookup_drafts_cons(const std::vector<int>& ctx, int lk, 
             if (!ok) break;
             r.push_back(ctx[a]);
         }
-        if (!r.empty()) return r;
+        if (!r.empty()) {
+            if (out_match_len) *out_match_len = min_len;
+            return r;
+        }
     }
     int best = 0;
     for (int j = 1; j < m; ++j)
         if (lens[j] > lens[best]) best = j;
-    if (lens[best] < cons_single) return {};
+    const int min_single = cons_single > 0 ? cons_single : 8;
+    if (lens[best] < min_single) return {};
+    if (out_match_len) *out_match_len = lens[best];
     const auto first = ctx.begin() + firsts[best];
     auto last = first + std::min<std::ptrdiff_t>(lk, ctx.end() - first);
     last = std::find_if(first, last, [image_token](int t) { return t >= image_token; });

@@ -24,8 +24,8 @@ class Clock:
 class FakeChild:
     """A server child: a stop takes `took` seconds of fake time, or never ends by itself (took=None: the wait times out)."""
 
-    def __init__(self, clock: Clock, took: float | None, pid: int = 4242):
-        self.clock, self.took, self.pid, self.returncode = clock, took, pid, None
+    def __init__(self, clock: Clock, took: float | None, pid: int = 4242, code: int = 0):
+        self.clock, self.took, self.pid, self.returncode, self._code = clock, took, pid, None, code
         self.killed = False
 
     def poll(self):
@@ -40,8 +40,8 @@ class FakeChild:
                 self.clock.now += timeout
                 raise subprocess.TimeoutExpired("server", timeout)
             self.clock.now += self.took
-            self.returncode = 0
-            return 0
+            self.returncode = self._code
+            return self._code
         if self.killed:
             self.clock.now += timeout                      # the reap takes its whole wait (the worst case)
             self.returncode = -9
@@ -156,6 +156,26 @@ class TeardownBudget(unittest.TestCase):
         result = self.host._restart(60, expected_instance_id=planned)
         self.assertEqual((result["ok"], result["error"]), (False, "instance_changed_after_restart_plan"))
         self.assertIsNone(self.host.child.returncode)            # nothing was stopped
+
+    def test_nonzero_exit_settles_when_port_is_released(self):
+        self.host.child = FakeChild(self.clock, 1.0, code=1)
+        with mock.patch.object(self.host, "_port_let_go", return_value=True) as check:
+            result = self.host._stop_child()
+        check.assert_called_once_with(runtime.STOP_SETTLE)
+        self.assertEqual(
+            result,
+            {"ok": True, "state": "stopped", "exit_code": 0, "error": None, "server_exit_code": 1},
+        )
+
+    def test_nonzero_exit_fails_when_port_stays_held(self):
+        self.host.child = FakeChild(self.clock, 1.0, code=1)
+        with mock.patch.object(self.host, "_port_let_go", return_value=False) as check:
+            result = self.host._stop_child()
+        check.assert_called_once_with(runtime.STOP_SETTLE)
+        self.assertEqual(
+            result,
+            {"ok": False, "state": "failed", "exit_code": 1, "error": "server_stop_failed"},
+        )
 
 
 class PlanReadersTakeTheNewFields(unittest.TestCase):

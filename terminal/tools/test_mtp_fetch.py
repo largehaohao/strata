@@ -264,6 +264,28 @@ class Pinned(unittest.TestCase):
             self.assertRegex(h, "^[0-9a-f]{64}$")
         self.assertIn(M.PINNED_REVISION, M.PINNED)
 
+    def test_qwen4_pins_and_chunk_sizing(self):
+        self.assertEqual(len(M.SHA256_QWEN4), 31)
+        for name, h in M.SHA256_QWEN4.items():
+            self.assertTrue(name.startswith("mtp."))
+            self.assertRegex(h, "^[0-9a-f]{64}$")
+        hf_pinned = f"https://huggingface.co/{M.QWEN4_REPO}/resolve/{M.QWEN4_REVISION}/"
+        ms_repo = f"https://www.modelscope.cn/models/{M.QWEN4_REPO}/resolve/master/"
+        hf_other = f"https://huggingface.co/{M.QWEN4_REPO}/resolve/main/"
+        for repo, want in (
+            (hf_pinned, M.SHA256_QWEN4),
+            (ms_repo, M.SHA256_QWEN4),
+            (hf_other, {}),
+            (f"/{M.QWEN4_REPO}/", {}),
+        ):
+            with self.subTest(repo=repo), mock.patch.object(M, "REPO", repo):
+                self.assertEqual(M.pins(), want)
+                self.assertEqual(M.pinned(), bool(want))
+        self.assertEqual(M.pick_chunk(100 << 20, 1), 64 << 20)
+        self.assertEqual(M.pick_chunk(64 << 20, 16), 16 << 20)
+        self.assertEqual(M.pick_chunk(1 << 30, 16), 64 << 20)
+        self.assertEqual(M.pick_chunk(8 << 30, 4), 256 << 20)
+
 
 class Setup(unittest.TestCase):
     def test_setup_rebuilds_a_corrupt_install(self):
@@ -305,6 +327,104 @@ class Progress(FetchCase):
         got = MCP.install_progress(["=== Step 6: preparing the model for Strata ===",
                                     "  MTP draft layer:   1.23 / 5.04 GB (24%)"])
         self.assertEqual(got["download"], {"file": "MTP draft layer", "done_gb": 1.23, "total_gb": 5.04, "percent": 24})
+
+    def test_watchdog_verdict_and_progress_clock(self):
+        now = [100.0]
+        out = io.StringIO()
+        p = M.Progress(total=1000 << 20, done=0, every=2.0, out=out, clock=lambda: now[0])
+        p.add(1024)
+        self.assertIn("MTP draft layer:", out.getvalue())
+        out_count = len(out.getvalue().splitlines())
+        now[0] += 1.0
+        p.add(1024)
+        self.assertEqual(len(out.getvalue().splitlines()), out_count)
+        now[0] += 2.0
+        p.add(1024)
+        self.assertGreater(len(out.getvalue().splitlines()), out_count)
+
+        self.assertIsNone(M.verdict(p, "hf.co", 30.0))
+        now[0] = p.last_byte + M.STALL_SAY_S
+        v_stall = M.verdict(p, "hf.co", 30.0)
+        self.assertEqual(v_stall[0], "stall")
+        now[0] = p.last_byte + M.GIVE_UP_IDLE_S
+        v_idle = M.verdict(p, "hf.co", 30.0)
+        self.assertEqual(v_stall[0], "stall")
+        self.assertEqual(v_idle[0], "giveup")
+        self.assertIn("no data for", v_idle[1])
+        self.assertEqual(M.verdict(p, "hf.co", 0.0)[0], "stall")
+
+        # Slow pace over WINDOW_S triggers pace giveup when STRATA_MTP_MAX_MIN > 0
+        now[0] = 100.0
+        p2 = M.Progress(total=2_000_000_000, done=0, every=2.0, out=io.StringIO(), clock=lambda: now[0])
+        for sec in range(1, int(M.WINDOW_S) + 2):
+            now[0] = 100.0 + sec
+            p2.add(10_000)
+        v_slow = M.verdict(p2, "hf.co", 30.0)
+        self.assertEqual(v_slow[0], "giveup")
+        self.assertIn("would take", v_slow[1])
+        self.assertIsNone(M.verdict(p2, "hf.co", 0.0))
+
+        exits = []
+        wd = M.Watchdog(p2, "hf.co", exit_fn=exits.append, out=io.StringIO())
+        with mock.patch.dict(M.os.environ, {"STRATA_MTP_MAX_MIN": "30"}):
+            res = wd.check()
+        self.assertEqual(res[0], "giveup")
+        self.assertEqual(exits, [M.SLOW])
+
+    def test_get_subtracts_counted_bytes_on_retry_failure(self):
+        class PartialThenOk:
+            def __init__(self):
+                self.calls = 0
+
+            def __call__(self, req, timeout=None):
+                self.calls += 1
+                a, b = map(int, req.get_header("Range").split("=")[1].split("-"))
+                size = b - a + 1
+                if self.calls == 1:
+                    r = Response(b"x" * 16, 206, {"Content-Range": f"bytes {a}-{b}/1000"})
+                    def fail_after_first(n=-1):
+                        if not hasattr(r, "_sent"):
+                            r._sent = True
+                            return b"x" * 16
+                        raise IOError("mid-range drop")
+                    r.read = fail_after_first
+                    return r
+                return Response(b"y" * size, 206, {"Content-Range": f"bytes {a}-{b}/1000"})
+
+        p = M.Progress(total=100, done=0, out=io.StringIO())
+        old_p = M._PROGRESS[0]
+        M._PROGRESS[0] = p
+        try:
+            with mock.patch.object(M.netpolicy, "urlopen", PartialThenOk()), \
+                    mock.patch.object(M.time, "sleep", lambda s: None), \
+                    contextlib.redirect_stderr(io.StringIO()):
+                got = M.get(M.REPO + "model-1.safetensors", 0, 31)
+            self.assertEqual(got, b"y" * 32)
+            self.assertEqual(p.done, 32)
+        finally:
+            M._PROGRESS[0] = old_p
+
+    def test_fetch_stops_watchdog_and_clears_progress_on_success_and_error(self):
+        created = []
+        real_wd = M.Watchdog
+
+        def make_wd(*args, **kwargs):
+            w = real_wd(*args, **kwargs)
+            created.append(w)
+            return w
+
+        with mock.patch.object(M, "Watchdog", make_wd):
+            self.fetch(Mirror())
+        self.assertEqual(len(created), 1)
+        self.assertTrue(created[0].stop.is_set())
+        self.assertIsNone(M._PROGRESS[0])
+
+        os.remove(self.out / "tensors" / "mtp.b.bin")
+        with mock.patch.object(M, "Watchdog", make_wd), self.assertRaises(SystemExit):
+            self.fetch(Mirror(wrong={"mtp.b"}))
+        self.assertEqual(len(created), 2)
+        self.assertTrue(created[1].stop.is_set())
+        self.assertIsNone(M._PROGRESS[0])
 
 
 class Flaky(FetchCase):

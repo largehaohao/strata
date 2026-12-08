@@ -563,6 +563,7 @@ Finish Session::generate(int max_new, const Sampling& s, const std::function<voi
         if (n < 0) throw std::runtime_error("FNX_LOOKUP_CONS: expected >= 0");
         return n;
     }();
+    static const bool lookup_shadow = env_flag("FNX_LOOKUP_SHADOW");
     static const int num_draft = [] {
         const int n = (int) env_int("FNX_NUM_DRAFT", -1);
         if (n < -1) throw std::runtime_error("FNX_NUM_DRAFT: expected >= -1");
@@ -582,8 +583,9 @@ Finish Session::generate(int max_new, const Sampling& s, const std::function<voi
         }
         std::vector<int> lk_r;
         if (LK_ > 0 && ctx.size() > 3) {
-            lk_r = lookup_cons > 0
-                ? lookup_drafts_cons(ctx, LK_, first, lookup_search(), Engine::IMAGE_TOK, lookup_cons, indexed ? &index : nullptr)
+            lk_r = (lookup_cons > 0 || lookup_shadow)
+                ? lookup_drafts_cons(ctx, LK_, first, lookup_search(), Engine::IMAGE_TOK, lookup_cons, indexed ? &index : nullptr,
+                                     lookup_shadow)
                 : lookup_drafts(ctx, LK_, first, lookup_search(), Engine::IMAGE_TOK, indexed ? &index : nullptr);
         }
         if (!num_r.empty() && num_r.size() >= lk_r.size()) return num_r;
@@ -747,6 +749,11 @@ Finish Session::generate(int max_new, const Sampling& s, const std::function<voi
         ctx.insert(ctx.end(), o.begin(), o.begin() + used);
         x = o[used - 1];
         if (done) {
+            if (df2) e_.df2_defer(Engine::Df2Req{lane_, 0, used, p, x});
+            break;
+        }
+        if (stop && stop->load()) {
+            fin = Finish::cancel;
             if (df2) e_.df2_defer(Engine::Df2Req{lane_, 0, used, p, x});
             break;
         }
@@ -962,8 +969,8 @@ Finish Session::generate(int max_new, const Sampling& s, const std::function<voi
             if (num_draft >= 0) num_r = numeric_progression_draft(tmp, num_draft, room_left, Engine::IMAGE_TOK);
             std::vector<int> lk_r;
             if (LK_ > 0) {
-                lk_r = lookup_cons > 0
-                    ? lookup_drafts_cons(tmp, room_left, -1, lookup_search(), Engine::IMAGE_TOK, lookup_cons, nullptr)
+                lk_r = (lookup_cons > 0 || lookup_shadow)
+                    ? lookup_drafts_cons(tmp, room_left, -1, lookup_search(), Engine::IMAGE_TOK, lookup_cons, nullptr, lookup_shadow)
                     : lookup_drafts(tmp, room_left, -1, lookup_search(), Engine::IMAGE_TOK, nullptr);
             }
             std::vector<int> lk = (!num_r.empty() && num_r.size() >= lk_r.size()) ? std::move(num_r) : std::move(lk_r);

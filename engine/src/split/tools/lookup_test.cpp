@@ -100,6 +100,34 @@ int main() {
             catch (const std::runtime_error&) {threw=true;}
             require(threw,"invalid search budget accepted");++checks;
         }
+        // 8-way / shadow consensus tests: default (shadow=false) stays 4-way; shadow=true uses 8-way + longest subset
+        {
+            std::vector<int> ctx;
+            for (int w = 0; w < 6; ++w) {
+                ctx.insert(ctx.end(), {10, 11, 12, 13, 14, 15, 16, 17, 99 - w});
+            }
+            // Add 2 older outlier occurrences with 999 continuation
+            ctx.insert(ctx.begin(), {20, 11, 12, 13, 999, 888, 777});
+            ctx.insert(ctx.begin(), {20, 11, 12, 13, 999, 888, 777});
+            ctx.insert(ctx.end(), {10, 11, 12, 13});   // trailing query matches both {10,11,12,13} (len 4, x6) and {11,12,13} (len 3, x2)
+            // With shadow=true: the len-4 cluster (6 recent occurrences) agrees on {14,15,16,17} despite the short 2-len-3 noise!
+            int mlen = 0;
+            const auto sh = fnx::lookup_drafts_cons(ctx, 15, -1, 16, image_token, 4, nullptr, true, &mlen);
+            require(sh == std::vector<int>({14, 15, 16, 17}), "shadow 8-way consensus longest subset failed");
+            require(mlen >= 4, "shadow match length not reported");
+            // With 8 recent occurrences, 8-way still picks consensus cleanly
+            std::vector<int> ctx8;
+            for (int w = 0; w < 8; ++w) ctx8.insert(ctx8.end(), {10, 11, 12, 21, 22, 23, 50 + w});
+            ctx8.insert(ctx8.end(), {10, 11, 12});
+            const auto sh8 = fnx::lookup_drafts_cons(ctx8, 15, -1, 16, image_token, 4, nullptr, true, &mlen);
+            require(sh8 == std::vector<int>({21, 22, 23}), "8-way consensus prefix mismatch");
+            require(mlen == 3, "8-way match length mismatch");
+            // Default shadow=false must match old 4-arg call identically
+            require(fnx::lookup_drafts_cons(ctx8, 15, -1, 16, image_token, 4) ==
+                    fnx::lookup_drafts_cons(ctx8, 15, -1, 16, image_token, 4, nullptr, false),
+                    "default shadow=false diverges");
+            checks += 5;
+        }
         std::cout << "PASS " << checks << " lookup compatibility/proposal checks\n";
         return 0;
     } catch (const std::exception& error) {

@@ -1,9 +1,11 @@
 """Calls to this computer's own servers must ignore the system proxy (a company proxy cannot reach 127.0.0.1)."""
 
+import http.client
 import http.server
 import os
 import threading
 import unittest
+import urllib.error
 from unittest import mock
 
 from strata_control import loopback
@@ -41,6 +43,12 @@ class LoopbackTests(unittest.TestCase):
         with mock.patch("urllib.request.urlopen", return_value="remote") as m:
             self.assertEqual(loopback.urlopen("https://example.com/", timeout=3), "remote")
             m.assert_called_once()
+
+    def test_http_exception_on_loopback_becomes_url_error(self):
+        with mock.patch.object(loopback._OPENER, "open", side_effect=http.client.BadStatusLine("GET /health HTTP/1.1")):
+            with self.assertRaises(urllib.error.URLError) as cm:
+                loopback.urlopen("http://127.0.0.1:8080/health", timeout=1)
+        self.assertIn("BadStatusLine", str(cm.exception))
 
 
 if __name__ == "__main__":

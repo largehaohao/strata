@@ -259,6 +259,8 @@ def _build_mtp_rt_from_reader(r, out_dir: Path, experts_fmt: str = "iq4_nl") -> 
         d_enum = gguf.GGMLQuantizationType(d_type)
         gu_blk, gu_bsz = gguf.GGML_QUANT_SIZES[gu_enum]
         d_blk, d_bsz = gguf.GGML_QUANT_SIZES[d_enum]
+        if N % gu_blk != 0 or FF % d_blk != 0:
+            raise ValueError(f"dims ({N}, {FF}) not divisible by native blocks ({gu_blk}, {d_blk})")
         gu_row = (N // gu_blk) * gu_bsz
         d_row = (FF // d_blk) * d_bsz
         blob_bytes = 2 * FF * gu_row + N * d_row
