@@ -33,10 +33,12 @@
 #endif
 
 #include <algorithm>
+#include <cctype>
 #include <cerrno>
 #include <chrono>
 #include <cstdlib>
 #include <fstream>
+#include <memory>
 #include <sstream>
 #include <type_traits>
 #include <cmath>
@@ -1312,8 +1314,8 @@ void load_mtp_card(const Model& m, const MtpFiles& f, const CardW& c, const std:
         if (!d->s.q) throw std::runtime_error("mtp: a projection is not Q8_0");
 }
 
-// Built-in GGUF nextn (MTP) layer loader (blk.NL.*), used when --mtp nextn is passed (e.g. Qwen4-35B-A3B GGUF).
-void load_mtp_card_gguf(const Model& m, const CardW& c, const std::vector<int>& vocab, MtpCard& mc) {
+// GGUF nextn (MTP) layer loader (blk.NL.*), used for --mtp nextn (built-in) or --mtp FILE.gguf (external).
+void load_mtp_card_gguf(const Gguf& mtp_g, const Gguf& head_g, const CardW& c, const std::vector<int>& vocab, MtpCard& mc) {
     const long long q4_head = env_int("FNX_MTP_HEAD_Q4", 0);
     if (q4_head != 0 && q4_head != 1) throw std::runtime_error("FNX_MTP_HEAD_Q4: expected 0 or 1");
     ck(cudaSetDevice(c.dev), "cudaSetDevice");
@@ -1322,8 +1324,8 @@ void load_mtp_card_gguf(const Model& m, const CardW& c, const std::vector<int>& 
     mc.dev = c.dev;
     Up up{sink, nullptr, &mc.allocs};
     const std::string pfx = "blk." + std::to_string(NL) + ".";
-    auto T = [&](const char* s) -> const Tensor& { return m.g.t(pfx + s); };
-    auto Topt = [&](const char* s) -> const Tensor* { return m.g.find(pfx + s); };
+    auto T = [&](const char* s) -> const Tensor& { return mtp_g.t(pfx + s); };
+    auto Topt = [&](const char* s) -> const Tensor* { return mtp_g.find(pfx + s); };
     std::vector<int> qrows, kvrows, woblocks;
     for (int h = c.q0; h < c.q0 + c.nq; ++h) {
         for (int i = 0; i < 2 * HD; ++i) qrows.push_back(h * 2 * HD + i);
@@ -1380,16 +1382,18 @@ void load_mtp_card_gguf(const Model& m, const CardW& c, const std::vector<int>& 
     mc.mix_down = up.q8split(T("nextn.hc_head_down.weight"));
     mc.mix_up = up.q8split(T("nextn.hc_head_up.weight"));
     std::vector<int> rows(vocab.begin() + mc.dv0, vocab.begin() + mc.dv1);
+    const Tensor* out_t = mtp_g.find("output.weight");
+    if (!out_t) out_t = head_g.find("output.weight");
+    if (!out_t) throw std::runtime_error("mtp nextn: output.weight is missing");
     if (q4_head) {
-        const Tensor& source = *m.g.find("output.weight");
-        const std::vector<uint8_t> packed = mtp_head_q4_rows(source, rows);
+        const std::vector<uint8_t> packed = mtp_head_q4_rows(*out_t, rows);
         mc.head.type = T_Q4_0;
-        mc.head.n_in = (int) source.ne[0];
+        mc.head.n_in = (int) out_t->ne[0];
         mc.head.n_out = (int) rows.size();
         mc.head.row_bytes = (size_t) mc.head.n_in / 32 * 18;
         mc.head.p = up.put<uint8_t>(packed.data(), packed.size());
     } else {
-        mc.head = up.dense(up.rows(*m.g.find("output.weight"), rows));
+        mc.head = up.dense(up.rows(*out_t, rows));
         if (!mc.head.s.q && !(mc.head.type == T_Q6_K && mc.head.p))
             throw std::runtime_error("mtp nextn: output.weight is not Q8_0 or Q6_K");
     }
@@ -1459,10 +1463,18 @@ Mtp::Mtp(const Model& m, const std::string& dir, const std::string& vocab_file) 
 }
 #else
 Mtp::Mtp(const Model& m, const std::string& dir, const std::string& vocab_file) {
+    auto is_gguf_path = [](const std::string& path) {
+        if (path.size() < 5) return false;
+        std::string ext = path.substr(path.size() - 5);
+        for (char& ch : ext) ch = (char) std::tolower((unsigned char) ch);
+        return ext == ".gguf";
+    };
     const bool builtin_nextn = (dir == "nextn");
+    const bool external_gguf = !builtin_nextn && is_gguf_path(dir);
+    const bool gguf_mtp = builtin_nextn || external_gguf;
     {
         const std::string vf = !vocab_file.empty() ? vocab_file
-                                                   : (builtin_nextn ? std::string(FNX_DIR) + "/data/draft_vocab_en.bin" : dir + "/draft_vocab.bin");
+                                                   : (gguf_mtp ? std::string(FNX_DIR) + "/data/draft_vocab_en.bin" : dir + "/draft_vocab.bin");
         std::FILE* f = std::fopen(vf.c_str(), "rb");
         if (!f) throw std::runtime_error("mtp: cannot open " + vf);
 #ifdef _WIN32
@@ -1495,15 +1507,20 @@ Mtp::Mtp(const Model& m, const std::string& dir, const std::string& vocab_file) 
     }
     std::vector<std::thread> th;
     std::vector<std::string> errs(NCARD);
-    if (builtin_nextn) {
+    if (gguf_mtp) {
+        std::unique_ptr<Gguf> ext_g;
+        if (external_gguf) ext_g = std::make_unique<Gguf>(dir);
+        const Gguf& mtp_g = external_gguf ? *ext_g : m.g;
         const std::string pfx = "blk." + std::to_string(NL) + ".";
-        expert_gu_type = m.g.t(pfx + "ffn_gate_exps.weight").type;
-        expert_d_type = m.g.t(pfx + "ffn_down_exps.weight").type;
+        expert_gu_type = mtp_g.t(pfx + "ffn_gate_exps.weight").type;
+        expert_d_type = mtp_g.t(pfx + "ffn_down_exps.weight").type;
         native_experts = true;
         for (int c = 0; c < NCARD; ++c)
             th.emplace_back([&, c] {
-                try { load_mtp_card_gguf(m, m.cards[c], vocab, cards[c]); } catch (const std::exception& e) { errs[c] = e.what(); }
+                try { load_mtp_card_gguf(mtp_g, m.g, m.cards[c], vocab, cards[c]); } catch (const std::exception& e) { errs[c] = e.what(); }
             });
+        for (auto& t : th) t.join();
+        th.clear();
     } else {
         const MtpFiles files(dir);
         expert_gu_type = files.gu_type;

@@ -4,7 +4,7 @@
     "--native",
     "/home/data/models/Qwen4-35B-A3B-GGUF/Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf",
     "--mtp",
-    "nextn",
+    "/home/data/models/Qwen4-35B-A3B-GGUF/MTP/mtp-Qwen4-35B-A3B-Q8_0.gguf",
     "--draft-vocab",
     "/home/john/Strata/engine/src/split/data/draft_vocab_en.bin",
     "--max-context",
