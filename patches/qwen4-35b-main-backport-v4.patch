@@ -103,22 +103,26 @@ index 26f7ecf..30871bf 100644
              for (size_t offset = 0; offset < bs.size(); ++offset) {
                  const int b = (int) ((next_slot + offset) % bs.size());
                  if (!bs[(size_t) b].active) continue;
-@@ -17294,6 +17311,14 @@ int main(int argc, char** argv) {
+@@ -17294,6 +17311,18 @@ int main(int argc, char** argv) {
              }
              const Clock::time_point w0 = Clock::now();
              if (!ver.run_slot_rows(rows, S, tok, pos, win_pool_fn, win_pool_user, outb, err) || drive.d.failed) {
-+                if (batch_df2 && !drive.d.failed && S > A && err.find("out of memory") != std::string::npos) {
++                if (batch_df2 && !drive.d.failed && S > A &&
++                    (err.find("out of memory") != std::string::npos || err.find("OutOfMemory") != std::string::npos)) {
 +                    batch_df2_win_cap = S - 1;
 +                    std::fprintf(stderr, "strata batch: not enough VRAM left for an %d-row verify window: batch windows are %d rows at most from here\n",
 +                                 S, batch_df2_win_cap);
 +                    err.clear();
++                    drive.d.layers = 0;
++                    drive.d.experts = 0;
++                    drive.d.failed = false;
 +                    next_slot = saved_next_slot;
 +                    goto retry_batch_df2;
 +                }
                  std::printf("ERR %s\n", drive.d.failed && drive.d.fail ? drive.d.fail : err.c_str());
                  return false;
              }
-@@ -19070,8 +19095,8 @@ int main(int argc, char** argv) {
+@@ -19070,8 +19099,8 @@ int main(int argc, char** argv) {
                  }
                  if (!req_df2 && !req_min_p_set && o.draft_mtp_min_p >= 0.0) req_spec_min_p = o.draft_mtp_min_p;
                  if (req_df2 != policy_is_df2) { std::swap(policy, policy_idle); policy_is_df2 = req_df2; }
@@ -129,7 +133,7 @@ index 26f7ecf..30871bf 100644
                  if (use_mtp) mtp.set_max_drafts(S_mtp - 1);
              }
              if (req_prefill_only && (geni || o.batch > 0 || n < 2)) {
-@@ -22887,7 +22912,7 @@ int main(int argc, char** argv) {
+@@ -22887,7 +22916,7 @@ int main(int argc, char** argv) {
                      const int sx = policy.explore_window(T, std::min<int>(S_mtp, (int) drafts.size() + 1));
                      if (sx > 0 && p + sx <= o.max_context) { T = sx; win_forced = true; }
                  }
@@ -138,14 +142,14 @@ index 26f7ecf..30871bf 100644
                  T += chain_n;
                  const bool timed_round = !first_window;
                  const Clock::time_point round0 = Clock::now();
-@@ -23080,7 +23105,31 @@ int main(int argc, char** argv) {
+@@ -23080,7 +23109,31 @@ int main(int argc, char** argv) {
                  else if (strata::spec::mtp_q_applies(use_mtp, req_df2, use_mtp && mtp.prob(), from_sfx, first_window, T_mtp)) ver.set_spec_q(mtp.spec_q(), T_mtp - 1);   // only candidates the MTP drew
                  const auto decode_pool_fn = use_mtp && mtp.prob() ? invariant_win_pool_fn : win_pool_fn;
                  exit_if_gpu_fatal("");   // (the test hook counts windows here)
 -                if (!ver.run(T, window.data(), p, decode_pool_fn, win_pool_user, outv.data(), err) || drive.d.failed) {
 +                bool run_ok = ver.run(T, window.data(), p, decode_pool_fn, win_pool_user, outv.data(), err);
 +                while (!run_ok && !drive.d.failed && req_df2 && T > 1 && !first_window && !merged && !gated_proposal &&
-+                       err.find("out of memory") != std::string::npos) {
++                       (err.find("out of memory") != std::string::npos || err.find("OutOfMemory") != std::string::npos)) {
 +                    --T;
 +                    T_mtp = std::min(T_mtp, T);
 +                    chain_n = std::max(0, T - T_mtp);
