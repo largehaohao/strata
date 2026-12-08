@@ -1,0 +1,682 @@
+diff --git a/terminal/serve/replicas.py b/terminal/serve/replicas.py
+index 1eea1ac..2efcad1 100644
+--- a/terminal/serve/replicas.py
++++ b/terminal/serve/replicas.py
+@@ -15,8 +15,10 @@ or `serve/server.py --replicas 2`.  Nothing changes without it.
+ Routing.  Each request goes to the replica with the lowest cost, cost = prompt tokens the replica would have to read
+ again (it holds the start of a conversation in its cache) + LOAD_TOKENS for every request already running there.  A
+ conversation's next turn therefore goes back to its replica, until that replica is so much busier than another that
+-reading the prompt again is cheaper than waiting.  What each replica holds is tracked as hashes of 64-token blocks of
+-the prompts and answers it served (the engine itself checks the real prefix, as it always does).
++reading the prompt again is cheaper than waiting. For replicas with different capacities or observed speed skew,
++available slots take priority over full replicas. Once all living replicas have measured prefill rates, unmatched
++prompt cost reflects those rates. If those rates are incomplete, measured decode rates break idle cost ties. The index
++tracks hashes of 64-token blocks of the prompts and answers served (the engine checks the real prefix).
+ 
+ Host RAM.  Every engine keeps its own copy of the experts in RAM (about 47 GiB for Qwen3.8-Flash-Next IQ3_S), so two
+ replicas need two copies and four need four.  "replica_shared_arena": true (or STRATA_REPLICA_SHARED_ARENA=1; opt-in)
+@@ -37,6 +39,7 @@ from __future__ import annotations
+ 
+ import collections
+ import copy
++import math
+ import os
+ import sys
+ import threading
+@@ -171,6 +174,8 @@ def shared_arena_plan(cfg: dict, n_replicas: int, *, shm: str = "/dev/shm", plat
+         want = str(environ.get("STRATA_REPLICA_SHARED_ARENA", "")).strip().lower() in ("1", "true", "on", "yes")
+     if not want or n_replicas < 2:
+         return None, ""
++    if cfg.get("arch") == "hy4-flash":
++        return None, "hy4-flash replicas use their own expert placement"
+     if platform.startswith("win"):
+         # a named pagefile-backed section the engines open by name (src/core/pinned.cu); it lives while any engine holds it
+         name = f"Local{chr(92)}strata-replicas-{os.getpid()}"
+@@ -352,6 +357,8 @@ class ReplicaEngine:
+         d["heal_at"] = [0.0] * len(engines)
+         d["routed"] = [0] * len(engines)
+         d["gen_seen"] = [getattr(e, "gen", 0) for e in engines]
++        d["prefill_ewma"] = [None] * len(engines)
++        d["decode_ewma"] = [None] * len(engines)
+ 
+     # ---- attribute plumbing
+     @property
+@@ -533,15 +540,70 @@ class ReplicaEngine:
+             alive = [k for k, e in enumerate(self.engines) if e.alive()]
+             if not alive:
+                 return -1
+-            cost = {k: (len(ids) - got[k]) + self.load_tokens * self.inflight[k] for k in alive}
+-            # the least loaded wins a tie of cost (equal cards, nothing cached): spread, do not pile on replica 0
+-            k = min(alive, key=lambda k: (cost[k], self.inflight[k], self.routed[k]))
++            caps = {k: max(1, int(getattr(self.engines[k], "batch", 0) or 0)) for k in alive}
++            pf = [self.prefill_ewma[k] for k in alive]
++            dec = [self.decode_ewma[k] for k in alive]
++            pf_known = all(v is not None for v in pf)
++            dec_known = all(v is not None for v in dec)
++            pf_skew = pf_known and max(pf) > 1.05 * min(pf)
++            dec_skew = dec_known and max(dec) > 1.05 * min(dec)
++            opened = [k for k in alive if self.inflight[k] < caps[k]]
++            # Equal-capacity, equal-speed replicas keep their original routing, including prefix affinity.
++            heterogeneous = len(set(caps.values())) > 1 or pf_skew or dec_skew
++            candidates = opened if heterogeneous and opened else alive
++            if pf_skew:
++                fastest = max(pf)
++                speed = {k: max(0.05, self.prefill_ewma[k] / fastest) for k in alive}
++                cost = {k: (len(ids) - got[k]) / speed[k] + self.load_tokens * self.inflight[k] for k in candidates}
++                k = min(candidates, key=lambda k: (cost[k], self.inflight[k], -speed[k], self.routed[k]))
++            else:
++                cost = {k: (len(ids) - got[k]) + self.load_tokens * self.inflight[k] for k in candidates}
++                # Decode rate is only an idle tie-breaker, not a proxy for prefill time.
++                if not pf_known and dec_skew and all(self.inflight[k] == 0 for k in alive):
++                    k = min(candidates, key=lambda k: (cost[k], self.inflight[k], -self.decode_ewma[k], self.routed[k]))
++                else:
++                    k = min(candidates, key=lambda k: (cost[k], self.inflight[k], self.routed[k]))
+             self.inflight[k] += 1
+             self.routed[k] += 1
+         if len(alive) < len(self.engines):
+             self.heal()
+         return k
+ 
++    def _observe_speed(self, k, figures, prompt_len, first_s, allow_cancel=False):
++        """Record only this request's completed, sufficiently large prefill and decode figures."""
++        def positive(value):
++            try:
++                v = float(value)
++                return v if math.isfinite(v) and v > 0 else None
++            except (TypeError, ValueError, OverflowError):
++                return None
++
++        if figures.get("finish") in ("error", "nonfinite") or (figures.get("finish") == "cancel" and not allow_cancel):
++            return
++        read = figures.get("prompt_read")
++        if read is None:
++            try:
++                reused = float(figures.get("reused", 0))
++            except (TypeError, ValueError, OverflowError):
++                reused = float("nan")
++            read = prompt_len - reused if math.isfinite(reused) and 0 <= reused <= prompt_len else None
++        read = positive(read)
++        if read is not None and read > prompt_len:
++            read = None
++        pf = None
++        if read is not None and read >= 256:
++            ms = positive(figures.get("prompt_ms"))
++            pf = positive(figures.get("prefill_tok_s")) or (read * 1000 / ms if ms else None)
++            if pf is None and first_s is not None and first_s > 0:
++                pf = read / first_s
++        generated = positive(figures.get("generated"))
++        decode_ms = positive(figures.get("decode_ms"))
++        dec = positive(figures.get("decode_tok_s")) or (generated * 1000 / decode_ms if generated and decode_ms else None)
++        with self.lock:
++            for rates, sample in ((self.prefill_ewma, positive(pf)), (self.decode_ewma, positive(dec))):
++                if sample is not None:
++                    rates[k] = sample if rates[k] is None else 0.2 * sample + 0.8 * rates[k]
++
+     def heal(self) -> None:
+         """Start a replica that died again, in the background (the others keep serving)."""
+         now = time.monotonic()
+@@ -579,6 +641,10 @@ class ReplicaEngine:
+         gen = None
+         native_before = None
+         nonfinite = False
++        completed = False
++        drained = True
++        failed = False
++        started = first_s = None
+         try:
+             selected = getattr(cancel, "_strata_replica_selected", None)
+             if selected is not None:
+@@ -595,13 +661,22 @@ class ReplicaEngine:
+                 gen = e.generate(ids, max_new, sampling, cancel, embeddings=embeddings)
+             else:
+                 gen = e.generate(ids, max_new, sampling, cancel)
++            started = time.monotonic()
+             for t in gen:
+                 if t is not None:
++                    if first_s is None:
++                        first_s = time.monotonic() - started
+                     produced.append(t)
+                 yield t
++            completed = True
+         except EngineNonFinite:
+             nonfinite = True
+             raise
++        except GeneratorExit:
++            raise
++        except BaseException:
++            failed = True
++            raise
+         finally:
+             # #2892: the replica's pipe belongs to this request until its native exchange is over.  The child
+             # generator sends STOP and reads to its DONE when it is closed; that has to happen HERE, before the lock is
+@@ -613,6 +688,7 @@ class ReplicaEngine:
+                     try:
+                         gen.close()
+                     except BaseException:                     # noqa: BLE001 - the pipe cannot be trusted any more
++                        drained = False
+                         self.quarantine(k)
+                         raise
+             finally:
+@@ -621,6 +697,11 @@ class ReplicaEngine:
+                     # no new DONE the caller's earlier object stays, so Service does not record an old result as new
+                     if gen is not None and e.last is not native_before:
+                         self.tl.last = dict(e.last)
++                        # A frontend stop token can close the generator after the first token; its
++                        # drained DONE still has valid prefill timing. Do not learn from a client cancellation.
++                        client_cancelled = cancel is not None and cancel.is_set()
++                        if drained and not failed and not nonfinite and not client_cancelled and (completed or (produced and first_s is not None)):
++                            self._observe_speed(k, self.tl.last, len(ids), first_s, allow_cancel=not completed)
+                 finally:
+                     if held:
+                         self.run_locks[k].release()
+diff --git a/terminal/serve/test_replicas.py b/terminal/serve/test_replicas.py
+index 58e65a6..2caff64 100644
+--- a/terminal/serve/test_replicas.py
++++ b/terminal/serve/test_replicas.py
+@@ -148,6 +148,149 @@ class RouteChoice(unittest.TestCase):
+         self.assertEqual(ReplicaEngine([FakeEngine(4), FakeEngine(4)]).batch, 8)
+         self.assertEqual(ReplicaEngine([FakeEngine(0), FakeEngine(0)]).batch, 2)
+ 
++    def test_heterogeneous_slots_are_never_overfilled(self):
++        e = ReplicaEngine([FakeEngine(16), FakeEngine(32)])
++        e.prefill_ewma = [20000.0, 4000.0]
++        gate = threading.Barrier(48)
++        picks = []
++        def choose():
++            gate.wait()
++            picks.append(e.route([17] * 300))
++        threads = [threading.Thread(target=choose) for _ in range(48)]
++        for t in threads:
++            t.start()
++        for t in threads:
++            t.join(timeout=5)
++            self.assertFalse(t.is_alive())
++        self.assertEqual((picks.count(0), picks.count(1)), (16, 32))
++        self.assertEqual(e.inflight, [16, 32])
++        # The fast replica immediately gets the next request as soon as a slot is free.
++        e.inflight[0] -= 1
++        self.assertEqual(e.route([17] * 300), 0)
++        self.assertEqual(e.inflight, [16, 32])
++
++    def test_equal_capacities_preserve_affinity_until_speed_skew_is_known(self):
++        e = ReplicaEngine([FakeEngine(4), FakeEngine(4)], load_tokens=1)
++        ids = list(range(BLOCK * 20))
++        e.router.note(0, ids)
++        e.inflight = [4, 0]
++        self.assertEqual(e.route(ids), 0)
++        e.inflight = [4, 0]
++        e.decode_ewma = [100, 20]
++        self.assertEqual(e.route(ids), 1)
++        # Once every replica is saturated, retain the cost ordering rather than refusing work.
++        e.inflight = [4, 4]
++        self.assertEqual(e.route(ids), 0)
++
++    def test_idle_falls_back_to_decode_speed_until_prefill_is_known(self):
++        e = ReplicaEngine([FakeEngine(16), FakeEngine(32)])
++        for k, rate in enumerate((70, 21)):
++            e._observe_speed(k, {"prompt_read": 63, "prompt_ms": 10, "generated": 512,
++                                 "decode_tok_s": rate, "finish": "length"}, 63, None)
++        self.assertEqual(e.prefill_ewma, [None, None])
++        self.assertEqual(e.decode_ewma, [70, 21])
++        e.routed = [1000, 1]
++        self.assertEqual(e.route([7] * 13700), 0)
++        e.inflight = [0, 0]
++        e.prefill_ewma = [10000, None]
++        self.assertEqual(e.route([7] * 13700), 0)
++        # A cached prefix still wins over decode-speed tie-breaking.
++        ids = list(range(BLOCK * 100))
++        e.router.note(1, ids)
++        e.inflight = [0, 0]
++        self.assertEqual(e.route(ids), 1)
++        # A partial decode sample must not bias the routing.
++        e.inflight = [0, 0]
++        e.prefill_ewma = [None, None]
++        e.decode_ewma = [70, None]
++        self.assertEqual(e.route([9] * 300), 1)
++
++
++    def test_speeds_override_historical_request_counts_and_long_prefill_cost(self):
++        e = ReplicaEngine([FakeEngine(16), FakeEngine(32)])
++        e._observe_speed(0, {"prompt_read": 13700, "prompt_ms": 685, "generated": 50, "decode_ms": 100}, 13700, None)
++        e._observe_speed(1, {"prompt_read": 13700, "prompt_ms": 3425, "generated": 20, "decode_ms": 100}, 13700, None)
++        self.assertEqual(e.prefill_ewma, [20000, 4000])
++        self.assertEqual(e.decode_ewma, [500, 200])
++        e.routed = [1000, 10]
++        self.assertEqual(e.route([0] * 13700), 0)
++        e.inflight = [0, 0]
++        # Zero unmatched tokens: speed breaks a cost tie before historical request counts.
++        self.assertEqual(e.route([]), 0)
++        e.inflight = [0, 0]
++        picks = [e.route([i] * 13700) for i in range(4)]
++        self.assertEqual(picks, [0, 0, 0, 0])
++        # A long cached prefix still wins when it removes the slower replica's prefill.
++        ids = list(range(BLOCK * 200))
++        e.router.note(1, ids)
++        e.inflight = [0, 0]
++        self.assertEqual(e.route(ids), 1)
++
++    def test_equal_and_partial_speeds_preserve_original_order(self):
++        for speeds in ([None, None], [2000, None], [2000, 2000], [2000, 2050]):
++            e = ReplicaEngine([FakeEngine(), FakeEngine()])
++            e.prefill_ewma = speeds
++            e.routed = [5, 0]
++            self.assertEqual(e.route([1] * 300), 1)
++
++    def test_speed_observation_ignores_invalid_short_and_cancelled(self):
++        e = ReplicaEngine([FakeEngine(), FakeEngine()])
++        for figures in ({"prompt_read": 255, "prompt_ms": 1},
++                        {"prompt_read": 512, "prompt_ms": float("nan")},
++                        {"prompt_read": 513, "prompt_ms": 1},
++                        {"reused": float("nan"), "prompt_ms": 1},
++                        {"reused": -1, "prompt_ms": 1},
++                        {"prompt_read": 512, "prompt_ms": 20, "finish": "cancel"}):
++            e._observe_speed(0, figures, 512, None)
++        self.assertIsNone(e.prefill_ewma[0])
++        e._observe_speed(0, {"prompt_read": 512, "prompt_ms": 100}, 512, None)
++        e._observe_speed(0, {"prompt_read": 512, "prompt_ms": 50}, 512, None)
++        self.assertAlmostEqual(e.prefill_ewma[0], 6144)
++        e._observe_speed(1, {"prompt_read": 512}, 512, 0.25)
++        self.assertEqual(e.prefill_ewma[1], 2048)
++
++    def test_generate_uses_its_own_done_figures_and_does_not_learn_from_close(self):
++        class Timed(FakeEngine):
++            def generate(self, ids, max_new, sampling, cancel, embeddings=None):
++                yield 7
++                self.last = {"prompt_read": len(ids), "prompt_ms": 100, "generated": 1, "decode_ms": 10, "finish": "stop"}
++        a, b = Timed(), Timed()
++        e = ReplicaEngine([a, b])
++        with mock.patch.object(e, "route", return_value=0):
++            e.inflight[0] += 1
++            self.assertEqual(list(e.generate([1] * 512, 1, {}, None)), [7])
++        self.assertEqual(e.prefill_ewma[0], 5120)
++        self.assertEqual(e.decode_ewma[0], 100)
++        with mock.patch.object(e, "route", return_value=1):
++            e.inflight[1] += 1
++            gen = e.generate([2] * 512, 1, {}, None)
++            self.assertEqual(next(gen), 7)
++            gen.close()
++        self.assertIsNone(e.prefill_ewma[1])
++        self.assertEqual(e.inflight, [0, 0])
++
++
++    def test_drained_frontend_stop_learns_but_client_cancel_does_not(self):
++        class Drained(FakeEngine):
++            def generate(self, ids, max_new, sampling, cancel, embeddings=None):
++                try:
++                    yield 7
++                finally:
++                    self.last = {"prompt_read": len(ids), "prompt_ms": 100, "finish": "cancel"}
++        e = ReplicaEngine([Drained(), Drained()])
++        for k in (0, 1):
++            cancel = threading.Event()
++            with mock.patch.object(e, "route", return_value=k):
++                e.inflight[k] += 1
++                gen = e.generate([1] * 512, 1, {}, cancel)
++                self.assertEqual(next(gen), 7)
++                if k == 1:
++                    cancel.set()
++                gen.close()
++        self.assertEqual(e.prefill_ewma, [5120, None])
++        self.assertEqual(e.inflight, [0, 0])
++
++
+     def test_selected_replica_is_reported_for_solo_requests_too(self):
+         engine = ReplicaEngine([FakeEngine(), FakeEngine()])
+         engine.inflight[0] = 1
+@@ -244,6 +387,13 @@ class ReplicaService(unittest.TestCase):
+     def chat(self, text, max_tokens=64):
+         return self.post([{"role": "user", "content": text}], max_tokens)
+ 
++    def test_large_prompt_records_a_real_request_prefill_rate(self):
++        self.start()
++        self.chat("hello " * 100, max_tokens=16)
++        self.assertEqual(sum(v is not None for v in self.engine.prefill_ewma), 1)
++        self.assertTrue(any(v is not None and v > 0 for v in self.engine.prefill_ewma))
++
++
+     def served(self):
+         return [sum(1 for l in p.read_text().splitlines() if l.split()[0] in ("GEN", "BGEN")) if p.exists() else 0
+                 for p in self.logs]
+diff --git a/terminal/tools/mtp_fetch.py b/terminal/tools/mtp_fetch.py
+index c86fa4c..b86d18b 100644
+--- a/terminal/tools/mtp_fetch.py
++++ b/terminal/tools/mtp_fetch.py
+@@ -33,6 +33,7 @@ import sys
+ import threading
+ import time
+ import urllib.error
++import urllib.parse
+ import urllib.request
+ 
+ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+@@ -129,6 +130,76 @@ SHA256 = {
+ }
+ 
+ 
++# Qwen/Qwen4-35B-A3B at QWEN4_REVISION: sha256 of every `mtp.*` tensor's bytes (31 tensors, 1,717,249,536 bytes).  Qwen replaced the draft layer
++# on 2026-12-07 (revision e45bb952, "Update MTP weights (1207)"; only model-00031/32/33-of-00033.safetensors changed, so all 31 hashes are new;
++# the first set, from revision 849378c8 of 2026-12-04, is gone).  Read from Hugging Face at that revision, then checked tensor by tensor against
++# ModelScope's copy (which already served the new files, so the old pins refused them there).  The Qwen4 GGUF build's draft layer is built
++# from these; ModelScope's copy and any HF_ENDPOINT mirror are checked against them too (#7909).
++SHA256_QWEN4 = {
++    "mtp.fc_embedding.weight":
++        "568a654732d80f4de43c0b8bc6de7e09172f204edf6be9b818f9e073914db036",
++    "mtp.fc_hidden.weight":
++        "d9f589995e5eba5bd834334a6c41546e6582fe8f71a942528ddcda5f1d7e240e",
++    "mtp.hyper_connection_mixer.hc_norm.weight":
++        "7fe76e763722551197a07994ae8552c912034550d07b01b9b8edbc259bb797cc",
++    "mtp.hyper_connection_mixer.input_mix_weight_down.weight":
++        "898077b1da50ec6ce16d54395767b3768beaa807c55d206b02883c242aca9612",
++    "mtp.hyper_connection_mixer.input_mix_weight_up.weight":
++        "9ba21fb29d27f4aacc5dc3f442968f4c6672d7088a9d606319ff9568ffc230b2",
++    "mtp.layers.0.attn_hyper_connection.block_inject_weight.weight":
++        "a0f3d461ed630bec495e6c6c899c3cd78ace97d3a6d1264a2abd8fcf2b4890d7",
++    "mtp.layers.0.attn_hyper_connection.hc_norm.weight":
++        "336fba48c08dda383938bb3a878a288bd5d0f8b138b8273a8c223ef168d2a3ab",
++    "mtp.layers.0.attn_hyper_connection.input_mix_weight_down.weight":
++        "0fdb944192c862a9ab56e62ebddb6ad12da795322b6e27b68ff2b98bc47f9c43",
++    "mtp.layers.0.attn_hyper_connection.input_mix_weight_up.weight":
++        "9b9f446f00d2c16dfe80e4919f8b2d4c8968c3ef6eebdbfe0c7a539ce9c98fe2",
++    "mtp.layers.0.mlp.experts.down_proj":
++        "e58f7a94610a185b546bb14b39f7a49b581ee741c79b1431741497f68fecf5b2",
++    "mtp.layers.0.mlp.experts.gate_up_proj":
++        "8ccb949cc60ecac36b928e4ea4efd20d6fe5fd19e1ca2cfc01c14af2ef522ae7",
++    "mtp.layers.0.mlp.gate.weight":
++        "c9365d750b39777d11926b113d34ce68d758189814a0a9537df9cd62158b12cd",
++    "mtp.layers.0.mlp.shared_expert.down_proj.weight":
++        "41e071e14f7464d1c4a19948722f8cd31456ef41c3f1f5457bcead5b8fac5e1e",
++    "mtp.layers.0.mlp.shared_expert.gate_proj.weight":
++        "43b5d46de6d04c37b94e62b8a327cf7cdeea69ed7104837ece24c55e04e7621a",
++    "mtp.layers.0.mlp.shared_expert.up_proj.weight":
++        "ca785076d6ba11d0f4f1e2df0058dad53349a99d8f5bcca2c4dfbda9987512e2",
++    "mtp.layers.0.mlp.shared_expert_gate.weight":
++        "bc5a6ad5344a6e14be3446949ee8d7e2dc02faedb819f5c013660d0fd0a80f73",
++    "mtp.layers.0.mlp_hyper_connection.block_inject_weight.weight":
++        "83312096d21b8755327833969d150310de9a85c22c49a338d1253c2a80debd6a",
++    "mtp.layers.0.mlp_hyper_connection.hc_norm.weight":
++        "4752d33e05fa5f8a183510636851fff1b06af81de4a235e24f3434bd6edbfd53",
++    "mtp.layers.0.mlp_hyper_connection.input_mix_weight_down.weight":
++        "6780d4fc86fb626d1a17ee0f05a6a7af65bad397c7600e5a858acf22dcaa44ee",
++    "mtp.layers.0.mlp_hyper_connection.input_mix_weight_up.weight":
++        "a013bc35e1cb5f465073b7c66e579a808b612186d6e0152a6653225180dbb076",
++    "mtp.layers.0.self_attn.indexer.index_qk_proj.weight":
++        "f097baf304d8b70eaa45770a04665a719dfef8047cab88bf843360f2ecb6c867",
++    "mtp.layers.0.self_attn.indexer.k_layernorm.weight":
++        "588c363f1acef0bd14e377b5d6b8867b3d499532b3977de3ddd05b2693067e51",
++    "mtp.layers.0.self_attn.indexer.q_layernorm.weight":
++        "d487a011f3ade242d923f35826f8b71b82b59181cfdee7149f6398b1964c5b86",
++    "mtp.layers.0.self_attn.k_norm.weight":
++        "789aff916950077da61a3dc0f25cb61473026870a4f8d8537aeb813b07b2bd9b",
++    "mtp.layers.0.self_attn.k_proj.weight":
++        "1793e0a7fe34afeee576e3368cdf575ebdaf2c8dae6e39a1625d9183ce1daa35",
++    "mtp.layers.0.self_attn.o_proj.weight":
++        "5a875408308e90a3321c7be1cbb63bf05d3ca2df6f36de2cd67233e1dfa27de6",
++    "mtp.layers.0.self_attn.q_norm.weight":
++        "b635fe5bfdd3d16d0000888aaece244c85c022591632c75b1dd1f6b04dfe5499",
++    "mtp.layers.0.self_attn.q_proj.weight":
++        "a889bfdf0209aecc1822ddbe85c4f1279f188cd2c67937ac2c48f90e9fb6b473",
++    "mtp.layers.0.self_attn.v_proj.weight":
++        "e080919f317ad8bc419035854effdb687d758ec95253600d4f8346db5f1c24d1",
++    "mtp.pre_fc_norm_embedding.weight":
++        "3ec9e57faf8f7a2a61e0f0e3a02f10ef7586d09f1b7e68a1c4a36e92825a36c5",
++    "mtp.pre_fc_norm_hidden.weight":
++        "8c5018a0100ac3be3ed17fdc85597df9532d1e363aec845171fcd8bc8127f3e7",
++}
++
+ # Hugging Face answers a /resolve/ address with a redirect to a signed CDN address (valid for about an hour).  Every range of a
+ # tensor used to go through that redirect and a fresh connection to it; the CDN address of the first answer is reused now
+ # (and forgotten after any error, so the next try asks again).
+@@ -155,6 +226,7 @@ def get(url, start=None, end=None, retries=6):
+     a server that never answered in this run, or a computer that is offline, stops the fetch at once (NetFailure, with the plain sentence);
+     after that a failed range is tried `retries` times."""
+     for attempt in range(retries):
++        counted = 0                                     # bytes of this try already shown in the progress line (taken back when the try fails)
+         try:
+             used = _final(url)
+             req = urllib.request.Request(used, headers={"User-Agent": "strata-mtp-fetch"})
+@@ -165,7 +237,20 @@ def get(url, start=None, end=None, retries=6):
+             with answer as r:
+                 if start is not None:
+                     check_range(r.status, r.headers.get("Content-Range"), start, end)
+-                data = r.read()
++                if _PROGRESS[0] is None or start is None:
++                    data = r.read()
++                else:
++                    # the progress line counts bytes as they ARRIVE, not when a whole range is done: a 16 MiB range at 40 KB/s takes 7 minutes, and a
++                    # line that moves only then looked like a hang (#7918)
++                    buf = bytearray()
++                    while True:
++                        block = r.read(256 << 10)
++                        if not block:
++                            break
++                        buf += block
++                        counted += len(block)
++                        _PROGRESS[0].add(len(block))
++                    data = bytes(buf)
+                 landed = getattr(r, "geturl", lambda: url)()
+             if start is not None and len(data) != end - start + 1:
+                 raise IOError("short range read: %d of %d" % (len(data), end - start + 1))
+@@ -175,6 +260,8 @@ def get(url, start=None, end=None, retries=6):
+             _ANY_BYTES[0] = True
+             return data
+         except Exception as e:  # network errors are retried, then surfaced
++            if counted and _PROGRESS[0] is not None:
++                _PROGRESS[0].add(-counted)
+             with _cdn_lock:
+                 _cdn.pop(url, None)
+             if isinstance(e, netpolicy.NetFailure) and (e.kind == "offline" or not _ANY_BYTES[0]):
+@@ -185,21 +272,49 @@ def get(url, start=None, end=None, retries=6):
+             print("retry %s: %s" % (url, e), file=sys.stderr)
+ 
+ 
++_PROGRESS = [None]          # the Progress of this fetch: get() counts the bytes of a range as they arrive
++
++
+ class Progress:
+     """One line a couple of seconds, `MTP draft layer: 1.23 / 5.04 GB (24%)`: the form of setup's own download line, so the app's
+-    progress parser (tools/strata_mcp.py install_progress) shows it.  `done` counts what an earlier run already has."""
++    progress parser (tools/strata_mcp.py install_progress) shows it.  `done` counts what an earlier run already has.  Bytes are added as
++    they arrive (get()), so the line moves while a slow range is still coming; `last_byte` and `samples` are what the Watchdog reads."""
+     LABEL = "MTP draft layer"
+ 
+-    def __init__(self, total, done=0, every=2.0, out=None):
++    def __init__(self, total, done=0, every=2.0, out=None, clock=time.monotonic):
+         self.total, self.done, self.every, self.out = total, done, every, out or sys.stderr
++        self.clock = clock
+         self.last = 0.0
+         self.lock = threading.Lock()
++        self.started = clock()
++        self.last_byte = self.started
++        self.run_bytes = 0                              # bytes that arrived in this run (not what an earlier run left)
++        self.samples = [(self.started, 0)]              # (time, run_bytes) every second or so: the pace over the last minutes
+ 
+     def add(self, n):
+         with self.lock:
+             self.done += n
++            self.run_bytes += n
++            now = self.clock()
++            if n > 0:
++                self.last_byte = now
++            if now - self.samples[-1][0] >= 1.0:
++                self.samples.append((now, self.run_bytes))
++                del self.samples[:-600]
+             self.show()
+ 
++    def pace(self, window: float):
++        """(bytes per second over the last `window` seconds, seconds covered) of what has arrived in this run."""
++        with self.lock:
++            now, cur = self.clock(), self.run_bytes
++            old = self.samples[0]
++            for s in self.samples:
++                if now - s[0] <= window:
++                    break
++                old = s
++        span = max(now - old[0], 1e-6)
++        return (cur - old[1]) / span, span
++
+     def show(self, force=False):
+         now = time.monotonic()
+         if not force and now - self.last < self.every:
+@@ -207,8 +322,73 @@ class Progress:
+         self.last = now
+         if self.total > 0:
+             done = max(0, min(self.done, self.total))
+-            print("  %s: %6.2f / %.2f GB (%d%%)" % (self.LABEL, done / 1e9, self.total / 1e9, 100 * done // self.total),
+-                  file=self.out, flush=True)
++            pct = 100 if done >= self.total else min(99, 100 * done // self.total)
++            print("  %s: %6.2f / %.2f GB (%d%%)" % (self.LABEL, done / 1e9, self.total / 1e9, pct), file=self.out, flush=True)
++
++
++SLOW = 6                    # exit code: the download is too slow or stalled for good; the draft layer is optional, so setup goes on without it
++STALL_SAY_S = 30.0          # no byte for this long: the line says so (once a minute)
++GIVE_UP_IDLE_S = 300.0      # no byte for this long: given up
++WINDOW_S = 180.0            # the pace is judged over this long (and not before it has passed)
++MAX_MINUTES = 30.0          # given up when the rest would take longer than this at the pace of the last WINDOW_S seconds (STRATA_MTP_MAX_MIN, 0 = never)
++
++
++def max_minutes() -> float:
++    try:
++        return float((os.environ.get("STRATA_MTP_MAX_MIN") or "").strip() or MAX_MINUTES)
++    except ValueError:
++        return MAX_MINUTES
++
++
++def verdict(p, source: str, max_min: float, idle_s=None, now=None):
++    """What the watchdog says about a fetch in progress: None (go on), ("stall", words) or ("giveup", words).  Pure: tests drive it with a clock."""
++    now = p.clock() if now is None else now
++    idle = now - p.last_byte if idle_s is None else idle_s
++    rest = max(p.total - p.done, 0)
++    if max_min > 0 and idle >= GIVE_UP_IDLE_S:
++        return "giveup", ("no data for %d minutes from %s at %d%% of the draft layer" % (idle // 60, source, 100 * p.done // max(p.total, 1)))
++    if max_min > 0 and now - p.started >= WINDOW_S:
++        rate, span = p.pace(WINDOW_S)
++        if span >= WINDOW_S * 0.9 and rest / max(rate, 1.0) > max_min * 60:
++            return "giveup", ("%s gives %.2f MB/s: the %.2f GB still to come would take %s"
++                              % (source, rate / 1e6, rest / 1e9, ("%d hours" % round(rest / max(rate, 1.0) / 3600)) if rest / max(rate, 1.0) >= 7200
++                                 else "%d minutes" % round(rest / max(rate, 1.0) / 60)))
++    if idle >= STALL_SAY_S:
++        return "stall", "no data for %d s from %s: the connection is stalled; it keeps trying" % (idle, source)
++    return None
++
++
++class Watchdog(threading.Thread):
++    """Says so when the fetch stalls, and ends it (exit SLOW) when it would take longer than max_minutes() or nothing comes for 5 minutes: the
++    draft layer is optional, so a download that crawls (Hugging Face throttled a Linux box to 40 KB/s: hours of silence, #7918) must not hold
++    the install.  What came is kept; the next run resumes it."""
++
++    def __init__(self, progress, source: str, every: float = 5.0, exit_fn=None, out=None):
++        super().__init__(daemon=True, name="mtp-watchdog")
++        self.p, self.source, self.every, self.out = progress, source, every, out or sys.stderr
++        self.exit_fn = exit_fn or os._exit
++        self.stop = threading.Event()
++        self.said = -1e9
++
++    def check(self):
++        v = verdict(self.p, self.source, max_minutes())
++        if v is None:
++            return None
++        kind, words = v
++        now = self.p.clock()
++        if kind == "stall":
++            if now - self.said >= 60:
++                self.said = now
++                print("  [!]  %s" % words, file=self.out, flush=True)
++            return v
++        print("  [!]  The draft layer (MTP) is skipped for now: %s. The model works without it (a little slower); run setup again later, or use "
++              "--source modelscope, to get it. What was downloaded is kept." % words, file=self.out, flush=True)
++        self.exit_fn(SLOW)
++        return v
++
++    def run(self):
++        while not self.stop.wait(self.every):
++            self.check()
+ 
+ 
+ def lock_folder(out, wait=900.0):
+@@ -331,9 +511,34 @@ def check_range(status, content_range, start, end):
+         raise IOError("range request answered with Content-Range %r, not %s..." % (content_range, want))
+ 
+ 
++QWEN4_REPO = "Qwen/Qwen4-35B-A3B"
++QWEN4_REVISION = "e45bb9529f2e6c3f4c2c91984926a3e1619f296d"       # = strata_control/qwen4_family.HF_REVISION (a test keeps the two equal)
++
++
++def pins() -> dict:
++    """The pinned SHA256 of every tensor this run reads (name -> hex), {} when it reads something that is not pinned.  Flash-Next: the pinned
++    revision (SHA256 above).  Qwen4-35B-A3B (the GGUF build's draft layer, #7909): its pinned revision on Hugging Face (or a mirror of it,
++    HF_ENDPOINT) or ModelScope's copy, which serves the repository's current files - every tensor is checked either way."""
++    if "/%s/" % QWEN4_REPO in REPO:
++        if "/resolve/%s/" % QWEN4_REVISION in REPO or "modelscope" in REPO.split("/")[2]:
++            return SHA256_QWEN4
++        return {}
++    return SHA256 if REPO == PINNED else {}
++
++
+ def pinned():
+     """The tensors' hashes are the pinned revision's: they apply when this run reads that revision."""
+-    return REPO == PINNED
++    return bool(pins())
++
++
++def pick_chunk(nbytes: int, workers: int) -> int:
++    """The size of one range request.  Many small ranges cost a request each (seconds before the first byte on Hugging Face's Xet CDN, and
++    a TCP slow start); the tensor is cut so that each connection gets about one range: 64 MiB for a 1 GiB tensor over 16 connections, at
++    most 256 MiB, at least 16 MiB.  One connection: 64 MiB as before."""
++    if workers <= 1:
++        return 64 << 20
++    per = -(-nbytes // workers)
++    return max(16 << 20, min(256 << 20, -(-per // (1 << 20)) * (1 << 20)))
+ 
+ 
+ def sha256_of(path):
+@@ -421,7 +626,6 @@ def fetch(out, only):
+     os.makedirs(tdir, exist_ok=True)
+     manifest = []
+     workers = connections()
+-    chunk = (16 if workers > 1 else 64) << 20
+     todo = [r for r in rows if not only or only in r["name"]]
+     have_all = 0
+     for r in todo:
+@@ -429,10 +633,22 @@ def fetch(out, only):
+         if os.path.exists(tp):
+             have_all += min(os.path.getsize(tp), r["bytes"])
+     progress = Progress(sum(r["bytes"] for r in todo), have_all)
++    _PROGRESS[0] = progress
+     progress.show(force=True)
++    source = urllib.parse.urlsplit(REPO).netloc or REPO
++    print("  The draft layer's tensors: %d (%.2f GB), read from %s" % (len(todo), sum(r["bytes"] for r in todo) / 1e9, source),
++          file=sys.stderr, flush=True)
++    Watchdog(progress, source).start()
++    table = pins()
++    if not table:
++        print("  [!]  %s: this revision has no pinned SHA-256 for its tensors, so they are used as downloaded and not checked" % source,
++              file=sys.stderr, flush=True)
+     for r in todo:
+         path = os.path.join(tdir, r["name"] + ".bin")
+-        want = SHA256.get(r["name"]) if pinned() else None
++        chunk = pick_chunk(r["bytes"], workers)
++        want = table.get(r["name"])
++        if table and want is None:
++            sys.exit("%s is not one of the tensors this revision's draft layer is pinned to: the checkpoint is not the one Strata expects" % r["name"])
+         if os.path.exists(path) and not same and (
+                 want is None or os.path.getsize(path) != r["bytes"] or sha256_of(path) != want):
+             os.remove(path)
+@@ -447,8 +663,7 @@ def fetch(out, only):
+                     pos = r["start"] + have
+                     for data in ranged(REPO + r["shard"], pos, r["end"], chunk, workers):
+                         f.write(data)
+-                        pos += len(data)
+-                        progress.add(len(data))
++                        pos += len(data)                # (the progress line was fed by get(), as the bytes arrived)
+             except (OSError, urllib.error.URLError) as e:
+                 # #3214: a timeout or a dropped connection mid-tensor ends only this try: what was written stays, the next try
+                 # continues after it with fewer connections (a link that drops 16 at once often holds 4)
+@@ -493,7 +708,7 @@ def verify(out):
+     except (OSError, ValueError):
+         stamps = {}
+     bad, good = [], {}
+-    for name, want in sorted(SHA256.items()):
++    for name, want in sorted(pins().items()):
+         path = os.path.join(tdir, name + ".bin")
+         if not os.path.exists(path):
+             bad.append(name)
