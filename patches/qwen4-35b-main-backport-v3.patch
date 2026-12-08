@@ -1,0 +1,444 @@
+diff --git a/engine/src/core/dflash2.cpp b/engine/src/core/dflash2.cpp
+index bead631..a771ecb 100644
+--- a/engine/src/core/dflash2.cpp
++++ b/engine/src/core/dflash2.cpp
+@@ -66,6 +66,7 @@ Dflash2Drafter::~Dflash2Drafter() {
+     if (ev_fork_) cudaEventDestroy(ev_fork_);
+     if (ev_join_) cudaEventDestroy(ev_join_);
+     for (cudaEvent_t e : ev_ctx_) if (e) cudaEventDestroy(e);
++    for (cudaEvent_t e : ev_hs_) if (e) cudaEventDestroy(e);
+     if (ev_a_) cudaEventDestroy(ev_a_);
+     if (ev_b_) cudaEventDestroy(ev_b_);
+     free_ctx_batch();
+@@ -336,7 +337,8 @@ bool Dflash2Drafter::make_streams(std::string& err) {
+         err = "dflash2: stream";
+         return false;
+     }
+-    for (auto& e : ev_hs_) cudaEventCreateWithFlags(&e, cudaEventDisableTiming);
++    for (auto& e : ev_hs_)
++        if (cudaEventCreateWithFlags(&e, cudaEventDisableTiming) != cudaSuccess) { err = "dflash2: head events"; return false; }
+     if (cudaEventCreateWithFlags(&ev_fork_, cudaEventDisableTiming) != cudaSuccess || cudaEventCreateWithFlags(&ev_join_, cudaEventDisableTiming) != cudaSuccess) {
+         err = "dflash2: events";
+         return false;
+@@ -471,6 +473,14 @@ bool Dflash2Drafter::bind(const WeightTable& wt, const NativeHead* head, const s
+     const void* hw = head->weights();
+     const int64_t row_bytes = (int64_t) head->row_bytes();
+     int64_t head_rows = row_bytes > 0 ? (int64_t) (head->weight_bytes() / (uint64_t) row_bytes) : 0;
++    if ((vocab_ > 0 && head_rows != vocab_) || kernels::native_mmvq_weight_bytes(head->type(), N_, 1) != head->row_bytes()) {
++        err = "dflash2: the target head and drafter have different hidden or vocabulary sizes";
++        return false;
++    }
++    if (std::any_of(vocab.begin(), vocab.end(), [&](int32_t id) { return id < 0 || id >= head_rows; })) {
++        err = "dflash2: token outside the target vocabulary in the draft subset";
++        return false;
++    }
+     if (!vocab.empty() && shared_.rows != nullptr && !std::getenv("STRATA_DF2_SHARE_HEAD_OFF") && shared_.type == head->type() &&
+         shared_.n == (int64_t) vocab.size() && shared_.vocab_host != nullptr && *shared_.vocab_host == vocab && shared_.vocab_dev != nullptr) {
+         // DF-05: the MTP drafter gathered these very rows (same vocabulary ids in the same order, the main head's own layout and type): use them
+@@ -789,16 +799,17 @@ bool Dflash2Drafter::capture(int n, const float* taps, std::string& err) {
+     if (fork_) cudaStreamWaitEvent(cs_, ev_join_, 0);
+     fork_ = false;
+     cudaGraph_t graph = nullptr;
+-    const cudaError_t ce = cudaStreamEndCapture(cs_, &graph);
++    cudaError_t ce = cudaStreamEndCapture(cs_, &graph);
+     if (!ok) { if (graph) cudaGraphDestroy(graph); return false; }
+-    if (ce != cudaSuccess || cudaGraphInstantiate(&exec_[n], graph, 0) != cudaSuccess) {
+-        if (graph) cudaGraphDestroy(graph);
++    if (ce == cudaSuccess) ce = cudaGraphInstantiate(&exec_[n], graph, 0);
++    if (graph) cudaGraphDestroy(graph);
++    if (ce != cudaSuccess) {
+         err = std::string("dflash2: capture: ") + cudaGetErrorString(ce);
+         return false;
+     }
+-    cudaGraphDestroy(graph);
+-    cudaGraphUpload(exec_[n], cs_);
+-    cudaStreamSynchronize(cs_);
++    // Upload is optional; the first launch uploads a graph if the warm-up could not.
++    if (cudaGraphUpload(exec_[n], cs_) != cudaSuccess || cudaStreamSynchronize(cs_) != cudaSuccess)
++        (void) cudaGetLastError();
+     return true;
+ }
+ 
+@@ -812,16 +823,16 @@ bool Dflash2Drafter::capture_ctx(int n, const float* taps, std::string& err) {
+     fork_ = false;
+     bool ok = record_context(taps, n, cs_, err, false);
+     cudaGraph_t graph = nullptr;
+-    const cudaError_t ce = cudaStreamEndCapture(cs_, &graph);
++    cudaError_t ce = cudaStreamEndCapture(cs_, &graph);
+     if (!ok) { if (graph) cudaGraphDestroy(graph); return false; }
+-    if (ce != cudaSuccess || cudaGraphInstantiate(&exec_ctx_[n], graph, 0) != cudaSuccess) {
+-        if (graph) cudaGraphDestroy(graph);
++    if (ce == cudaSuccess) ce = cudaGraphInstantiate(&exec_ctx_[n], graph, 0);
++    if (graph) cudaGraphDestroy(graph);
++    if (ce != cudaSuccess) {
+         err = std::string("dflash2: capture ctx: ") + cudaGetErrorString(ce);
+         return false;
+     }
+-    cudaGraphDestroy(graph);
+-    cudaGraphUpload(exec_ctx_[n], cs_);
+-    cudaStreamSynchronize(cs_);
++    if (cudaGraphUpload(exec_ctx_[n], cs_) != cudaSuccess || cudaStreamSynchronize(cs_) != cudaSuccess)
++        (void) cudaGetLastError();
+     return true;
+ }
+ 
+@@ -834,16 +845,16 @@ bool Dflash2Drafter::capture_blk(std::string& err) {
+     fork_ = false;
+     bool ok = record_block(cs_, err, false);
+     cudaGraph_t graph = nullptr;
+-    const cudaError_t ce = cudaStreamEndCapture(cs_, &graph);
++    cudaError_t ce = cudaStreamEndCapture(cs_, &graph);
+     if (!ok) { if (graph) cudaGraphDestroy(graph); return false; }
+-    if (ce != cudaSuccess || cudaGraphInstantiate(&exec_blk_, graph, 0) != cudaSuccess) {
+-        if (graph) cudaGraphDestroy(graph);
++    if (ce == cudaSuccess) ce = cudaGraphInstantiate(&exec_blk_, graph, 0);
++    if (graph) cudaGraphDestroy(graph);
++    if (ce != cudaSuccess) {
+         err = std::string("dflash2: capture blk: ") + cudaGetErrorString(ce);
+         return false;
+     }
+-    cudaGraphDestroy(graph);
+-    cudaGraphUpload(exec_blk_, cs_);
+-    cudaStreamSynchronize(cs_);
++    if (cudaGraphUpload(exec_blk_, cs_) != cudaSuccess || cudaStreamSynchronize(cs_) != cudaSuccess)
++        (void) cudaGetLastError();
+     return true;
+ }
+ 
+@@ -1116,8 +1127,8 @@ bool Dflash2Drafter::rebuild(int64_t lo, int64_t hi, int64_t* rebuilt, int64_t*
+             err = "dflash2: the ring rebuild's scratch does not fit";
+             return false;
+         }
+-        cudaMemset(rb_q_, 0, (cap + kRows) * (size_t) N_);
+-        cudaMemset(rb_d_, 0, (cap + kRows) * nb * sizeof(float));
++        cudaMemsetAsync(rb_q_, 0, (cap + kRows) * (size_t) N_, cs_);
++        cudaMemsetAsync(rb_d_, 0, (cap + kRows) * nb * sizeof(float), cs_);
+         rb_bytes_ = (cap + kRows) * ((size_t) N_ + nb * sizeof(float) + sizeof(int32_t));
+         vram_ += rb_bytes_;
+     }
+diff --git a/engine/src/core/peer_experts.cpp b/engine/src/core/peer_experts.cpp
+index 775a742..1a0ff73 100644
+--- a/engine/src/core/peer_experts.cpp
++++ b/engine/src/core/peer_experts.cpp
+@@ -127,7 +127,12 @@ bool p2p_copies_data(int device) {
+         }
+         {
+             On on(dev[to]);
+-            if (cudaMemset(d[to], 0, kN * 4) != cudaSuccess) { tested = false; break; }
++            // the memset runs on this device's stream and the peer copy on another: without the wait it can land after
++            // the copy (HIP, gfx1100 pair: every test copy into the peer read back as zeros) and fake a broken P2P path
++            if (cudaMemset(d[to], 0, kN * 4) != cudaSuccess || cudaDeviceSynchronize() != cudaSuccess) {
++                tested = false;
++                break;
++            }
+             const auto t0 = std::chrono::steady_clock::now();
+             if (cudaMemcpyPeerAsync(d[to], dev[to], d[from], dev[from], kN * 4, st[to]) != cudaSuccess ||
+                 cudaStreamSynchronize(st[to]) != cudaSuccess) { tested = false; break; }
+diff --git a/engine/src/kernels/ngram.cpp b/engine/src/kernels/ngram.cpp
+index 8a008d9..bcff2d1 100644
+--- a/engine/src/kernels/ngram.cpp
++++ b/engine/src/kernels/ngram.cpp
+@@ -567,7 +567,7 @@ void PleTable::prefetch_rows(const uint32_t* rows16) {
+         return;
+     }
+ #if defined(_WIN32)
+-    if (impl_->data != nullptr && g_ple_prefetch) {
++    if (impl_->data != nullptr && g_ple_prefetch && !impl_->locked) {
+         WIN32_MEMORY_RANGE_ENTRY ranges[PLE_N_HEADS];
+         ULONG_PTR n = 0;
+         for (int h = 0; h < PLE_N_HEADS; ++h) {
+@@ -647,7 +647,7 @@ bool PleTable::issue(const uint32_t* rows16) {
+         return true;
+     }
+ #if defined(_WIN32)
+-    if (impl_->data != nullptr && g_ple_prefetch) {
++    if (impl_->data != nullptr && g_ple_prefetch && !impl_->locked) {
+         WIN32_MEMORY_RANGE_ENTRY ranges[PLE_N_HEADS];
+         ULONG_PTR n = 0;
+         for (int h = 0; h < PLE_N_HEADS; ++h) {
+@@ -723,6 +723,76 @@ bool PleTable::gather_batch(const uint32_t* rows, size_t n_tokens, float* out, s
+             }
+         }
+         wait_prefetches();
++        static const bool ple_dedup = [] {
++            const char* e = std::getenv("STRATA_PLE_DEDUP");
++            return !(e != nullptr && e[0] == '0');
++        }();
++        if (ple_dedup && n >= 512) {
++            std::vector<uint32_t> unique_rows;
++            unique_rows.reserve(n);
++            std::vector<uint32_t> row_map(n);
++            size_t cap = 1024;
++            while (cap < n * 2) cap <<= 1;
++            const uint32_t mask = (uint32_t) (cap - 1);
++            std::vector<uint32_t> ht_key(cap, 0xFFFFFFFFu), ht_val(cap, 0u);
++            uint32_t sentinel_idx = 0xFFFFFFFFu;
++            for (size_t i = 0; i < n; ++i) {
++                const uint32_t r = rows[i];
++                if (r == 0xFFFFFFFFu) {
++                    if (sentinel_idx == 0xFFFFFFFFu) {
++                        sentinel_idx = (uint32_t) unique_rows.size();
++                        unique_rows.push_back(r);
++                    }
++                    row_map[i] = sentinel_idx;
++                    continue;
++                }
++                uint32_t h = (r * 0x9e3779b1u) & mask;
++                for (;;) {
++                    const uint32_t k = ht_key[h];
++                    if (k == 0xFFFFFFFFu) {
++                        const uint32_t idx = (uint32_t) unique_rows.size();
++                        ht_key[h] = r;
++                        ht_val[h] = idx;
++                        unique_rows.push_back(r);
++                        row_map[i] = idx;
++                        break;
++                    }
++                    if (k == r) {
++                        row_map[i] = ht_val[h];
++                        break;
++                    }
++                    h = (h + 1u) & mask;
++                }
++            }
++            std::vector<uint8_t> raw(unique_rows.size() * impl_->rb);
++            const auto ticket = impl_->reader.issue(unique_rows.data(), unique_rows.size(), raw.data());
++            if (!impl_->reader.collect(ticket, err)) return false;
++            if (!Impl::check_on() && n >= 2048) {
++                const unsigned n_thr = std::min(8u, std::max(1u, std::thread::hardware_concurrency()));
++                std::vector<std::thread> workers;
++                workers.reserve(n_thr);
++                const size_t chunk = (n + n_thr - 1) / n_thr;
++                for (unsigned t = 0; t < n_thr; ++t) {
++                    const size_t i0 = (size_t) t * chunk;
++                    if (i0 >= n) break;
++                    const size_t i1 = std::min(n, i0 + chunk);
++                    workers.emplace_back([&, i0, i1]() {
++                        for (size_t i = i0; i < i1; ++i) {
++                            impl_->decode(raw.data() + (size_t) row_map[i] * impl_->rb, out + i * PLE_HEAD_DIM);
++                        }
++                    });
++                }
++                for (auto& w : workers) w.join();
++            } else {
++                for (size_t i = 0; i < n; ++i) {
++                    const uint8_t* src = raw.data() + (size_t) row_map[i] * impl_->rb;
++                    impl_->decode(src, out + i * PLE_HEAD_DIM);
++                    if (Impl::check_on()) impl_->check_row("gather_batch", rows[i], src, out + i * PLE_HEAD_DIM);
++                }
++            }
++            impl_->bytes_read += (uint64_t) unique_rows.size() * impl_->rb;
++            return true;
++        }
+         std::vector<uint8_t> raw(n * impl_->rb);
+         const auto ticket = impl_->reader.issue(rows, n, raw.data());
+         if (!impl_->reader.collect(ticket, err)) return false;
+@@ -741,7 +811,7 @@ bool PleTable::gather_batch(const uint32_t* rows, size_t n_tokens, float* out, s
+     // MADV_WILLNEED, a hint that cannot change a value: an unfetched page is faulted by the read) while this window is read.
+     constexpr size_t kWin = 4096;   // rows a window
+     auto hint = [&](size_t a, size_t b) {
+-        if (impl_->data == nullptr || !g_ple_prefetch) return;
++        if (impl_->data == nullptr || !g_ple_prefetch || impl_->locked) return;
+ #if defined(_WIN32)
+         WIN32_MEMORY_RANGE_ENTRY ranges[kWin];
+         ULONG_PTR k = 0;
+@@ -768,7 +838,9 @@ bool PleTable::gather_batch(const uint32_t* rows, size_t n_tokens, float* out, s
+     const unsigned max_thr = std::thread::hardware_concurrency();
+     const unsigned n_thr = (impl_->data != nullptr && n >= 2048 && max_thr > 1) ? std::min(8u, max_thr) : 1u;
+     if (n_thr > 1u) {
+-        const bool in_ram = impl_->locked || impl_->faulted;
++        // Only a LOCKED table is sure to be in RAM (#7930). One touched at open but not locked (RLIMIT_MEMLOCK too
++        // small) is reclaimable; skipping WILLNEED hints then turns every row into a synchronous major fault.
++        const bool in_ram = impl_->locked;
+         const uint8_t* data = impl_->data;
+         const uint64_t n_rows = impl_->n_rows;
+         const size_t rb = impl_->rb;
+@@ -830,6 +902,28 @@ bool PleTable::gather_batch(const uint32_t* rows, size_t n_tokens, float* out, s
+         impl_->bytes_read += valid_rows.load(std::memory_order_relaxed) * (uint64_t) rb;
+         return true;
+     }
++    if (impl_->data != nullptr && impl_->locked) {
++        const uint8_t* data = impl_->data;
++        const uint64_t n_rows = impl_->n_rows;
++        const size_t rb = impl_->rb;
++        uint64_t valid_rows = 0;
++        const size_t pf = n >= 64 ? 16 : 4;
++        for (size_t i = 0; i < n; ++i) {
++#if defined(__GNUC__) || defined(__clang__)
++            if (i + pf < n && rows[i + pf] < n_rows)
++                __builtin_prefetch(data + (size_t) rows[i + pf] * rb, 0, 0);
++#endif
++            if (rows[i] >= n_rows) {
++                std::memset(out + i * PLE_HEAD_DIM, 0, (size_t) PLE_HEAD_DIM * sizeof(float));
++                continue;
++            }
++            impl_->decode(data + (size_t) rows[i] * rb, out + i * PLE_HEAD_DIM);
++            ++valid_rows;
++        }
++        strata::core::progress_beat();
++        impl_->bytes_read += valid_rows * (uint64_t) rb;
++        return true;
++    }
+     hint(0, std::min(n, kWin));
+     for (size_t w = 0; w < n; w += kWin) {
+         if (w + kWin < n) hint(w + kWin, std::min(n, w + 2 * kWin));
+@@ -905,7 +999,7 @@ void PleTable::gather(const uint32_t* rows16, float* out2560) const {
+     // and cannot change the answer - a range it does not fetch is simply faulted in by the read that follows -
+     // so the only risk is that it does nothing.
+ #if defined(_WIN32)
+-    if (impl_->data != nullptr && g_ple_prefetch) {
++    if (impl_->data != nullptr && g_ple_prefetch && !impl_->locked) {
+         WIN32_MEMORY_RANGE_ENTRY ranges[PLE_N_HEADS];
+         ULONG_PTR n = 0;
+         for (int h = 0; h < PLE_N_HEADS; ++h) {
+diff --git a/engine/src/program/generate.cpp b/engine/src/program/generate.cpp
+index f4af5b6..38cfb9b 100644
+--- a/engine/src/program/generate.cpp
++++ b/engine/src/program/generate.cpp
+@@ -16075,6 +16075,14 @@ int main(int argc, char** argv) {
+                 if (!l.empty() && l.back() == '\r') l.pop_back();
+                 if (l == "STOP") { st->stop_req.store(true); g_prompt_stop_req.store(true); continue; }
+                 std::lock_guard<std::mutex> lk(st->mu);
++                // a STOP read before this request's line is stale; one read after it is for it.  Cleared here, in
++                // order: the main loop cleared it only after popping the line (and a profile save, a VRAM query), so
++                // a STOP the server sent in between was lost and the request ran to max_new.  A BGEN is not cleared
++                // here: in --batch it can be queued while another slot's admission is being stopped (#8275)
++                if (l.rfind("GEN ", 0) == 0 || l.rfind("GENI ", 0) == 0) {
++                    st->stop_req.store(false);
++                    g_prompt_stop_req.store(false);
++                }
+                 st->lines.push_back(std::move(l));
+                 st->cv.notify_one();
+             }
+@@ -18612,8 +18620,20 @@ int main(int argc, char** argv) {
+                     }
+                 }
+             }
+-            stop_req.store(false);   // a STOP that arrived between requests is stale
+-            g_prompt_stop_req.store(false);   // the prompt read's cancel flag resets with it (#962/#3675)
++            // a STOP that arrived between requests is stale.  A GEN / GENI line had it cleared as it was queued (one
++            // sent after it is for it); a BGEN (admit_slot set) and every other line are cleared here as before, unless
++            // a GEN / GENI already waits behind this line (SAVE, GEN, STOP all read before SAVE is handled): its STOP is
++            // then in the flags.  Checked and cleared under the reader's lock, so a GEN it queues now is seen or comes after (#8275)
++            {
++                std::lock_guard<std::mutex> lk(in_mu);
++                bool gen_waits = false;
++                for (const std::string& q : in_lines)
++                    if (q.rfind("GEN ", 0) == 0 || q.rfind("GENI ", 0) == 0) { gen_waits = true; break; }
++                if (!gen_waits && (admit_slot >= 0 || (line.rfind("GEN ", 0) != 0 && line.rfind("GENI ", 0) != 0))) {
++                    stop_req.store(false);
++                    g_prompt_stop_req.store(false);   // the prompt read's cancel flag resets with it (#962/#3675)
++                }
++            }
+             err.clear();
+             // Disk sessions: SAVE <path> | RESTORE <path>, between requests (the path runs to the end of the line,
+             // UTF-8).  The file holds what a parked conversation holds (conversation_file.hpp).  Answers: SAVED /
+@@ -20010,8 +20030,18 @@ int main(int argc, char** argv) {
+             if (borrow) {
+                 const auto t0 = Clock::now();
+                 const strata::core::SavedConversation* donor = conversations.find(parked.serial);   // still parked
+-                if (donor == nullptr ||
+-                    strata::core::conversation_snapshot_restore_prefix(*donor, parked.tokens, ss, g,
++                // #7648: the donor can be dropped between the check above and this line - the outgoing conversation's
++                // park drops the copies this request supersedes (drop_superseded), and only one of that park's paths
++                // guards this one (borrow && !keep_branch && park_worth).  That first check already treats a donor that
++                // is not there as a miss ("cannot borrow from a parked conversation (gone)"); this second decision
++                // point now agrees with it - it used to ask the restore of a nullptr donor, which ended the engine.
++                if (donor == nullptr) {
++                    std::fprintf(stderr, "strata serve: conversation cache: cannot borrow from a parked conversation "
++                                         "(gone); prefilling plainly\n");
++                    borrow = false;
++                    err.clear();
++                } else {
++                if (strata::core::conversation_snapshot_restore_prefix(*donor, parked.tokens, ss, g,
+                                                                        use_mtp ? &mtp.kv_state() : nullptr, err) !=
+                         strata::core::ConversationRestore::restored) {
+                     // validated above and guarded while parking: a failure here is fatal, as for a whole restore
+@@ -20034,6 +20064,7 @@ int main(int argc, char** argv) {
+                              "conversation, which stays parked, in %.1f ms; parked=%zu bytes=%zu borrowed=%zu\n",
+                              (long long) resume, std::chrono::duration<double, std::milli>(Clock::now() - t0).count(),
+                              conversations.size(), conversations.bytes(), conversations.borrowed());
++                }
+             }
+             if (incoming) {
+                 const auto t0 = swapped_parked ? swap_t0 : Clock::now();
+diff --git a/terminal/serve/server.py b/terminal/serve/server.py
+index 7cc7671..e43138a 100644
+--- a/terminal/serve/server.py
++++ b/terminal/serve/server.py
+@@ -5879,6 +5879,15 @@ class Service:
+                 return self.tok.encode(text, parse_special=True, plain=plain)
+             return self.tok.encode(text, parse_special=True)
+ 
++        def safe_head_ids(msgs):
++            """head_ids, but a prefix the chat template will not render alone is no reason to refuse the request (#8183, #8370, #8420): Qwen's templates raise "No user query found in messages." for a
++            head that holds only the system message, and the app marks exactly that head on the first turn of an agent chat.  The request goes on without a pinned prefix, said in the log."""
++            try:
++                return head_ids(msgs)
++            except ValueError as e:                           # TemplateRequestError is one; so is any refusal of the template's raise_exception
++                print(f"[strata] strata_prefix {what} ignored: the chat template does not render that part of the conversation alone ({e})", flush=True)
++                return None
++
+         if "tokens" in spec:
+             n = spec["tokens"]
+         elif "messages" in spec:
+@@ -5887,7 +5896,9 @@ class Service:
+                 print(f"[strata] strata_prefix.messages={k} ignored: the request has {len(messages)} message(s) and the "
+                       "prefix must leave at least the last one", flush=True)
+                 return {}
+-            head = head_ids(messages[:k])
++            head = safe_head_ids(messages[:k])
++            if head is None:
++                return {}
+             n = lcp(head, ids)
+         else:
+             i, chars = spec["message"], spec["chars"]
+@@ -5896,7 +5907,9 @@ class Service:
+                 print(f"[strata] strata_prefix ignored: message {i} has no text of {chars} characters", flush=True)
+                 return {}
+             cut = messages[:i] + [{**messages[i], "content": text[:chars] + self.PREFIX_END}]
+-            head = head_ids(cut)
++            head = safe_head_ids(cut)
++            if head is None:
++                return {}
+             n = lcp(head, ids)
+         if n < 1 or n >= len(ids) - 1:
+             print(f"[strata] strata_prefix {what} ignored: it leaves no usable prefix of the {len(ids)}-token prompt "
+diff --git a/terminal/serve/test_server.py b/terminal/serve/test_server.py
+index 0f29f8d..0244fa7 100644
+--- a/terminal/serve/test_server.py
++++ b/terminal/serve/test_server.py
+@@ -1859,6 +1859,33 @@ class SharedPrefix(unittest.TestCase):
+             with self.assertRaises(ValueError, msg=bad):
+                 self.svc.prepare(self.MSGS, None, {}, 16, req={"strata_prefix": bad})
+ 
++    def test_a_head_the_template_refuses_alone_is_ignored_not_refused(self):
++        """#8183 / #8370 / #8420: the app marks the leading system message as the prefix of a first agent turn; Qwen's template raises "No user query found in messages." for a head with no user turn, which
++        made every new chat a 400.  The request must go on, with no pin."""
++        with tempfile.TemporaryDirectory() as d:
++            tpl = Path(d) / "chat_template.jinja"
++            tpl.write_text("{% set ns = namespace(user=false) %}{% for m in messages %}{% if m.role == 'user' %}{% set ns.user = true %}{% endif %}{% endfor %}"
++                           "{% if not ns.user %}{{ raise_exception('No user query found in messages.') }}{% endif %}"
++                           "{% for m in messages %}<|im_start|>{{ m.role }}\n{{ m.content }}<|im_end|>\n{% endfor %}", encoding="utf-8")
++            svc = Service(MockEngine(self.tok, "ok", max_context=CTX), self.tok, ChatTemplate(tpl))
++            msgs = [{"role": "system", "content": "You are helpful."}, {"role": "user", "content": "Hello"}]
++            for spec in ({"messages": 1}, {"message": 0, "chars": 3}):
++                req = {"strata_prefix": spec}
++                if "chars" in spec:
++                    msgs_c = [{"role": "user", "content": "Hello there, friend"}]
++                else:
++                    msgs_c = msgs
++                with contextlib.redirect_stdout(io.StringIO()) as said:
++                    ids, _, _ = svc.prepare(msgs_c, None, {}, 16, req=req)
++                self.assertTrue(ids, spec)
++                if "chars" not in spec:
++                    self.assertEqual(req["strata_prefix"], {}, spec)
++                    self.assertIn("ignored", said.getvalue())
++                    self.assertIn("No user query found", said.getvalue())
++            # the whole conversation still refuses a template that finds no user turn: the 400 of #365 is unchanged
++            with self.assertRaises(ValueError):
++                svc.prepare([{"role": "system", "content": "Only a system."}], None, {}, 16)
++
+     def test_chars_end_inside_a_message(self):
+         # a document and its question in ONE message: the prefix is the first 160 characters of it
+         text = "DOC " * 40 + "Which word repeats?"
