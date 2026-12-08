@@ -66,6 +66,7 @@ Dflash2Drafter::~Dflash2Drafter() {
     if (ev_fork_) cudaEventDestroy(ev_fork_);
     if (ev_join_) cudaEventDestroy(ev_join_);
     for (cudaEvent_t e : ev_ctx_) if (e) cudaEventDestroy(e);
+    for (cudaEvent_t e : ev_hs_) if (e) cudaEventDestroy(e);
     if (ev_a_) cudaEventDestroy(ev_a_);
     if (ev_b_) cudaEventDestroy(ev_b_);
     free_ctx_batch();
@@ -336,7 +337,8 @@ bool Dflash2Drafter::make_streams(std::string& err) {
         err = "dflash2: stream";
         return false;
     }
-    for (auto& e : ev_hs_) cudaEventCreateWithFlags(&e, cudaEventDisableTiming);
+    for (auto& e : ev_hs_)
+        if (cudaEventCreateWithFlags(&e, cudaEventDisableTiming) != cudaSuccess) { err = "dflash2: head events"; return false; }
     if (cudaEventCreateWithFlags(&ev_fork_, cudaEventDisableTiming) != cudaSuccess || cudaEventCreateWithFlags(&ev_join_, cudaEventDisableTiming) != cudaSuccess) {
         err = "dflash2: events";
         return false;
@@ -471,6 +473,14 @@ bool Dflash2Drafter::bind(const WeightTable& wt, const NativeHead* head, const s
     const void* hw = head->weights();
     const int64_t row_bytes = (int64_t) head->row_bytes();
     int64_t head_rows = row_bytes > 0 ? (int64_t) (head->weight_bytes() / (uint64_t) row_bytes) : 0;
+    if ((vocab_ > 0 && head_rows != vocab_) || kernels::native_mmvq_weight_bytes(head->type(), N_, 1) != head->row_bytes()) {
+        err = "dflash2: the target head and drafter have different hidden or vocabulary sizes";
+        return false;
+    }
+    if (std::any_of(vocab.begin(), vocab.end(), [&](int32_t id) { return id < 0 || id >= head_rows; })) {
+        err = "dflash2: token outside the target vocabulary in the draft subset";
+        return false;
+    }
     if (!vocab.empty() && shared_.rows != nullptr && !std::getenv("STRATA_DF2_SHARE_HEAD_OFF") && shared_.type == head->type() &&
         shared_.n == (int64_t) vocab.size() && shared_.vocab_host != nullptr && *shared_.vocab_host == vocab && shared_.vocab_dev != nullptr) {
         // DF-05: the MTP drafter gathered these very rows (same vocabulary ids in the same order, the main head's own layout and type): use them
@@ -789,16 +799,17 @@ bool Dflash2Drafter::capture(int n, const float* taps, std::string& err) {
     if (fork_) cudaStreamWaitEvent(cs_, ev_join_, 0);
     fork_ = false;
     cudaGraph_t graph = nullptr;
-    const cudaError_t ce = cudaStreamEndCapture(cs_, &graph);
+    cudaError_t ce = cudaStreamEndCapture(cs_, &graph);
     if (!ok) { if (graph) cudaGraphDestroy(graph); return false; }
-    if (ce != cudaSuccess || cudaGraphInstantiate(&exec_[n], graph, 0) != cudaSuccess) {
-        if (graph) cudaGraphDestroy(graph);
+    if (ce == cudaSuccess) ce = cudaGraphInstantiate(&exec_[n], graph, 0);
+    if (graph) cudaGraphDestroy(graph);
+    if (ce != cudaSuccess) {
         err = std::string("dflash2: capture: ") + cudaGetErrorString(ce);
         return false;
     }
-    cudaGraphDestroy(graph);
-    cudaGraphUpload(exec_[n], cs_);
-    cudaStreamSynchronize(cs_);
+    // Upload is optional; the first launch uploads a graph if the warm-up could not.
+    if (cudaGraphUpload(exec_[n], cs_) != cudaSuccess || cudaStreamSynchronize(cs_) != cudaSuccess)
+        (void) cudaGetLastError();
     return true;
 }
 
@@ -812,16 +823,16 @@ bool Dflash2Drafter::capture_ctx(int n, const float* taps, std::string& err) {
     fork_ = false;
     bool ok = record_context(taps, n, cs_, err, false);
     cudaGraph_t graph = nullptr;
-    const cudaError_t ce = cudaStreamEndCapture(cs_, &graph);
+    cudaError_t ce = cudaStreamEndCapture(cs_, &graph);
     if (!ok) { if (graph) cudaGraphDestroy(graph); return false; }
-    if (ce != cudaSuccess || cudaGraphInstantiate(&exec_ctx_[n], graph, 0) != cudaSuccess) {
-        if (graph) cudaGraphDestroy(graph);
+    if (ce == cudaSuccess) ce = cudaGraphInstantiate(&exec_ctx_[n], graph, 0);
+    if (graph) cudaGraphDestroy(graph);
+    if (ce != cudaSuccess) {
         err = std::string("dflash2: capture ctx: ") + cudaGetErrorString(ce);
         return false;
     }
-    cudaGraphDestroy(graph);
-    cudaGraphUpload(exec_ctx_[n], cs_);
-    cudaStreamSynchronize(cs_);
+    if (cudaGraphUpload(exec_ctx_[n], cs_) != cudaSuccess || cudaStreamSynchronize(cs_) != cudaSuccess)
+        (void) cudaGetLastError();
     return true;
 }
 
@@ -834,16 +845,16 @@ bool Dflash2Drafter::capture_blk(std::string& err) {
     fork_ = false;
     bool ok = record_block(cs_, err, false);
     cudaGraph_t graph = nullptr;
-    const cudaError_t ce = cudaStreamEndCapture(cs_, &graph);
+    cudaError_t ce = cudaStreamEndCapture(cs_, &graph);
     if (!ok) { if (graph) cudaGraphDestroy(graph); return false; }
-    if (ce != cudaSuccess || cudaGraphInstantiate(&exec_blk_, graph, 0) != cudaSuccess) {
-        if (graph) cudaGraphDestroy(graph);
+    if (ce == cudaSuccess) ce = cudaGraphInstantiate(&exec_blk_, graph, 0);
+    if (graph) cudaGraphDestroy(graph);
+    if (ce != cudaSuccess) {
         err = std::string("dflash2: capture blk: ") + cudaGetErrorString(ce);
         return false;
     }
-    cudaGraphDestroy(graph);
-    cudaGraphUpload(exec_blk_, cs_);
-    cudaStreamSynchronize(cs_);
+    if (cudaGraphUpload(exec_blk_, cs_) != cudaSuccess || cudaStreamSynchronize(cs_) != cudaSuccess)
+        (void) cudaGetLastError();
     return true;
 }
 
@@ -1116,8 +1127,8 @@ bool Dflash2Drafter::rebuild(int64_t lo, int64_t hi, int64_t* rebuilt, int64_t* 
             err = "dflash2: the ring rebuild's scratch does not fit";
             return false;
         }
-        cudaMemset(rb_q_, 0, (cap + kRows) * (size_t) N_);
-        cudaMemset(rb_d_, 0, (cap + kRows) * nb * sizeof(float));
+        cudaMemsetAsync(rb_q_, 0, (cap + kRows) * (size_t) N_, cs_);
+        cudaMemsetAsync(rb_d_, 0, (cap + kRows) * nb * sizeof(float), cs_);
         rb_bytes_ = (cap + kRows) * ((size_t) N_ + nb * sizeof(float) + sizeof(int32_t));
         vram_ += rb_bytes_;
     }

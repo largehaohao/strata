@@ -123,11 +123,17 @@ bool p2p_copies_data(int device) {
         const int from = dir == 0 ? 0 : 1, to = 1 - from;
         {
             On on(dev[from]);
-            if (cudaMemcpy(d[from], h.data(), kN * 4, cudaMemcpyHostToDevice) != cudaSuccess) { tested = false; break; }
+            if (cudaMemcpy(d[from], h.data(), kN * 4, cudaMemcpyHostToDevice) != cudaSuccess ||
+                cudaDeviceSynchronize() != cudaSuccess) { tested = false; break; }
         }
         {
             On on(dev[to]);
-            if (cudaMemset(d[to], 0, kN * 4) != cudaSuccess) { tested = false; break; }
+            // the memset runs on this device's stream and the peer copy on another: without the wait it can land after
+            // the copy (HIP, gfx1100 pair: every test copy into the peer read back as zeros) and fake a broken P2P path
+            if (cudaMemset(d[to], 0, kN * 4) != cudaSuccess || cudaDeviceSynchronize() != cudaSuccess) {
+                tested = false;
+                break;
+            }
             const auto t0 = std::chrono::steady_clock::now();
             if (cudaMemcpyPeerAsync(d[to], dev[to], d[from], dev[from], kN * 4, st[to]) != cudaSuccess ||
                 cudaStreamSynchronize(st[to]) != cudaSuccess) { tested = false; break; }
