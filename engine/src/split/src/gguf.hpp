@@ -49,7 +49,8 @@ class Gguf {
 public:
     // Finds sibling shards. The optional packed down format preserves the
     // file's Q2_0 bytes; other readers retain the original Q4_0 repacking.
-    explicit Gguf(const std::string& first_shard, bool packed_q2_down = false);
+    explicit Gguf(const std::string& first_shard, bool packed_q2_down = false,
+                  const std::string& lora_path = "", float lora_scale = 1.0f);
     ~Gguf();
     const Tensor& t(const std::string& name) const;          // throws when missing
     const Tensor* find(const std::string& name) const;
@@ -70,6 +71,7 @@ public:
     int shards() const { return (int) maps_.size(); }
     bool iq_experts() const { return iq_experts_; }   // routed experts in the IQ types or Strata's 2-bit type (the ISTA IQ3_S set)
     int converted() const { return converted_; }   // tensors re-quantized at load (0 for every file the engine reads as it is)
+    int lora_merged() const { return lora_merged_; }   // tensors merged with a PEFT LoRA adapter at load
     const std::string& shard_path(int s) const { return maps_[(size_t) s].path; }
     size_t shard_size(int s) const { return maps_[(size_t) s].size; }
     const uint8_t* shard_base(int s) const { return (const uint8_t*) maps_[(size_t) s].base; }
@@ -101,8 +103,10 @@ private:
     std::set<std::string> keys_;
     std::deque<std::vector<uint8_t>> owned_;   // tensors converted at load (tensor_convert.hpp): their bytes live here, not in a file
     int converted_ = 0;
+    int lora_merged_ = 0;
     bool iq_experts_ = false;
     void load_shard(const std::string& path, bool meta);
+    void apply_lora(const std::string& lora_path, float lora_scale);
     void convert_small_tensors(bool packed_q2_down);
 };
 

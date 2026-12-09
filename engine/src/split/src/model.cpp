@@ -1575,7 +1575,9 @@ static bool packed_q2_down_setting() {
     return setting == 1;
 }
 
-Model::Model(const std::string& path, Load how, Store* store, const std::string* image) : g(path, packed_q2_down_setting()) {
+Model::Model(const std::string& path, Load how, Store* store, const std::string* image,
+             const std::string& lora_path, float lora_scale)
+    : g(path, packed_q2_down_setting(), lora_path, lora_scale) {
     const long long static_setting = env_int("FNX_STATIC_EXPERTS", 0);
     if (static_setting != 0 && static_setting != 1)
         throw std::runtime_error("FNX_STATIC_EXPERTS: expected 0 or 1");

@@ -26,6 +26,7 @@
 #include <regex>
 #include <stdexcept>
 
+#include "lora_merge.hpp"
 #include "tensor_convert.hpp"
 
 namespace fnx {
@@ -117,7 +118,7 @@ static int convert_threads(int jobs) {
     return std::max(1, std::min(n, jobs));
 }
 
-Gguf::Gguf(const std::string& first, bool packed_q2_down) {
+Gguf::Gguf(const std::string& first, bool packed_q2_down, const std::string& lora_path, float lora_scale) {
     std::smatch m;
     static const std::regex split(R"((.*-)(\d{5})(-of-)(\d{5})(\.gguf)$)");
     if (std::regex_match(first, m, split)) {
@@ -130,7 +131,58 @@ Gguf::Gguf(const std::string& first, bool packed_q2_down) {
     } else {
         load_shard(first, true);
     }
+    if (!lora_path.empty()) apply_lora(lora_path, lora_scale);
     convert_small_tensors(packed_q2_down);
+}
+
+void Gguf::apply_lora(const std::string& lora_path, float lora_scale) {
+    const auto t0 = std::chrono::steady_clock::now();
+    const lora::Adapter ad = lora::load_adapter(lora_path, lora_scale);
+    struct Job {
+        const lora::Pair* pair;
+        Tensor* t;
+        std::vector<uint8_t>* out;
+    };
+    std::vector<Job> jobs;
+    jobs.reserve(ad.pairs.size());
+    for (const auto& pair : ad.pairs) {
+        auto it = tensors_.find(pair.gguf_name);
+        if (it == tensors_.end())
+            throw std::runtime_error("gguf: LoRA target tensor missing in GGUF: " + pair.gguf_name);
+        owned_.emplace_back();
+        jobs.push_back({&pair, &it->second, &owned_.back()});
+    }
+    const int n_threads = convert_threads((int) jobs.size());
+    std::atomic<size_t> next{0};
+    std::exception_ptr failed;
+    std::mutex failed_mu;
+    auto work = [&] {
+        for (;;) {
+            const size_t i = next.fetch_add(1);
+            if (i >= jobs.size()) return;
+            try {
+                const Job& j = jobs[i];
+                lora::merge_tensor_q8_0(ad, *j.pair, *j.t, *j.out);
+            } catch (...) {
+                std::lock_guard<std::mutex> lk(failed_mu);
+                if (!failed) failed = std::current_exception();
+                next.store(jobs.size());
+                return;
+            }
+        }
+    };
+    if (n_threads <= 1) {
+        work();
+    } else {
+        std::vector<std::thread> pool;
+        for (int k = 0; k < n_threads; ++k) pool.emplace_back(work);
+        for (std::thread& th : pool) th.join();
+    }
+    if (failed) std::rethrow_exception(failed);
+    lora_merged_ = (int) jobs.size();
+    const double sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+    std::fprintf(stderr, "gguf: merged PEFT LoRA %s (%d tensors, r=%d, alpha=%.6g, scale=%.6g) into Q8_0 in %.2f s\n",
+                 lora_path.c_str(), lora_merged_, ad.r, ad.lora_alpha, (double) ad.effective_scale, sec);
 }
 
 // A file with routed experts in the IQ types or Strata's 2-bit type (the ISTA IQ3_S set) also keeps its dense matrices, routers,

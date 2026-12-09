@@ -286,7 +286,8 @@ struct Model {
         StaticHostMem(const StaticHostMem&) = delete;
         StaticHostMem& operator=(const StaticHostMem&) = delete;
     } static_host_mem;
-    explicit Model(const std::string& gguf_first_shard, Load how = Load::PLAIN, Store* store = nullptr, const std::string* image = nullptr);
+    explicit Model(const std::string& gguf_first_shard, Load how = Load::PLAIN, Store* store = nullptr, const std::string* image = nullptr,
+                   const std::string& lora_path = "", float lora_scale = 1.0f);
     ~Model();
     Model(const Model&) = delete;
     Model& operator=(const Model&) = delete;

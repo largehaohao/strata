@@ -68,7 +68,9 @@ void say(const std::string& line) {
 }
 
 struct Args {
-    std::string gguf, mtp_dir, draft_vocab;
+    std::string gguf, mtp_dir, draft_vocab, lora;
+    float lora_scale = 1.0f;
+    bool lora_scale_set = false;
     std::string draft = "mtp", draft_model;   // --draft mtp|dflash2 (FNX_DRAFT), --draft-model PACK: DFlash2's runtime pack (tools/dflash2_pack.py)
     bool draft_tap_block = false;             // --draft-tap output|block-input (core/tap_plan.hpp)
     int max_ctx = 262144, K = 6, lookup = 15, batch = 1;
@@ -112,10 +114,14 @@ Args parse_args(int argc, char** argv) {
             ::setenv("FNX_ROPE_SCALE", s.c_str(), 1);
 #endif
         }
+        else if (k == "--lora") a.lora = val();
+        else if (k == "--lora-scale") { a.lora_scale = std::stof(val()); a.lora_scale_set = true; }
         else if (k == "--vision") a.vision = true;
         else throw std::runtime_error("unknown argument " + k);
     }
     if (!serve) throw std::runtime_error("sfnx runs as --serve");
+    if (a.lora.empty()) { if (const char* e = std::getenv("FNX_LORA"); e && e[0]) a.lora = e; }
+    if (!a.lora_scale_set) { if (const char* e = std::getenv("FNX_LORA_SCALE"); e && e[0]) a.lora_scale = std::stof(e); }
     if (const char* e = std::getenv("FNX_DRAFT"); e && e[0]) a.draft = e;
     if (a.draft != "mtp" && a.draft != "dflash2") throw std::runtime_error("--draft takes mtp or dflash2");
     if (a.draft == "dflash2") {
@@ -1133,7 +1139,7 @@ int main(int argc, char** argv) {
     std::optional<fnx::df2::Bridge> df2;
     std::optional<fnx::Engine> e;
     try {
-        m.emplace(a.gguf.c_str());
+        m.emplace(a.gguf.c_str(), fnx::Load::PLAIN, nullptr, nullptr, a.lora, a.lora_scale);
         if (a.draft == "dflash2") {
             df2.emplace();
             load_dflash2(*df2, *m, a);   // before the Engine: it sizes its K/V pool from what is left on the cards
