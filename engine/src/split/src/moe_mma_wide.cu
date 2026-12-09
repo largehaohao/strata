@@ -33,7 +33,9 @@ bool moe_gate_up_swiglu_supported(const DW& a) {
         case T_IQ3_S:return a.n_in%256==0 && a.row_bytes==(size_t)a.n_in/256*110;
         case T_IQ3_XXS:return a.n_in%256==0 && a.row_bytes==(size_t)a.n_in/256*98;
         case T_IQ2_S:return a.n_in%256==0 && a.row_bytes==(size_t)a.n_in/256*82;
+        case T_IQ2_XS:return a.n_in%256==0 && a.row_bytes==(size_t)a.n_in/256*74;
         case T_IQ2_XXS:return a.n_in%256==0 && a.row_bytes==(size_t)a.n_in/256*66;
+        case T_IQ1_M:return a.n_in%256==0 && a.row_bytes==(size_t)a.n_in/256*56;
         case T_IQ4_XS:return a.n_in%256==0 && a.row_bytes==(size_t)a.n_in/256*136;
         case T_IQ4_NL:case T_Q4_0:return a.row_bytes==(size_t)a.n_in/32*18;
         case T_Q2_0:return a.n_in%64==0 && a.row_bytes==(size_t)a.n_in/64*18;
@@ -51,7 +53,9 @@ bool moe_gate_up_swiglu_mma(const DW& a, size_t stride, const BigJob* jobs, cons
         case T_IQ3_S: fused_gate_launch<T_IQ3_S>(w,jobs,count,capacity,x,h,stream); break;
         case T_IQ3_XXS: fused_gate_launch<T_IQ3_XXS>(w,jobs,count,capacity,x,h,stream); break;
         case T_IQ2_S: fused_gate_launch<T_IQ2_S>(w,jobs,count,capacity,x,h,stream); break;
+        case T_IQ2_XS: fused_gate_launch<T_IQ2_XS>(w,jobs,count,capacity,x,h,stream); break;
         case T_IQ2_XXS: fused_gate_launch<T_IQ2_XXS>(w,jobs,count,capacity,x,h,stream); break;
+        case T_IQ1_M: fused_gate_launch<T_IQ1_M>(w,jobs,count,capacity,x,h,stream); break;
         case T_IQ4_XS: fused_gate_launch<T_IQ4_XS>(w,jobs,count,capacity,x,h,stream); break;
         case T_IQ4_NL: fused_gate_launch<T_IQ4_NL>(w,jobs,count,capacity,x,h,stream); break;
         case T_Q4_0: fused_gate_launch<T_Q4_0>(w,jobs,count,capacity,x,h,stream); break;

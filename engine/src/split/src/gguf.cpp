@@ -28,6 +28,7 @@
 
 #include "lora_merge.hpp"
 #include "tensor_convert.hpp"
+#include "iq_expert_convert.hpp"
 
 namespace fnx {
 
@@ -52,6 +53,8 @@ TypeInfo type_info(uint32_t t) {
         case T_IQ3_S: return {256, 110};
         case T_IQ2_S: return {256, 82};
         case T_IQ2_XXS: return {256, 66};
+        case T_IQ2_XS: return {256, 74};
+        case T_IQ1_M: return {256, 56};
         case T_IQ4_XS: return {256, 136};
         case T_Q2_0: return {64, 18};
     }
@@ -192,7 +195,7 @@ void Gguf::apply_lora(const std::string& lora_path, float lora_scale) {
 void Gguf::convert_small_tensors(bool packed_q2_down) {
     bool mixed = false;
     for (const auto& kv : tensors_)
-        mixed |= kv.second.type == T_IQ2_XXS || kv.second.type == T_IQ2_S || kv.second.type == T_IQ3_XXS || kv.second.type == T_IQ3_S || kv.second.type == T_Q2_0;
+        mixed |= kv.second.type == T_IQ2_XXS || kv.second.type == T_IQ2_XS || kv.second.type == T_IQ1_M || kv.second.type == T_IQ2_S || kv.second.type == T_IQ3_XXS || kv.second.type == T_IQ3_S || kv.second.type == T_Q2_0;
     iq_experts_ = mixed;
     // #5800: every tensor is converted on its own (its own input, its own output vector), so the conversions run on several threads: one thread took 62 s of
     // a 122 s cold load of the ISTA IQ3_S set on a 12-core Xeon.  The jobs and their output slots are made in the map's order first, so owned_ holds
@@ -201,8 +204,11 @@ void Gguf::convert_small_tensors(bool packed_q2_down) {
         Tensor* t;
         uint32_t want;   // the type to convert to
         bool repack;     // the routed Q2_0 -> Q4_0 repack instead (F32 is type 0: it cannot mark it)
+        bool iqx = false;   // routed IQ2_XS / IQ1_M experts -> Q4_K (iq_expert_convert.hpp)
         std::vector<uint8_t>* out;
     };
+    const uint32_t iqx_target = conv::iqx_target_type();
+    int iqx_count = 0;
     std::vector<Job> jobs;
     for (auto& kv : tensors_) {
         Tensor& t = kv.second;
@@ -212,13 +218,20 @@ void Gguf::convert_small_tensors(bool packed_q2_down) {
                 t.name.compare(t.name.size() - suffix.size(), suffix.size(), suffix) == 0)
                 continue;
             owned_.emplace_back();
-            jobs.push_back({&t, 0, true, &owned_.back()});
+            jobs.push_back({&t, 0, true, false, &owned_.back()});
+            continue;
+        }
+        if (conv::is_iqx_expert_type(t.type)) {   // IQ2_XS / IQ1_M routed experts: native by default, or convert to Q6_K/Q5_K/Q4_K via STRATA_IQX_EXPERT_TYPE
+            if (iqx_target == 0xFFFFFFFFu) continue;
+            owned_.emplace_back();
+            jobs.push_back({&t, iqx_target, false, true, &owned_.back()});
+            ++iqx_count;
             continue;
         }
         const uint32_t want = conv::wanted_type(t.name);
         if (want == 0xFFFFFFFFu || want == t.type) continue;
         owned_.emplace_back();
-        jobs.push_back({&t, want, false, &owned_.back()});
+        jobs.push_back({&t, want, false, false, &owned_.back()});
     }
     if (jobs.empty()) return;
     const int n_threads = convert_threads((int) jobs.size());
@@ -232,6 +245,7 @@ void Gguf::convert_small_tensors(bool packed_q2_down) {
             try {
                 const Job& j = jobs[i];
                 if (j.repack) conv::repack_q2_0_to_q4_0(*j.t, *j.out);
+                else if (j.iqx) conv::convert_iqx_expert(*j.t, j.want, *j.out);
                 else conv::convert(*j.t, j.want, *j.out);
             } catch (...) {
                 std::lock_guard<std::mutex> lk(failed_mu);
@@ -250,7 +264,10 @@ void Gguf::convert_small_tensors(bool packed_q2_down) {
     }
     if (failed) std::rethrow_exception(failed);
     converted_ = (int) jobs.size();
-    std::fprintf(stderr, "gguf: %d dense/small tensors converted to Q8_0/F32 at load (the file's routed experts keep their types)\n", converted_);
+    if (iqx_count)
+        std::fprintf(stderr, "gguf: %d IQ2_XS/IQ1_M routed expert tensor(s) converted to %s at load\n",
+                     iqx_count, conv::iqx_type_name(iqx_target));
+    std::fprintf(stderr, "gguf: %d dense/small tensors converted to Q8_0/F32 at load (the file's routed experts keep their types)\n", converted_ - iqx_count);
 }
 
 size_t Gguf::release_owned_except(const std::set<std::string>& keep) {

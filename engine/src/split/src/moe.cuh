@@ -435,6 +435,9 @@ __device__ __forceinline__ void moe_dn_warp_dot(const char* wr, bool live, int r
     }
 }
 
+template <bool NEED> struct MoeDnHqSmem { block_q8_1 data[MAXT][DN_MAXB]; };
+template <> struct MoeDnHqSmem<false> { char unused; };
+
 template <GgmlType TA, bool PRE, bool PACKED_Q2 = false, bool WARP_NB8 = false>
 __global__ void __launch_bounds__(DN_THREADS) k_moe_down(MoeW w, const Job* __restrict__ jobs, const int* __restrict__ njobs,
                                                         const float* __restrict__ gu, float* __restrict__ out,
@@ -443,48 +446,56 @@ __global__ void __launch_bounds__(DN_THREADS) k_moe_down(MoeW w, const Job* __re
     const int ji = blockIdx.y;
     if (ji >= *njobs) return;
     __shared__ Job jb;
-    __shared__ block_q8_1 hq[MAXT][DN_MAXB];
+    constexpr bool USE_WARP_DIRECT = PRE && WARP_NB8 && !PACKED_Q2;
+    __shared__ MoeDnHqSmem<!USE_WARP_DIRECT> hq_smem;
     extern __shared__ float dn_part[];   // [the window's T][DN_THREADS] (launched with that much): MAXT's would halve the
     float(*part)[DN_THREADS] = reinterpret_cast<float(*)[DN_THREADS]>(dn_part);   // blocks an SM holds
     if (threadIdx.x == 0) jb = jobs[ji];
     __syncthreads();
     const int ffs = w.ncols, nb = ffs / DN_U, n = jb.n;
-    if constexpr (PRE) {
-        static_assert(sizeof(block_q8_1) == 36, "a q8_1 block is 9 words");
-        const block_q8_1* hq_src = moe_hq_resolve(hq_buf);
-        for (int q = threadIdx.x; q < n * nb * 9; q += DN_THREADS) {
-            const int jb9 = q / 9, j = jb9 / nb, b = jb9 % nb;
-            reinterpret_cast<int*>(&hq[j][b])[q % 9] = reinterpret_cast<const int*>(&hq_src[(size_t) jb.y[j] * DN_MAXB + b])[q % 9];
+    const block_q8_1* hq_src = PRE ? moe_hq_resolve(hq_buf) : nullptr;
+    if constexpr (!USE_WARP_DIRECT) {
+        if constexpr (PRE) {
+            static_assert(sizeof(block_q8_1) == 36, "a q8_1 block is 9 words");
+            for (int q = threadIdx.x; q < n * nb * 9; q += DN_THREADS) {
+                const int jb9 = q / 9, j = jb9 / nb, b = jb9 % nb;
+                reinterpret_cast<int*>(&hq_smem.data[j][b])[q % 9] = reinterpret_cast<const int*>(&hq_src[(size_t) jb.y[j] * DN_MAXB + b])[q % 9];
+            }
+        } else {
+            const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+            for (int q = warp; q < n * nb; q += DN_THREADS / 32) {
+                const int j = q / nb, b = q % nb;
+                const float* g = gu + (size_t) jb.y[j] * 2 * ffs;
+                const float xi = silu_(g[b * 32 + lane]) * g[ffs + b * 32 + lane];
+                const float amax = wmax(fabsf(xi)), sm = wsum(xi);
+                const float d = amax / 127.0f;
+                hq_smem.data[j][b].qs[lane] = amax == 0.0f ? 0 : (int8_t) roundf(xi / d);
+                if (lane == 0) hq_smem.data[j][b].ds = make_half2(__float2half(d), __float2half(sm));
+            }
         }
-    } else {
-        const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
-        for (int q = warp; q < n * nb; q += DN_THREADS / 32) {
-            const int j = q / nb, b = q % nb;
-            const float* g = gu + (size_t) jb.y[j] * 2 * ffs;
-            const float xi = silu_(g[b * 32 + lane]) * g[ffs + b * 32 + lane];
-            const float amax = wmax(fabsf(xi)), sm = wsum(xi);
-            const float d = amax / 127.0f;
-            hq[j][b].qs[lane] = amax == 0.0f ? 0 : (int8_t) roundf(xi / d);
-            if (lane == 0) hq[j][b].ds = make_half2(__float2half(d), __float2half(sm));
-        }
+        __syncthreads();
     }
-    __syncthreads();
     const int rpb = DN_THREADS / nb, r = threadIdx.x / nb, u = threadIdx.x % nb;
     const int row = blockIdx.x * rpb + r;
     const bool live = r < rpb && row < w.nrows;
     if constexpr (WARP_NB8 && !PACKED_Q2) {
         const char* wr = moe_expert(w, jb.w) + (size_t) (live ? row : 0) * w.row_a;
-        moe_dn_warp_dot<TA>(wr, live, row, u, n, [&](int j) { return hq[j]; }, jb.out, w.nrows, out);
+        if constexpr (USE_WARP_DIRECT) {
+            moe_dn_warp_dot<TA>(wr, live, row, u, n, [&](int j) { return hq_src + (size_t) jb.y[j] * DN_MAXB; }, jb.out, w.nrows, out);
+        } else {
+            moe_dn_warp_dot<TA>(wr, live, row, u, n, [&](int j) { return hq_smem.data[j]; }, jb.out, w.nrows, out);
+        }
         return;
-    }
-    moe_down_rows<TA, PACKED_Q2>(moe_expert(w, jb.w) + (size_t) row * w.row_a, live, n, u, hq, part);
-    __syncthreads();
-    for (int e = threadIdx.x; e < n * rpb; e += DN_THREADS) {
-        const int j = e / rpb, rr = e % rpb, orow = blockIdx.x * rpb + rr;
-        if (orow >= w.nrows) continue;
-        float s = 0.f;
-        for (int k = 0; k < nb; ++k) s += part[j][rr * nb + k];
-        out[(size_t) jb.out[j] * w.nrows + orow] = s;
+    } else {
+        moe_down_rows<TA, PACKED_Q2>(moe_expert(w, jb.w) + (size_t) row * w.row_a, live, n, u, hq_smem.data, part);
+        __syncthreads();
+        for (int e = threadIdx.x; e < n * rpb; e += DN_THREADS) {
+            const int j = e / rpb, rr = e % rpb, orow = blockIdx.x * rpb + rr;
+            if (orow >= w.nrows) continue;
+            float s = 0.f;
+            for (int k = 0; k < nb; ++k) s += part[j][rr * nb + k];
+            out[(size_t) jb.out[j] * w.nrows + orow] = s;
+        }
     }
 }
 
@@ -534,9 +545,6 @@ __global__ void k_moe_h_sh(const float* __restrict__ gu, int ffs, int npairs, co
     }
 }
 #endif
-
-template <bool NEED> struct MoeDnHqSmem { block_q8_1 data[MAXT][DN_MAXB]; };
-template <> struct MoeDnHqSmem<false> { char unused; };
 
 template <GgmlType TA, bool PACKED_Q2, int TT, bool WARP_NB8 = false>
 __global__ void __launch_bounds__(DN_THREADS) k_moe_down_sh(MoeW w, const Job* __restrict__ jobs, const int* __restrict__ njobs,

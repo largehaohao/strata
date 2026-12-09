@@ -15,6 +15,8 @@ inline bool moe_exp8_enabled() {
 inline bool moe_gu_can_exp8_type(uint32_t t) {
     switch (t) {
         case T_IQ2_XXS:
+        case T_IQ2_XS:
+        case T_IQ1_M:
         case T_IQ2_S:
         case T_IQ3_XXS:
         case T_IQ3_S:
@@ -159,6 +161,80 @@ struct SplitGu<T_IQ3_S> {
     }
     __device__ __forceinline__ static float dot(const W& w, const block_q8_1* x_row, int kby, int iqs) {
         return iq_dot32<T_IQ3_S>(w, x_row[kby + iqs / 2]);
+    }
+};
+
+template <>
+struct SplitGu<T_IQ2_XS> {
+    using W = IqDot32;
+    __device__ __forceinline__ static W load(const char* row, int kbx, int iqs) {
+        const block_iq2_xs* b = reinterpret_cast<const block_iq2_xs*>(row) + kbx;
+        const int2 q2_packed = make_int2(get_int_b2(b->qs, iqs), get_int_b2(b->qs, iqs + 1));
+        const uint16_t* q2 = reinterpret_cast<const uint16_t*>(&q2_packed);
+        W r;
+#pragma unroll
+        for (int k = 0; k < 8; k += 2) {
+            const uint2 grid = reinterpret_cast<const uint2*>(iq2xs_grid)[q2[k / 2] & 0x1FF];
+            const unsigned v7 = q2[k / 2] >> 9;
+            const unsigned signs = v7 | ((__popc(v7) & 1u) << 7);
+            r.grid[k] = iq_signed_nibble((int) grid.x, signs);
+            r.grid[k + 1] = iq_signed_nibble((int) grid.y, signs >> 4);
+        }
+        r.d = __half2float(b->d);
+        r.scale0 = b->scales[iqs / 2] & 15;
+        r.scale1 = b->scales[iqs / 2] >> 4;
+        return r;
+    }
+    __device__ __forceinline__ static float dot(const W& w, const block_q8_1* x_row, int kby, int iqs) {
+        return iq_dot32<T_IQ2_XS>(w, x_row[kby + iqs / 2]);
+    }
+};
+
+template <>
+struct SplitGu<T_IQ1_M> {
+    struct W {
+        int grid0[4];
+        int grid1[4];
+        float delta[4];
+        float d;
+        int sc0, sc1;
+    };
+    __device__ __forceinline__ static W load(const char* row, int kbx, int iqs) {
+        const block_iq1_m* b = reinterpret_cast<const block_iq1_m*>(row) + kbx;
+        const int qs_packed = get_int_b2(b->qs, iqs);
+        const uint8_t* qs = reinterpret_cast<const uint8_t*>(&qs_packed);
+        W r;
+#pragma unroll
+        for (int l = 0; l < 4; ++l) {
+            const int qhl = b->qh[2 * iqs + l / 2] >> (4 * (l & 1));
+            const int grid = iq1s_grid_gpu[qs[l] | ((qhl & 0x07) << 8)];
+            r.grid0[l] = (grid >> 0) & 0x0F0F0F0F;
+            r.grid1[l] = (grid >> 4) & 0x0F0F0F0F;
+            r.delta[l] = (qhl & 0x08) ? (-1.0f - IQ1M_DELTA) : (-1.0f + IQ1M_DELTA);
+        }
+        const uint16_t* sc = reinterpret_cast<const uint16_t*>(b->scales);
+        const uint16_t scale_u16 = (uint16_t) ((sc[0] >> 12) | ((sc[1] >> 8) & 0x00F0u) | ((sc[2] >> 4) & 0x0F00u) | (sc[3] & 0xF000u));
+        r.d = __half2float(__ushort_as_half(scale_u16));
+        const int tmp = sc[iqs / 2] >> (6 * (iqs % 2));
+        r.sc0 = 2 * ((tmp >> 0) & 0x07) + 1;
+        r.sc1 = 2 * ((tmp >> 3) & 0x07) + 1;
+        return r;
+    }
+    __device__ __forceinline__ static float dot(const W& w, const block_q8_1* x_row, int kby, int iqs) {
+        const block_q8_1& x = x_row[kby + iqs];
+        int sumi[2] = {0, 0};
+        float sumf[2] = {0.0f, 0.0f};
+#pragma unroll
+        for (int l = 0; l < 4; ++l) {
+            const int u0 = get_int_b4(x.qs, 2 * l + 0);
+            const int u1 = get_int_b4(x.qs, 2 * l + 1);
+            sumi[l >> 1] = qd_dp4a(w.grid0[l], u0, sumi[l >> 1]);
+            sumi[l >> 1] = qd_dp4a(w.grid1[l], u1, sumi[l >> 1]);
+            int sumy = qd_dp4a(u0, 0x01010101, 0);
+            sumy = qd_dp4a(u1, 0x01010101, sumy);
+            sumf[l >> 1] += w.delta[l] * (float) sumy;
+        }
+        return (w.d * __low2float(x.ds)) * ((sumi[0] + sumf[0]) * w.sc0 + (sumi[1] + sumf[1]) * w.sc1);
     }
 };
 
@@ -387,6 +463,7 @@ __global__ void __launch_bounds__(256) k_moe_gu_exp8(
     constexpr int qk = qtraits<TA>::qk, vdr = vdr_of<TA>(), ipb = qtraits<TA>::qi / vdr;
     static_assert(32 % ipb == 0, "EXP8 requires warp-divisible IQ/K sub-blocks");
     const int bpr = w.ncols / qk, xb = w.ncols / QK8_1, r0 = bx * 32;
+    const uint32_t row_a = (uint32_t) w.row_a;
     const int iqs = vdr * (lane % ipb), kb0 = lane / ipb;
     const char* exp_base = moe_expert(w, jb.w);
     block_q8_1* hq_dst = moe_hq_resolve(hq_out);
@@ -398,7 +475,7 @@ __global__ void __launch_bounds__(256) k_moe_gu_exp8(
             for (int p = 0; p < 8; ++p) {
                 const int local_row = p * 8 + warp;
                 const int global_row = (local_row < 32 ? 0 : ffs) + r0 + (local_row & 31);
-                const char* wr = exp_base + (size_t) global_row * w.row_a;
+                const char* wr = exp_base + (size_t) ((uint32_t) global_row * row_a);
                 float acc = 0.f;
 #pragma unroll 8
                 for (int kbx = kb0; kbx < bpr; kbx += 32 / ipb) {
@@ -423,10 +500,10 @@ __global__ void __launch_bounds__(256) k_moe_gu_exp8(
             for (int p = 0; p < 8; ++p) {
                 const int local_row = p * 8 + warp;
                 const int global_row = (local_row < 32 ? 0 : ffs) + r0 + (local_row & 31);
-                const char* wr = exp_base + (size_t) global_row * w.row_a;
+                const char* wr = exp_base + (size_t) ((uint32_t) global_row * row_a);
                 if (c0 == 0 && missing) {
                     const int row0 = (p < 4 ? 0 : ffs) + r0 + (p & 3) * 8;
-                    const size_t offset = (size_t) row0 * w.row_a;
+                    const size_t offset = (size_t) ((uint32_t) row0 * row_a);
                     const size_t bytes = (size_t) min(8, w.nrows - row0) * w.row_a;
                     const int g = cache.layer * NEXP + jb.w;
                     const char* src = cache.host[g] + offset;
@@ -439,7 +516,7 @@ __global__ void __launch_bounds__(256) k_moe_gu_exp8(
                     for (size_t i = bytes / 16 * 16 + tid; i < bytes; i += 256)
                         dst[i] = staged.data[i] = src[i];
                     __syncthreads();
-                    wr = reinterpret_cast<const char*>(staged.data) + warp * w.row_a;
+                    wr = reinterpret_cast<const char*>(staged.data) + warp * row_a;
                 }
                 float acc[NT_MAX] = {};
 #pragma unroll 8
@@ -467,7 +544,7 @@ __global__ void __launch_bounds__(256) k_moe_gu_exp8(
             for (int p = 0; p < 8; ++p) {
                 const int local_row = p * 8 + warp;
                 const int global_row = (local_row < 32 ? 0 : ffs) + r0 + (local_row & 31);
-                const char* wr = exp_base + (size_t) global_row * w.row_a;
+                const char* wr = exp_base + (size_t) ((uint32_t) global_row * row_a);
                 float acc = 0.f;
                 const block_q8_1* x_row = y + (size_t) jb.y[c0] * xb;
 #pragma unroll 8
@@ -479,39 +556,29 @@ __global__ void __launch_bounds__(256) k_moe_gu_exp8(
                 if (lane == 0) res[0][local_row] = s;
             }
         } else {
-            // 4 passes of 16 rows (2 rows/warp) cut chunk-barrier overhead and double x reuse.
-#pragma unroll
-            for (int p = 0; p < 4; ++p) {
-                const int i0 = p * 16 + warp;
-                const int i1 = i0 + 8;
-                const int gr0 = (i0 < 32 ? 0 : ffs) + r0 + (i0 & 31);
-                const int gr1 = (i1 < 32 ? 0 : ffs) + r0 + (i1 & 31);
-                const char* w0 = exp_base + (size_t) gr0 * w.row_a;
-                const char* w1 = exp_base + (size_t) gr1 * w.row_a;
-                float a0[NT_MAX] = {};
-                float a1[NT_MAX] = {};
+            // 8 passes of 8 rows (1 row/warp, rolled) keep I-cache < 32 KiB and VGPR occupancy high.
+#pragma unroll 1
+            for (int p = 0; p < 8; ++p) {
+                const int local_row = p * 8 + warp;
+                const int global_row = (local_row < 32 ? 0 : ffs) + r0 + (local_row & 31);
+                const char* wr = exp_base + (size_t) ((uint32_t) global_row * row_a);
+                float acc[NT_MAX] = {};
 #pragma unroll 8
                 for (int kbx = kb0; kbx < bpr; kbx += 32 / ipb) {
-                    const auto rw0 = SplitGu<TA>::load(w0, kbx, iqs);
-                    const auto rw1 = SplitGu<TA>::load(w1, kbx, iqs);
+                    const auto rw = SplitGu<TA>::load(wr, kbx, iqs);
                     const int kby = kbx * (qk / QK8_1);
 #pragma unroll
                     for (int j = 0; j < NT_MAX; ++j) {
                         if (j >= cn) break;
                         const block_q8_1* x_row = y + (size_t) jb.y[c0 + j] * xb;
-                        a0[j] += SplitGu<TA>::dot(rw0, x_row, kby, iqs);
-                        a1[j] += SplitGu<TA>::dot(rw1, x_row, kby, iqs);
+                        acc[j] += SplitGu<TA>::dot(rw, x_row, kby, iqs);
                     }
                 }
 #pragma unroll
                 for (int j = 0; j < NT_MAX; ++j) {
                     if (j >= cn) break;
-                    const float s0 = wsum(a0[j]);
-                    const float s1 = wsum(a1[j]);
-                    if (lane == 0) {
-                        res[j][i0] = s0;
-                        res[j][i1] = s1;
-                    }
+                    const float s = wsum(acc[j]);
+                    if (lane == 0) res[j][local_row] = s;
                 }
             }
         }
@@ -657,7 +724,8 @@ inline void moe_exp8_validate(uint32_t type, const MoeW& w, int njobs_max, int T
                               const CacheDownCopy* copy, const CacheGateUpCopy* gu_copy) {
     if (!moe_gu_can_exp8_type(type))
         throw std::runtime_error("moe_gate_up (exp8): unsupported weight type " + std::to_string(type));
-    if (w.ncols != N || (w.nrows % 64) != 0 || (w.nrows / 2) / 32 > DN_MAXB)
+    if (w.ncols != N || (w.nrows % 64) != 0 || (w.nrows / 2) / 32 > DN_MAXB ||
+        (size_t) w.nrows * w.row_a > UINT32_MAX)
         throw std::runtime_error("moe_gate_up (exp8): invalid matrix shape");
     if (T < 1 || T > MAXT || njobs_max < 1 || njobs_max > MAXT * TOPK)
         throw std::runtime_error("moe_gate_up (exp8): window or job bound out of range");
@@ -681,6 +749,8 @@ void moe_exp8_dispatch(uint32_t type, const MoeW& w, const Job* jobs, const int*
     moe_exp8_validate(type, w, njobs_max, T, copy, gu_copy);
     switch (type) {
         case T_IQ2_XXS: moe_exp8_launch_typed<T_IQ2_XXS>(w, jobs, njobs, njobs_max, x, s, T, copy, gu_copy); break;
+        case T_IQ2_XS:  moe_exp8_launch_typed<T_IQ2_XS>(w, jobs, njobs, njobs_max, x, s, T, copy, gu_copy); break;
+        case T_IQ1_M:   moe_exp8_launch_typed<T_IQ1_M>(w, jobs, njobs, njobs_max, x, s, T, copy, gu_copy); break;
         case T_IQ2_S:   moe_exp8_launch_typed<T_IQ2_S>(w, jobs, njobs, njobs_max, x, s, T, copy, gu_copy); break;
         case T_IQ3_XXS: moe_exp8_launch_typed<T_IQ3_XXS>(w, jobs, njobs, njobs_max, x, s, T, copy, gu_copy); break;
         case T_IQ3_S:   moe_exp8_launch_typed<T_IQ3_S>(w, jobs, njobs, njobs_max, x, s, T, copy, gu_copy); break;

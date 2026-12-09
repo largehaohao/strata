@@ -710,3 +710,111 @@ template <> struct MmTile<T_IQ2_S> {
 #endif
     }
 };
+
+// IQ2_XS: 74 bytes = d (f16), qs[32] (u16: 9-bit grid index | 7-bit sign code << 9), scales[8] (two 4-bit scales per 32)
+template <> struct MmTile<T_IQ2_XS> {
+    uint32_t dq, q[2], sc;
+    int ib;
+    bool live, item;
+    __device__ __forceinline__ void fetch(const char* we, size_t row_a, int nrows, int row0, int k0, int kc) {
+        const int r = threadIdx.x / MM_TPR, u = threadIdx.x % MM_TPR, row = row0 + r;
+        item = u * 32 < kc;
+        live = item && row < nrows;
+        ib = (k0 % 256) / 32 + u;
+        if (live) {
+            const uint8_t* b = (const uint8_t*) we + (size_t) row * row_a + (size_t) (k0 / 256) * 74;
+            dq = mq_ld16(b);
+            q[0] = mq_ld32(b + 2 + 8 * ib);
+            q[1] = mq_ld32(b + 6 + 8 * ib);
+            sc = b[66 + ib];
+        }
+    }
+    __device__ __forceinline__ void put(int, int, __half* sw) const {
+        if (!item) return;
+        const int r = threadIdx.x / MM_TPR, u = threadIdx.x % MM_TPR;
+        if (!live) {
+            mq_zero32(sw + r * MM_LD + u * 32);
+            return;
+        }
+#if defined(FNX_MOE_MMA_WIDE) && FNX_HIP
+        const __half2 dh = __half2half2(__ushort_as_half((uint16_t) dq));
+        __half2 h[16];
+#else
+        float f[32];
+#endif
+#pragma unroll
+        for (int l = 0; l < 4; ++l) {
+            const uint32_t qi = (q[l >> 1] >> (16 * (l & 1))) & 0xFFFFu;
+            const uint64_t grid = iq2xs_grid[qi & 511u];
+            const uint32_t sb = ksigns_iq2xs[qi >> 9];
+#if defined(FNX_MOE_MMA_WIDE) && FNX_HIP
+            const __half2 sh = __float2half2_rn((float) (1 + 2 * ((sc >> (4 * (l >> 1))) & 0xF)) * 0.125f);
+            mq_iq_packed4(h + 4 * l, (uint32_t) grid, sh, dh, sb, 0);
+            mq_iq_packed4(h + 4 * l + 2, (uint32_t) (grid >> 32), sh, dh, sb, 4);
+#else
+            const float d = mq_half(dq) * (0.5f + (float) ((sc >> (4 * (l >> 1))) & 0xF)) * 0.25f;
+            mq_signed4(f + 8 * l, (uint32_t) grid, d, sb, 0);
+            mq_signed4(f + 8 * l + 4, (uint32_t) (grid >> 32), d, sb, 4);
+#endif
+        }
+#if defined(FNX_MOE_MMA_WIDE) && FNX_HIP
+        mm_store8(sw + r * MM_LD + u * 32, h);
+        mm_store8(sw + r * MM_LD + u * 32 + 16, h + 8);
+#else
+        mq_put32(sw + r * MM_LD + u * 32, f);
+#endif
+    }
+};
+
+// IQ1_M: 56 bytes = qs[32], qh[16], scales[8] (four u16 with f16 d in top nibbles)
+template <> struct MmTile<T_IQ1_M> {
+    uint32_t qs, qh, scw0, scw1;
+    int ib;
+    bool live, item;
+    __device__ __forceinline__ void fetch(const char* we, size_t row_a, int nrows, int row0, int k0, int kc) {
+        const int r = threadIdx.x / MM_TPR, u = threadIdx.x % MM_TPR, row = row0 + r;
+        item = u * 32 < kc;
+        live = item && row < nrows;
+        ib = (k0 % 256) / 32 + u;
+        if (live) {
+            const uint8_t* b = (const uint8_t*) we + (size_t) row * row_a + (size_t) (k0 / 256) * 56;
+            qs = mq_ld32(b + 4 * ib);
+            qh = mq_ld16(b + 32 + 2 * ib);
+            scw0 = mq_ld32(b + 48);
+            scw1 = mq_ld32(b + 52);
+        }
+    }
+    __device__ __forceinline__ void put(int, int, __half* sw) const {
+        if (!item) return;
+        const int r = threadIdx.x / MM_TPR, u = threadIdx.x % MM_TPR;
+        if (!live) {
+            mq_zero32(sw + r * MM_LD + u * 32);
+            return;
+        }
+        const uint32_t s0 = scw0 & 0xFFFFu, s1 = scw0 >> 16, s2 = scw1 & 0xFFFFu, s3 = scw1 >> 16;
+        const uint32_t dbits = (s0 >> 12) | ((s1 >> 8) & 0x00F0u) | ((s2 >> 4) & 0x0F00u) | (s3 & 0xF000u);
+        const float d = mq_half(dbits);
+        const uint32_t sc_word = ib < 2 ? s0 : ib < 4 ? s1 : ib < 6 ? s2 : s3;
+        const uint32_t sc_ib = sc_word >> (6 * (ib & 1));
+        const float dl1 = d * (float) (2u * ((sc_ib >> 0) & 7u) + 1u);
+        const float dl2 = d * (float) (2u * ((sc_ib >> 3) & 7u) + 1u);
+        float f[32];
+#pragma unroll
+        for (int l = 0; l < 4; ++l) {
+            const uint32_t qhb = (qh >> (8 * (l >> 1))) & 0xFFu;
+            const uint32_t shift_hi = (l & 1) ? 4u : 8u;
+            const uint32_t gidx = ((qs >> (8 * l)) & 0xFFu) | ((qhb << shift_hi) & 0x700u);
+            const uint32_t g32 = iq1s_grid_gpu[gidx];
+            const float delta = (qhb & ((l & 1) ? 0x80u : 0x08u)) ? -IQ1M_DELTA : IQ1M_DELTA;
+            const float dl = (l < 2) ? dl1 : dl2;
+#pragma unroll
+            for (int k = 0; k < 4; ++k) {
+                const int v0 = (int) ((g32 >> (8 * k)) & 0xFu) - 1;
+                const int v1 = (int) ((g32 >> (8 * k + 4)) & 0xFu) - 1;
+                f[8 * l + k]     = dl * ((float) v0 + delta);
+                f[8 * l + 4 + k] = dl * ((float) v1 + delta);
+            }
+        }
+        mq_put32(sw + r * MM_LD + u * 32, f);
+    }
+};

@@ -32,7 +32,8 @@ __device__ __forceinline__ int iq_signed_grid(int grid, int mask) {
 // low bit after inversion negates a selected byte without a carry to its neighbour.
 __device__ __forceinline__ int iq_signed_nibble(int grid, unsigned nibble) {
     const unsigned ones = ((nibble & 15u) * 0x00204081u) & 0x01010101u;
-    return (int) (((unsigned) grid ^ (ones * 255u)) + ones);
+    const unsigned mask = (ones << 8) - ones;
+    return (int) (((unsigned) grid ^ mask) + ones);
 }
 
 template <GgmlType TA, bool PACKED_SIGNS = false>
@@ -130,7 +131,7 @@ __device__ __forceinline__ IqDot32 iq_decode32(const char* row, int kbx, int iqs
 template <GgmlType TA>
 __device__ __forceinline__ float iq_dot32(const IqDot32& w, const block_q8_1& x) {
     int sum = 0;
-    if constexpr (TA == T_IQ2_S) {
+    if constexpr (TA == T_IQ2_S || TA == T_IQ2_XS) {
         int a = 0, b = 0;
 #pragma unroll
         for (int k = 0; k < 8; ++k) {

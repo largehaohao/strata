@@ -11,7 +11,10 @@ namespace {
 
 __device__ __forceinline__ uint32_t iq_sign_bytes(uint32_t s4) { return ((s4 & 0xFu) * 0x00204081u) & 0x01010101u; }   // 0 / 1 in byte i for bit i of s4
 // grid bytes negated where the sign byte of the same index is set (t: 0 / 1 per byte)
-__device__ __forceinline__ int iq_negate(uint32_t grid, uint32_t t) { return (int) ((grid ^ (t * 0xFFu)) + t); }
+__device__ __forceinline__ int iq_negate(uint32_t grid, uint32_t t) {
+    const uint32_t mask = (t << 8) - t;
+    return (int) ((grid ^ mask) + t);
+}
 
 static __device__ __forceinline__ float fnx_vec_dot_iq3_s_q8_1(const void* __restrict__ vbq, const block_q8_1* __restrict__ bq8_1, const int& kbx, const int& iqs) {
     const block_iq3_s* bq3 = (const block_iq3_s*) vbq + kbx;
@@ -114,6 +117,65 @@ static __device__ __forceinline__ float fnx_vec_dot_iq2_xxs_q8_1(const void* __r
     sumi = sumi * ls / 8;
     const float d = __half2float(bq2->d) * __low2float(bq8_1[iqs / 2].ds);
     return d * sumi;
+}
+
+static __device__ __forceinline__ float fnx_vec_dot_iq2_xs_q8_1(const void* __restrict__ vbq, const block_q8_1* __restrict__ bq8_1, const int& kbx, const int& iqs) {
+    const block_iq2_xs* bq2 = (const block_iq2_xs*) vbq + kbx;
+    const int2 q2_packed = make_int2(get_int_b2(bq2->qs, iqs), get_int_b2(bq2->qs, iqs + 1));
+    const uint16_t* q2 = (const uint16_t*) &q2_packed;
+    const int ls0 = bq2->scales[iqs / 2] & 0x0F;
+    const int ls1 = bq2->scales[iqs / 2] >> 4;
+    int sumi0 = 0, sumi1 = 0;
+#pragma unroll
+    for (int l0 = 0; l0 < 8; l0 += 2) {
+        const uint2 grid_pos = ((const uint2*) iq2xs_grid)[q2[l0 / 2] & 0x1FF];
+        const unsigned v7 = q2[l0 / 2] >> 9;
+        const unsigned s = v7 | ((__popc(v7) & 1u) << 7);
+        const int grid_l = iq_negate(grid_pos.x, iq_sign_bytes(s));
+        const int grid_h = iq_negate(grid_pos.y, iq_sign_bytes(s >> 4));
+        const int u0 = get_int_b4(bq8_1[iqs / 2].qs, l0 + 0);
+        const int u1 = get_int_b4(bq8_1[iqs / 2].qs, l0 + 1);
+        if (l0 < 4) {
+            sumi0 = qd_dp4a(grid_l, u0, sumi0);
+            sumi0 = qd_dp4a(grid_h, u1, sumi0);
+        } else {
+            sumi1 = qd_dp4a(grid_l, u0, sumi1);
+            sumi1 = qd_dp4a(grid_h, u1, sumi1);
+        }
+    }
+    const int sumi = (sumi0 * ls0 + sumi1 * ls1 + (sumi0 + sumi1) / 2) / 4;
+    const float d = __half2float(bq2->d) * __low2float(bq8_1[iqs / 2].ds);
+    return d * sumi;
+}
+
+static __device__ __forceinline__ float fnx_vec_dot_iq1_m_q8_1(const void* __restrict__ vbq, const block_q8_1* __restrict__ bq8_1, const int& kbx, const int& iqs) {
+    const block_iq1_m* bq1 = (const block_iq1_m*) vbq + kbx;
+    const int qs_packed = get_int_b2(bq1->qs, iqs);
+    const uint8_t* qs = (const uint8_t*) &qs_packed;
+    int sumi[2] = {0, 0};
+    float sumf[2] = {0.0f, 0.0f};
+#pragma unroll
+    for (int l0 = 0; l0 < 8; l0 += 2) {
+        const int qhl = bq1->qh[2 * iqs + l0 / 4] >> (4 * ((l0 / 2) % 2));
+        const int grid = iq1s_grid_gpu[qs[l0 / 2] | ((qhl & 0x07) << 8)];
+        const int grid0 = (grid >> 0) & 0x0F0F0F0F;
+        const int grid1 = (grid >> 4) & 0x0F0F0F0F;
+        const int u0 = get_int_b4(bq8_1[iqs].qs, l0 + 0);
+        const int u1 = get_int_b4(bq8_1[iqs].qs, l0 + 1);
+        sumi[l0 / 4] = qd_dp4a(grid0, u0, sumi[l0 / 4]);
+        sumi[l0 / 4] = qd_dp4a(grid1, u1, sumi[l0 / 4]);
+        const float delta = (qhl & 0x08) ? (-1.0f - IQ1M_DELTA) : (-1.0f + IQ1M_DELTA);
+        int sumy = qd_dp4a(u0, 0x01010101, 0);
+        sumy = qd_dp4a(u1, 0x01010101, sumy);
+        sumf[l0 / 4] += delta * (float) sumy;
+    }
+    const uint16_t* sc = (const uint16_t*) bq1->scales;
+    const uint16_t scale_u16 = (uint16_t) ((sc[0] >> 12) | ((sc[1] >> 8) & 0x00F0u) | ((sc[2] >> 4) & 0x0F00u) | (sc[3] & 0xF000u));
+    const float d = __half2float(__ushort_as_half(scale_u16)) * __low2float(bq8_1[iqs].ds);
+    const int tmp = sc[iqs / 2] >> (6 * (iqs % 2));
+    const int sc0 = 2 * ((tmp >> 0) & 0x07) + 1;
+    const int sc1 = 2 * ((tmp >> 3) & 0x07) + 1;
+    return d * ((sumi[0] + sumf[0]) * sc0 + (sumi[1] + sumf[1]) * sc1);
 }
 
 }  // namespace

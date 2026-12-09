@@ -107,10 +107,12 @@ template <> struct qtraits<T_IQ2_S>   { static constexpr int qk = QK_K;   static
 
 template <> struct qtraits<T_Q5_0>    { static constexpr int qk = QK5_0; static constexpr int qi = QI5_0; static constexpr int bs = sizeof(block_q5_0); };
 template <> struct qtraits<T_IQ2_XXS> { static constexpr int qk = QK_K;  static constexpr int qi = QI2_XXS; static constexpr int bs = sizeof(block_iq2_xxs); };
+template <> struct qtraits<T_IQ2_XS>  { static constexpr int qk = QK_K;  static constexpr int qi = QI2_XS;  static constexpr int bs = sizeof(block_iq2_xs); };
+template <> struct qtraits<T_IQ1_M>   { static constexpr int qk = QK_K;  static constexpr int qi = QI1_M;   static constexpr int bs = sizeof(block_iq1_m); };
 
 // VDR = vec dot ratio: contiguous ints one thread handles per call in the decode (MMVQ) kernels
 constexpr int VDR_Q4_0 = 2, VDR_Q5_1 = 2, VDR_Q8_0 = 2, VDR_Q4_K = 2, VDR_Q5_K = 2, VDR_Q6_K = 1, VDR_IQ4_NL = 2, VDR_IQ4_XS = 4,
-              VDR_IQ3_S = 2, VDR_IQ3_XXS = 2, VDR_IQ2_S = 2, VDR_Q5_0 = 2, VDR_IQ2_XXS = 2;
+              VDR_IQ3_S = 2, VDR_IQ3_XXS = 2, VDR_IQ2_S = 2, VDR_Q5_0 = 2, VDR_IQ2_XXS = 2, VDR_IQ2_XS = 2, VDR_IQ1_M = 1;
 
 // ---------------------------------------------------------------- helpers (vecdotq.cuh)
 static __device__ __forceinline__ int get_int_b2(const void * x, const int & i32) {
@@ -580,6 +582,80 @@ static __device__ __forceinline__ float vec_dot_iq2_xxs_q8_1(
     sumi = sumi * ls / 8;           // (sumi * scale + sumi / 2) / 4
     const float d = __half2float(bq2->d) * __low2float(bq8_1[iqs/2].ds);
     return d * sumi;
+}
+
+static __device__ __forceinline__ float vec_dot_iq2_xs_q8_1(
+    const void * __restrict__ vbq, const block_q8_1 * __restrict__ bq8_1, const int & kbx, const int & iqs) {
+
+    const block_iq2_xs * bq2 = (const block_iq2_xs *) vbq + kbx;
+
+    const int2 q2_packed = make_int2(get_int_b2(bq2->qs, iqs + 0), get_int_b2(bq2->qs, iqs + 1));
+    const uint16_t * q2 = (const uint16_t *) &q2_packed;
+    const int ls0 = bq2->scales[iqs/2] & 0x0F;
+    const int ls1 = bq2->scales[iqs/2] >> 4;
+
+    int sumi0 = 0, sumi1 = 0;
+#pragma unroll
+    for (int l0 = 0; l0 < 8; l0 += 2) {
+        const uint2 grid_pos = ((const uint2 *)iq2xs_grid)[q2[l0/2] & 0x1FF];
+        const uint32_t signs = unpack_ksigns(q2[l0/2] >> 9);
+
+        const int signs0 = __vcmpne4(signs & 0x08040201, 0);
+        const int grid_l = __vsub4(grid_pos.x ^ signs0, signs0);
+        const int u0 = get_int_b4(bq8_1[iqs/2].qs, l0 + 0);
+
+        const int signs1 = __vcmpne4(signs & 0x80402010, 0);
+        const int grid_h = __vsub4(grid_pos.y ^ signs1, signs1);
+        const int u1 = get_int_b4(bq8_1[iqs/2].qs, l0 + 1);
+
+        if (l0 < 4) {
+            sumi0 = qd_dp4a(grid_l, u0, sumi0);
+            sumi0 = qd_dp4a(grid_h, u1, sumi0);
+        } else {
+            sumi1 = qd_dp4a(grid_l, u0, sumi1);
+            sumi1 = qd_dp4a(grid_h, u1, sumi1);
+        }
+    }
+
+    const int sumi = (sumi0 * ls0 + sumi1 * ls1 + (sumi0 + sumi1) / 2) / 4;
+    const float d = __half2float(bq2->d) * __low2float(bq8_1[iqs/2].ds);
+    return d * sumi;
+}
+
+static __device__ __forceinline__ float vec_dot_iq1_m_q8_1(
+    const void * __restrict__ vbq, const block_q8_1 * __restrict__ bq8_1, const int & kbx, const int & iqs) {
+
+    const block_iq1_m * bq1 = (const block_iq1_m *) vbq + kbx;
+
+    const int qs_packed = get_int_b2(bq1->qs, iqs);
+    const uint8_t * qs = (const uint8_t *) &qs_packed;
+
+    int sumi[2] = {0, 0};
+    float sumf[2] = {0.0f, 0.0f};
+#pragma unroll
+    for (int l0 = 0; l0 < 8; l0 += 2) {
+        const int qhl = bq1->qh[2 * iqs + l0 / 4] >> (4 * ((l0 / 2) % 2));
+        const int grid = iq1s_grid_gpu[qs[l0 / 2] | ((qhl & 0x07) << 8)];
+        const int grid0 = (grid >> 0) & 0x0F0F0F0F;
+        const int grid1 = (grid >> 4) & 0x0F0F0F0F;
+        const int u0 = get_int_b4(bq8_1[iqs].qs, l0 + 0);
+        const int u1 = get_int_b4(bq8_1[iqs].qs, l0 + 1);
+        sumi[l0 / 4] = qd_dp4a(grid0, u0, sumi[l0 / 4]);
+        sumi[l0 / 4] = qd_dp4a(grid1, u1, sumi[l0 / 4]);
+        const float delta = -1.0f + IQ1M_DELTA - (qhl & 0x08) * (2.0f * IQ1M_DELTA / 0x08);
+        int sumy = 0;
+        sumy = qd_dp4a(u0, 0x01010101, sumy);
+        sumy = qd_dp4a(u1, 0x01010101, sumy);
+        sumf[l0 / 4] += delta * sumy;
+    }
+
+    const uint16_t * sc = (const uint16_t *) bq1->scales;
+    const uint16_t scale_u16 = (uint16_t) ((sc[0] >> 12) | ((sc[1] >> 8) & 0x00F0u) | ((sc[2] >> 4) & 0x0F00u) | (sc[3] & 0xF000u));
+    const float d = __half2float(__ushort_as_half(scale_u16)) * __low2float(bq8_1[iqs].ds);
+    const int tmp = sc[iqs / 2] >> (6 * (iqs % 2));
+    const int sc0 = 2 * ((tmp >> 0) & 0x07) + 1;
+    const int sc1 = 2 * ((tmp >> 3) & 0x07) + 1;
+    return d * ((sumi[0] + sumf[0]) * sc0 + (sumi[1] + sumf[1]) * sc1);
 }
 
 // The three i-quant dots below are the CUDA ones (__vcmpne4 / __vsub4 sign expansion); a HIP build runs iqdot_hip.cuh's fnx_ variants

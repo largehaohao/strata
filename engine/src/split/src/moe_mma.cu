@@ -25,7 +25,7 @@ static bool moe_wide_requested(int type) {
         return v && v[0] == '1' && v[1] == 0;
     }();
     return on && (type == T_Q4_K || type == T_Q5_K || type == T_Q6_K ||
-                  type == T_IQ3_S || type == T_IQ3_XXS || type == T_IQ2_S || type == T_IQ2_XXS ||
+                  type == T_IQ3_S || type == T_IQ3_XXS || type == T_IQ2_S || type == T_IQ2_XS || type == T_IQ2_XXS || type == T_IQ1_M ||
                   type == T_IQ4_NL || type == T_IQ4_XS || type == T_Q5_0 || type == T_Q2_0 || type == T_Q4_0);
 }
 #endif
@@ -90,6 +90,8 @@ void moe_mma(const DW& A, size_t sa, const BigJob* jobs, const int* njobs, int n
         case T_Q5_1: mma_launch<T_Q5_1>(w, jobs, njobs, njobs_cap, x, out, s); break;
         case T_Q5_0: mma_launch<T_Q5_0>(w, jobs, njobs, njobs_cap, x, out, s); break;
         case T_IQ2_XXS: mma_launch<T_IQ2_XXS>(w, jobs, njobs, njobs_cap, x, out, s); break;
+        case T_IQ2_XS:  mma_launch<T_IQ2_XS>(w, jobs, njobs, njobs_cap, x, out, s); break;
+        case T_IQ1_M:   mma_launch<T_IQ1_M>(w, jobs, njobs, njobs_cap, x, out, s); break;
         case T_Q8_0: mma_launch<T_Q8_0>(w, jobs, njobs, njobs_cap, x, out, s); break;
         case T_Q4_0: mma_launch<T_Q4_0>(w, jobs, njobs, njobs_cap, x, out, s); break;
         case T_Q2_0:

@@ -97,7 +97,7 @@ if(_fnx_hip)
 endif()
 # kernels.cu is compiled in 25 parts (FNX_KPART 0..24), splitting MoE templates by expert type and call path so the build runs in parallel
 set(_sp_kparts "")
-foreach(_p RANGE 0 24)
+foreach(_p RANGE 0 26)
   set(_f ${CMAKE_CURRENT_BINARY_DIR}/kernels_p${_p}.cu)
   file(GENERATE OUTPUT ${_f} CONTENT "#define FNX_KPART ${_p}\n#include \"${_sp}/src/kernels.cu\"\n")
   if(_fnx_hip)

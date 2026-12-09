@@ -32,8 +32,8 @@
 #ifndef FNX_KPART
 #error "kernels.cu: compile with -DFNX_KPART=0..24 (one object per part)"
 #endif
-#define FNX_KPART_IS_MOE (FNX_KPART == 2 || (FNX_KPART >= 9 && FNX_KPART <= 24))
-#define FNX_KPART_HAS_EXP8 (FNX_KPART == 2 || FNX_KPART == 10 || FNX_KPART == 12 || FNX_KPART == 14 || FNX_KPART == 16 || FNX_KPART == 18 || FNX_KPART == 19 || FNX_KPART == 23 || FNX_KPART == 24 || FNX_KPART == 99)
+#define FNX_KPART_IS_MOE (FNX_KPART == 2 || (FNX_KPART >= 9 && FNX_KPART <= 26))
+#define FNX_KPART_HAS_EXP8 (FNX_KPART == 2 || FNX_KPART == 10 || FNX_KPART == 12 || FNX_KPART == 14 || FNX_KPART == 16 || FNX_KPART == 18 || FNX_KPART == 19 || FNX_KPART == 23 || FNX_KPART == 24 || FNX_KPART == 25 || FNX_KPART == 26 || FNX_KPART == 99)
 
 namespace fnx {
 
@@ -144,8 +144,12 @@ template <GgmlType type> __device__ __forceinline__ float vdot(const void* v, co
     else if constexpr (type == T_Q5_0) return vec_dot_q5_0_q8_1(v, y, kbx, iqs);
 #if FNX_HIP
     else if constexpr (type == T_IQ2_XXS) return fnx_vec_dot_iq2_xxs_q8_1(v, y, kbx, iqs);
+    else if constexpr (type == T_IQ2_XS)  return fnx_vec_dot_iq2_xs_q8_1(v, y, kbx, iqs);
+    else if constexpr (type == T_IQ1_M)   return fnx_vec_dot_iq1_m_q8_1(v, y, kbx, iqs);
 #else
     else if constexpr (type == T_IQ2_XXS) return vec_dot_iq2_xxs_q8_1(v, y, kbx, iqs);
+    else if constexpr (type == T_IQ2_XS)  return vec_dot_iq2_xs_q8_1(v, y, kbx, iqs);
+    else if constexpr (type == T_IQ1_M)   return vec_dot_iq1_m_q8_1(v, y, kbx, iqs);
 #endif
     else if constexpr (type == T_Q4_0) return vec_dot_q4_0_q8_1(v, y, kbx, iqs);
     else if constexpr (type == T_Q6_K) return vec_dot_q6_K_q8_1(v, y, kbx, iqs);
@@ -175,6 +179,8 @@ template <GgmlType type> constexpr int vdr_of() {
     else if constexpr (type == T_Q5_1) return VDR_Q5_1;
     else if constexpr (type == T_Q5_0) return VDR_Q5_0;
     else if constexpr (type == T_IQ2_XXS) return VDR_IQ2_XXS;
+    else if constexpr (type == T_IQ2_XS)  return VDR_IQ2_XS;
+    else if constexpr (type == T_IQ1_M)   return VDR_IQ1_M;
     else if constexpr (type == T_Q4_0) return VDR_Q4_0;
     else if constexpr (type == T_Q6_K) return VDR_Q6_K;
     else if constexpr (type == T_IQ4_NL) return VDR_IQ4_NL;
@@ -3420,6 +3426,9 @@ namespace moe_part {
                          cudaStream_t s, int T, const CacheDownCopy* copy, const CacheGateUpCopy* gu_copy); \
     void down_##name(const DW& A, size_t sa, const Job* jobs, const int* njobs, int njobs_max, const void* in, float* out, \
                      cudaStream_t s, int T, bool hq_ready); \
+    void down_sh_##name(const DW& A, size_t sa, const Job* jobs, const int* njobs, int njobs_max, const float* gu, float* out, \
+                        cudaStream_t s, int T, const Q8S& sh_down, int sh_ffs, const float* sh_gu, void* sh_hq, float* sh_out, \
+                        bool fuse_sh_gu, bool hq_ready); \
     void gu_sd_##name(int T, const DW& A, size_t sa, const Job* jobs, const int* njobs, int njobs_max, const block_q8_1* y, float* out, \
                       cudaStream_t s, const Q8S& sh_down, int sh_ffs, const float* sh_gu, float* sh_out); \
     void big_##name(bool down, const DW& A, size_t sa, const BigJob* jobs, const int* njobs, int njobs_cap, const void* in, float* out, \
@@ -3474,7 +3483,14 @@ FNX_DECL_STD(q6_k)
 FNX_DECL_STD_DOWN_SH(q6_k)
 FNX_DECL_STD_EXP8(q6_k)
 FNX_DECL_STD(iq4_xs)
+FNX_DECL_STD_DOWN_SH(iq4_xs)
 FNX_DECL_STD_EXP8(iq4_xs)
+FNX_DECL_STD(iq2_xs)
+FNX_DECL_STD_DOWN_SH(iq2_xs)
+FNX_DECL_STD_EXP8(iq2_xs)
+FNX_DECL_STD(iq1_m)
+FNX_DECL_STD_DOWN_SH(iq1_m)
+FNX_DECL_STD_EXP8(iq1_m)
 #undef FNX_DECL_STD
 #undef FNX_DECL_STD_DOWN_SH
 #undef FNX_DECL_STD_EXP8
@@ -3514,6 +3530,8 @@ void moe_mm(bool down, const DW& A, size_t sa, const Job* jobs, const int* njobs
         case T_Q8_0: moe_part::mm_q8_0(down, A, sa, jobs, njobs, njobs_max, in, (float*) out, s, T, hq_ready); break;
         case T_IQ4_NL: moe_part::mm_iq4_nl(down, A, sa, jobs, njobs, njobs_max, in, (float*) out, s, T, hq_ready); break;
         case T_IQ4_XS: moe_part::mm_iq4_xs(down, A, sa, jobs, njobs, njobs_max, in, (float*) out, s, T, hq_ready); break;
+        case T_IQ2_XS: moe_part::mm_iq2_xs(down, A, sa, jobs, njobs, njobs_max, in, (float*) out, s, T, hq_ready); break;
+        case T_IQ1_M:  moe_part::mm_iq1_m(down, A, sa, jobs, njobs, njobs_max, in, (float*) out, s, T, hq_ready); break;
         case T_IQ3_S:
             if (down) moe_part::down_iq3_s(A, sa, jobs, njobs, njobs_max, in, (float*) out, s, T, hq_ready);
             else if (gu_copy && moe_iq_reuse_enabled<T_IQ3_S>(copy))
@@ -3605,6 +3623,8 @@ void moe_gate_up(const DW& A, size_t sa, const Job* jobs, const int* njobs, int 
         switch (A.type) {
             case T_Q4_K:    moe_exp8_launch_typed<T_Q4_K>(w, jobs, njobs, njobs_max, x, s, T, copy, gu_copy); break;
             case T_IQ2_XXS: moe_part::exp8_iq2_xxs(A, sa, jobs, njobs, njobs_max, x, s, T, copy, gu_copy); break;
+            case T_IQ2_XS:  moe_part::exp8_iq2_xs(A, sa, jobs, njobs, njobs_max, x, s, T, copy, gu_copy); break;
+            case T_IQ1_M:   moe_part::exp8_iq1_m(A, sa, jobs, njobs, njobs_max, x, s, T, copy, gu_copy); break;
             case T_IQ2_S:   moe_part::exp8_iq2_s(A, sa, jobs, njobs, njobs_max, x, s, T, copy, gu_copy); break;
             case T_IQ3_XXS: moe_part::exp8_iq3_xxs(A, sa, jobs, njobs, njobs_max, x, s, T, copy, gu_copy); break;
             case T_IQ3_S:   moe_part::exp8_iq3_s(A, sa, jobs, njobs, njobs_max, x, s, T, copy, gu_copy); break;
@@ -3644,6 +3664,8 @@ void moe_gate_up(const DW& A, size_t sa, const Job* jobs, const int* njobs, int 
         case T_IQ3_S: moe_part::gu_sd_iq3_s(T, A, sa, jobs, njobs, njobs_max, y, gu, s, *sh_down, sh_ffs, sh_gu, sh_out); break;
         case T_IQ3_XXS: moe_part::gu_sd_iq3_xxs(T, A, sa, jobs, njobs, njobs_max, y, gu, s, *sh_down, sh_ffs, sh_gu, sh_out); break;
         case T_IQ2_S: moe_part::gu_sd_iq2_s(T, A, sa, jobs, njobs, njobs_max, y, gu, s, *sh_down, sh_ffs, sh_gu, sh_out); break;
+        case T_IQ2_XS: moe_part::gu_sd_iq2_xs(T, A, sa, jobs, njobs, njobs_max, y, gu, s, *sh_down, sh_ffs, sh_gu, sh_out); break;
+        case T_IQ1_M:  moe_part::gu_sd_iq1_m(T, A, sa, jobs, njobs, njobs_max, y, gu, s, *sh_down, sh_ffs, sh_gu, sh_out); break;
         default: throw std::runtime_error("moe_gate_up: the shared expert rides in the launch of expert type " + std::to_string(A.type) + " only for the types moe_mm handles");
     }
     ck_launch("moe_gate_up (with the shared expert)");
@@ -3675,6 +3697,8 @@ void moe_mm_big(bool down, const DW& A, size_t sa, const BigJob* jobs, const int
         case T_IQ3_S: moe_part::big_iq3_s(down, A, sa, jobs, njobs, njobs_cap, in, (float*) out, s); break;
         case T_IQ3_XXS: moe_part::big_iq3_xxs(down, A, sa, jobs, njobs, njobs_cap, in, (float*) out, s); break;
         case T_IQ2_S: moe_part::big_iq2_s(down, A, sa, jobs, njobs, njobs_cap, in, (float*) out, s); break;
+        case T_IQ2_XS: moe_part::big_iq2_xs(down, A, sa, jobs, njobs, njobs_cap, in, (float*) out, s); break;
+        case T_IQ1_M:  moe_part::big_iq1_m(down, A, sa, jobs, njobs, njobs_cap, in, (float*) out, s); break;
         default: throw std::runtime_error("moe: expert type " + std::to_string(A.type) + " not handled");
     }
     ck_launch(down ? "moe_down (big jobs)" : "moe_gate_up (big jobs)");
@@ -3703,6 +3727,13 @@ bool moe_down_can_fuse_sh(int T, uint32_t down_type, bool hq_ready) {
         case T_Q5_1:
         case T_Q8_0:
         case T_IQ4_NL:
+        case T_IQ2_XXS:
+        case T_IQ2_XS:
+        case T_IQ1_M:
+        case T_IQ2_S:
+        case T_IQ3_XXS:
+        case T_IQ3_S:
+        case T_IQ4_XS:
             return true;
         default:
             return false;
@@ -3741,6 +3772,13 @@ void moe_down(const DW& A, size_t sa, const Job* jobs, const int* njobs, int njo
         case T_Q2_0: moe_part::down_sh_q4_0_q2_0(true, A, sa, jobs, njobs, njobs_max, gu, part, s, T, *sh_down, sh_ffs, sh_gu, sh_hq, sh_out, fuse_sh_gu, hq_ready); break;
         case T_Q8_0: moe_part::down_sh_q8_0(A, sa, jobs, njobs, njobs_max, gu, part, s, T, *sh_down, sh_ffs, sh_gu, sh_hq, sh_out, fuse_sh_gu, hq_ready); break;
         case T_IQ4_NL: moe_part::down_sh_iq4_nl(A, sa, jobs, njobs, njobs_max, gu, part, s, T, *sh_down, sh_ffs, sh_gu, sh_hq, sh_out, fuse_sh_gu, hq_ready); break;
+        case T_IQ2_XXS: moe_part::down_sh_iq2_xxs(A, sa, jobs, njobs, njobs_max, gu, part, s, T, *sh_down, sh_ffs, sh_gu, sh_hq, sh_out, fuse_sh_gu, hq_ready); break;
+        case T_IQ2_S:   moe_part::down_sh_iq2_s(A, sa, jobs, njobs, njobs_max, gu, part, s, T, *sh_down, sh_ffs, sh_gu, sh_hq, sh_out, fuse_sh_gu, hq_ready); break;
+        case T_IQ3_XXS: moe_part::down_sh_iq3_xxs(A, sa, jobs, njobs, njobs_max, gu, part, s, T, *sh_down, sh_ffs, sh_gu, sh_hq, sh_out, fuse_sh_gu, hq_ready); break;
+        case T_IQ3_S:   moe_part::down_sh_iq3_s(A, sa, jobs, njobs, njobs_max, gu, part, s, T, *sh_down, sh_ffs, sh_gu, sh_hq, sh_out, fuse_sh_gu, hq_ready); break;
+        case T_IQ4_XS:  moe_part::down_sh_iq4_xs(A, sa, jobs, njobs, njobs_max, gu, part, s, T, *sh_down, sh_ffs, sh_gu, sh_hq, sh_out, fuse_sh_gu, hq_ready); break;
+        case T_IQ2_XS:  moe_part::down_sh_iq2_xs(A, sa, jobs, njobs, njobs_max, gu, part, s, T, *sh_down, sh_ffs, sh_gu, sh_hq, sh_out, fuse_sh_gu, hq_ready); break;
+        case T_IQ1_M:   moe_part::down_sh_iq1_m(A, sa, jobs, njobs, njobs_max, gu, part, s, T, *sh_down, sh_ffs, sh_gu, sh_hq, sh_out, fuse_sh_gu, hq_ready); break;
         default: throw std::runtime_error("moe_down (shared expert): expert type " + std::to_string(A.type) + " not handled");
     }
     ck_launch("moe_down (with the shared expert)");
@@ -3754,7 +3792,7 @@ void swiglu_stacked_q8_1(const float* gu, void* hq, int ffs, int T, void* st) {
 }
 #endif
 
-#if FNX_KPART >= 9 && FNX_KPART <= 24
+#if FNX_KPART >= 9 && FNX_KPART <= 26
 namespace {
 inline MoeW moe_make_w(const DW& A, size_t sa) { return MoeW{(const char*) A.p, sa, A.row_bytes, A.n_out, A.n_in, A.ep}; }
 inline ShexpDown moe_make_sd(const Q8S& sh_down, int sh_ffs, const float* sh_gu, float* sh_out) {
@@ -3792,6 +3830,13 @@ namespace moe_part {
     void down_##name(const DW& A, size_t sa, const Job* jobs, const int* njobs, int njobs_max, const void* in, float* out, \
                      cudaStream_t s, int T, bool hq_ready) { \
         moe_launch_down<TA>(moe_make_w(A, sa), jobs, njobs, njobs_max, in, out, s, T, hq_ready); \
+    } \
+    void down_sh_##name(const DW& A, size_t sa, const Job* jobs, const int* njobs, int njobs_max, const float* gu, float* out, \
+                        cudaStream_t s, int T, const Q8S& sh_down, int sh_ffs, const float* sh_gu, void* sh_hq, float* sh_out, \
+                        bool fuse_sh_gu, bool hq_ready) { \
+        moe_down_sh_launch<TA>(moe_make_w(A, sa), jobs, njobs, njobs_max, gu, out, s, T, \
+                               moe_make_sd_hq(sh_down, sh_ffs, sh_gu, sh_hq, sh_out, fuse_sh_gu), \
+                               sh_gu, (block_q8_1*) sh_hq, hq_ready); \
     } \
     void gu_sd_##name(int T, const DW& A, size_t sa, const Job* jobs, const int* njobs, int njobs_max, const block_q8_1* y, float* out, \
                       cudaStream_t s, const Q8S& sh_down, int sh_ffs, const float* sh_gu, float* sh_out) { \
@@ -3899,7 +3944,16 @@ FNX_DEF_STD_DOWN_SH(q6_k, T_Q6_K)
 FNX_DEF_STD_EXP8(q6_k, T_Q6_K)
 #elif FNX_KPART == 24
 FNX_DEF_STD_COMMON(iq4_xs, T_IQ4_XS)
+FNX_DEF_STD_DOWN_SH(iq4_xs, T_IQ4_XS)
 FNX_DEF_STD_EXP8(iq4_xs, T_IQ4_XS)
+#elif FNX_KPART == 25
+FNX_DEF_STD_COMMON(iq2_xs, T_IQ2_XS)
+FNX_DEF_STD_DOWN_SH(iq2_xs, T_IQ2_XS)
+FNX_DEF_STD_EXP8(iq2_xs, T_IQ2_XS)
+#elif FNX_KPART == 26
+FNX_DEF_STD_COMMON(iq1_m, T_IQ1_M)
+FNX_DEF_STD_DOWN_SH(iq1_m, T_IQ1_M)
+FNX_DEF_STD_EXP8(iq1_m, T_IQ1_M)
 #endif
 
 #undef FNX_DEF_IQ_GU_BASE
