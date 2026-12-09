@@ -1,5 +1,5 @@
 diff --git a/engine/src/split/src/gguf.cpp b/engine/src/split/src/gguf.cpp
-index 31c0d1f..5002e5f 100644
+index 31c0d1f..d0818d3 100644
 --- a/engine/src/split/src/gguf.cpp
 +++ b/engine/src/split/src/gguf.cpp
 @@ -8,6 +8,9 @@
@@ -160,6 +160,25 @@ index 31c0d1f..5002e5f 100644
  void Gguf::load_shard(const std::string& path, bool meta) {
      Map mp;
      mp.path = path;
+@@ -315,10 +364,16 @@ void Gguf::load_shard(const std::string& path, bool meta) {
+     mp.fd = open(path.c_str(), O_RDONLY);
+     if (mp.fd < 0) throw std::runtime_error("gguf: cannot open " + path);
+     struct stat st;
+-    fstat(mp.fd, &st);
++    if (fstat(mp.fd, &st) != 0 || st.st_size <= 0) {
++        close(mp.fd);
++        throw std::runtime_error("gguf: cannot stat " + path);
++    }
+     mp.size = (size_t) st.st_size;
+     mp.base = mmap(nullptr, mp.size, PROT_READ, MAP_SHARED, mp.fd, 0);
+-    if (mp.base == MAP_FAILED) throw std::runtime_error("gguf: mmap failed for " + path);
++    if (mp.base == MAP_FAILED) {
++        close(mp.fd);
++        throw std::runtime_error("gguf: mmap failed for " + path);
++    }
+ #endif
+     maps_.push_back(mp);
+     Cur c{(const uint8_t*) mp.base, (const uint8_t*) mp.base + mp.size};
 diff --git a/engine/src/split/src/gguf.hpp b/engine/src/split/src/gguf.hpp
 index d6fb958..164ec81 100644
 --- a/engine/src/split/src/gguf.hpp
@@ -186,7 +205,7 @@ index d6fb958..164ec81 100644
      void apply_lora(const std::string& lora_path, float lora_scale);
      void convert_small_tensors(bool packed_q2_down);
 diff --git a/engine/src/split/src/lora_merge.hpp b/engine/src/split/src/lora_merge.hpp
-index 2e0da50..3246682 100644
+index 2e0da50..dda97a8 100644
 --- a/engine/src/split/src/lora_merge.hpp
 +++ b/engine/src/split/src/lora_merge.hpp
 @@ -11,12 +11,15 @@
@@ -257,20 +276,26 @@ index 2e0da50..3246682 100644
          ++p_;   // '['
          JVal v;
          v.type = JVal::Arr;
-@@ -222,12 +240,24 @@ private:
+@@ -222,16 +240,35 @@ private:
          }
          JVal v;
          v.type = JVal::Num;
 -        v.n = std::stod(std::string(start, p_));
 +        size_t consumed = 0;
 +        const std::string token(start, p_);
-+        v.n = std::stod(token, &consumed);
-+        if (consumed != token.size()) throw std::runtime_error("lora_merge: invalid JSON number '" + token + "'");
++        try {
++            v.n = std::stod(token, &consumed);
++        } catch (const std::exception&) {
++            throw std::runtime_error("lora_merge: invalid JSON number '" + token + "'");
++        }
++        if (consumed != token.size() || !std::isfinite(v.n))
++            throw std::runtime_error("lora_merge: invalid JSON number '" + token + "'");
          return v;
      }
  };
  
- inline std::vector<uint8_t> read_file_bytes(const std::string& path) {
+-inline std::vector<uint8_t> read_file_bytes(const std::string& path) {
++inline std::vector<uint8_t> read_file_bytes(const std::string& path, size_t max_bytes = 0) {
 +#ifdef _WIN32
 +    struct _stat64 st {};
 +    if (_stat64(path.c_str(), &st) != 0) throw std::runtime_error("lora_merge: cannot stat " + path);
@@ -283,7 +308,13 @@ index 2e0da50..3246682 100644
      std::ifstream f(path, std::ios::binary | std::ios::ate);
      if (!f) throw std::runtime_error("lora_merge: cannot open " + path);
      const std::streamoff sz = f.tellg();
-@@ -259,6 +289,14 @@ inline void resolve_paths(const std::string& input, std::string& config_path, st
+     if (sz < 0) throw std::runtime_error("lora_merge: cannot stat " + path);
++    if (max_bytes > 0 && (uint64_t)sz > (uint64_t)max_bytes)
++        throw std::runtime_error("lora_merge: file exceeds size limit: " + path);
+     std::vector<uint8_t> buf((size_t)sz);
+     f.seekg(0, std::ios::beg);
+     if (sz > 0 && !f.read((char*)buf.data(), sz))
+@@ -259,6 +296,14 @@ inline void resolve_paths(const std::string& input, std::string& config_path, st
      }
  }
  
@@ -298,7 +329,7 @@ index 2e0da50..3246682 100644
  // Maps HF PEFT tensor name to GGUF tensor name and sets is_b (false = lora_A, true = lora_B).
  // Accepts names like:
  //   base_model.model.model.language_model.layers.3.self_attn.q_proj.lora_A.weight
-@@ -267,6 +305,10 @@ inline bool map_peft_name(const std::string& name, std::string& gguf_name, bool&
+@@ -267,6 +312,10 @@ inline bool map_peft_name(const std::string& name, std::string& gguf_name, bool&
      const std::string layers_tok = ".layers.";
      const size_t lp = name.find(layers_tok);
      if (lp == std::string::npos) return false;
@@ -309,22 +340,35 @@ index 2e0da50..3246682 100644
      size_t pos = lp + layers_tok.size();
      size_t num_end = pos;
      while (num_end < name.size() && name[num_end] >= '0' && name[num_end] <= '9') ++num_end;
-@@ -325,6 +367,14 @@ inline void decode_to_f32(const std::string& dtype, const uint8_t* src, size_t n
+@@ -325,6 +374,18 @@ inline void decode_to_f32(const std::string& dtype, const uint8_t* src, size_t n
      }
  }
  
 +inline void check_all_finite(const float* v, size_t n, const std::string& tname) {
-+    // Summing all elements propagates any NaN, +Inf, or -Inf (+Inf + -Inf = NaN) into !isfinite(acc).
-+    float acc = 0.0f;
-+    for (size_t i = 0; i < n; ++i) acc += v[i];
-+    if (!std::isfinite(acc))
++    // IEEE-754 exponent == 0xFF identifies every NaN and +/-Inf without risking sum overflow or -ffast-math elision.
++    uint32_t non_finite = 0;
++    for (size_t i = 0; i < n; ++i) {
++        uint32_t bits;
++        std::memcpy(&bits, v + i, 4);
++        non_finite |= ((bits & 0x7F800000u) == 0x7F800000u);
++    }
++    if (non_finite)
 +        throw std::runtime_error("lora_merge: non-finite value (NaN/Inf) produced while merging " + tname);
 +}
 +
  }  // namespace detail
  
  struct TensorView {
-@@ -368,6 +418,10 @@ inline Adapter load_adapter(const std::string& path, float user_scale = 1.0f) {
+@@ -360,7 +421,7 @@ inline Adapter load_adapter(const std::string& path, float user_scale = 1.0f) {
+     detail::resolve_paths(path, cfg_path, st_path);
+ 
+     // 1. Parse adapter_config.json
+-    const auto cfg_bytes = detail::read_file_bytes(cfg_path);
++    const auto cfg_bytes = detail::read_file_bytes(cfg_path, 16ULL << 20);
+     const detail::JVal cfg = detail::JParser((const char*)cfg_bytes.data(), cfg_bytes.size()).parse();
+     if (cfg.type != detail::JVal::Obj) throw std::runtime_error("lora_merge: adapter_config.json root is not an object");
+ 
+@@ -368,6 +429,10 @@ inline Adapter load_adapter(const std::string& path, float user_scale = 1.0f) {
          throw std::runtime_error("lora_merge: unsupported peft_type '" + pt->s + "' (only LORA is supported)");
      if (const auto* dora = cfg.get("use_dora"); dora && dora->type == detail::JVal::Bool && dora->b)
          throw std::runtime_error("lora_merge: use_dora=true is not supported");
@@ -335,7 +379,7 @@ index 2e0da50..3246682 100644
      if (const auto* lb = cfg.get("lora_bias"); lb && lb->type == detail::JVal::Bool && lb->b)
          throw std::runtime_error("lora_merge: lora_bias=true is not supported");
      if (const auto* bi = cfg.get("bias"); bi && bi->type == detail::JVal::Str && bi->s != "none")
-@@ -379,7 +433,8 @@ inline Adapter load_adapter(const std::string& path, float user_scale = 1.0f) {
+@@ -379,7 +444,8 @@ inline Adapter load_adapter(const std::string& path, float user_scale = 1.0f) {
  
      const auto* rv = cfg.get("r");
      const auto* av = cfg.get("lora_alpha");
@@ -345,7 +389,7 @@ index 2e0da50..3246682 100644
          throw std::runtime_error("lora_merge: adapter_config.json missing valid positive integer 'r'");
      if (!av || av->type != detail::JVal::Num || !std::isfinite(av->n))
          throw std::runtime_error("lora_merge: adapter_config.json missing valid numeric 'lora_alpha'");
-@@ -390,15 +445,18 @@ inline Adapter load_adapter(const std::string& path, float user_scale = 1.0f) {
+@@ -390,15 +456,18 @@ inline Adapter load_adapter(const std::string& path, float user_scale = 1.0f) {
      if (const auto* rs = cfg.get("use_rslora"); rs && rs->type == detail::JVal::Bool) ad.use_rslora = rs->b;
      const double base_scale = ad.use_rslora ? (ad.lora_alpha / std::sqrt((double)ad.r)) : (ad.lora_alpha / (double)ad.r);
      ad.effective_scale = (float)(base_scale * (double)user_scale);
@@ -365,7 +409,7 @@ index 2e0da50..3246682 100644
  
      const detail::JVal hdr = detail::JParser((const char*)(ad.raw.data() + 8), (size_t)hdr_len).parse();
      if (hdr.type != detail::JVal::Obj) throw std::runtime_error("lora_merge: safetensors header is not an object");
-@@ -427,16 +485,23 @@ inline Adapter load_adapter(const std::string& path, float user_scale = 1.0f) {
+@@ -427,16 +496,23 @@ inline Adapter load_adapter(const std::string& path, float user_scale = 1.0f) {
              !off || off->type != detail::JVal::Arr || off->a.size() != 2)
              throw std::runtime_error("lora_merge: malformed metadata for " + tname);
  
@@ -397,17 +441,18 @@ index 2e0da50..3246682 100644
          Partial& p = grouped[gguf_name];
          if (is_b) {
              if (p.has_b) throw std::runtime_error("lora_merge: duplicate lora_B for " + gguf_name);
-@@ -466,7 +531,8 @@ inline Adapter load_adapter(const std::string& path, float user_scale = 1.0f) {
+@@ -466,7 +542,9 @@ inline Adapter load_adapter(const std::string& path, float user_scale = 1.0f) {
  }
  
  // Merges one LoRA pair into GGUF tensor `t`, writing the merged Q8_0 bytes into `out` and updating `t`.
 -inline void merge_tensor_q8_0(const Adapter& ad, const Pair& p, Tensor& t, std::vector<uint8_t>& out) {
 +// Returns false if skipped as an exact no-op (effective_scale == 0 and base tensor is already Q8_0).
 +inline bool merge_tensor_q8_0(const Adapter& ad, const Pair& p, Tensor& t, std::vector<uint8_t>& out) {
++    if (!t.data) throw std::runtime_error("lora_merge: null base tensor data for " + t.name);
      if (t.n_dims != 2 || t.ne[0] != p.in_dim || t.ne[1] != p.out_dim)
          throw std::runtime_error("lora_merge: shape mismatch for " + t.name + ": GGUF has [" + std::to_string(t.ne[1]) + ", " +
                                   std::to_string(t.ne[0]) + "], LoRA expects [" + std::to_string(p.out_dim) + ", " +
-@@ -479,36 +545,66 @@ inline void merge_tensor_q8_0(const Adapter& ad, const Pair& p, Tensor& t, std::
+@@ -479,36 +557,66 @@ inline void merge_tensor_q8_0(const Adapter& ad, const Pair& p, Tensor& t, std::
      if (n % (size_t)from.block != 0)
          throw std::runtime_error("lora_merge: " + t.name + " element count is not a whole number of blocks");
  
@@ -428,11 +473,11 @@ index 2e0da50..3246682 100644
 +        detail::check_all_finite(a_f.data(), a_f.size(), t.name + " (lora_A)");
 +        detail::check_all_finite(b_f.data(), b_f.size(), t.name + " (lora_B)");
 +    }
-+
-+    const int64_t rows = p.out_dim, cols = p.in_dim, rank = p.rank;
-+    out.resize(n / 32 * 34);
  
 -        const int64_t rows = p.out_dim, cols = p.in_dim, rank = p.rank;
++    const int64_t rows = p.out_dim, cols = p.in_dim, rank = p.rank;
++    out.resize(n / 32 * 34);
++
 +    if (cols % from.block == 0) {
 +        // Row-by-row streaming path: keeps working buffer in L1d (8-16 KiB/thread instead of 64 MiB/thread).
 +        const size_t src_row_bytes = (size_t)(cols / from.block) * (size_t)from.bytes;
@@ -490,9 +535,18 @@ index 2e0da50..3246682 100644
  
  }  // namespace fnx::lora
 diff --git a/engine/src/split/src/model.cpp b/engine/src/split/src/model.cpp
-index e846e9b..d107f48 100644
+index e846e9b..3b001f2 100644
 --- a/engine/src/split/src/model.cpp
 +++ b/engine/src/split/src/model.cpp
+@@ -1577,7 +1577,7 @@ static bool packed_q2_down_setting() {
+ 
+ Model::Model(const std::string& path, Load how, Store* store, const std::string* image,
+              const std::string& lora_path, float lora_scale)
+-    : g(path, packed_q2_down_setting(), lora_path, lora_scale) {
++    : g(path, packed_q2_down_setting(), how == Load::ATTACH ? std::string() : lora_path, lora_scale) {
+     const long long static_setting = env_int("FNX_STATIC_EXPERTS", 0);
+     if (static_setting != 0 && static_setting != 1)
+         throw std::runtime_error("FNX_STATIC_EXPERTS: expected 0 or 1");
 @@ -1835,6 +1835,21 @@ Model::Model(const std::string& path, Load how, Store* store, const std::string*
              if (kv.first.compare(0, mtp_pfx.size(), mtp_pfx) == 0) keep.insert(kv.first);
          const size_t released = g.release_owned_except(keep);
@@ -516,7 +570,7 @@ index e846e9b..d107f48 100644
      if (env_flag("FNX_EMBED_WARM_AFTER_LOAD")) {
          // Streaming the expert tensors can evict unlocked embedding pages read
 diff --git a/engine/src/split/tools/lora_merge_test.cpp b/engine/src/split/tools/lora_merge_test.cpp
-index 14e4938..902ac0a 100644
+index 14e4938..81f408f 100644
 --- a/engine/src/split/tools/lora_merge_test.cpp
 +++ b/engine/src/split/tools/lora_merge_test.cpp
 @@ -4,24 +4,42 @@
@@ -650,7 +704,7 @@ index 14e4938..902ac0a 100644
          assert(t.data != nullptr);
          std::vector<float> got(base_f.size());
          fnx::conv::dequantize(t.type, t.data, got.size(), got.data());
-@@ -213,62 +253,116 @@ void test_end_to_end_merge(const std::string& adapter_dtype, uint32_t base_type,
+@@ -213,62 +253,154 @@ void test_end_to_end_merge(const std::string& adapter_dtype, uint32_t base_type,
                  max_err = std::fmax(max_err, std::fabs(got[(size_t)(r * in_dim + c)] - (float)acc));
              }
          }
@@ -802,10 +856,48 @@ index 14e4938..902ac0a 100644
 +            {"base_model.model.layers.3.self_attn.q_proj.lora_B.weight", "F32", out_dim, rank, encode_floats(b_f, "F32")},
 +        });
 +        expect_throws([&] { fnx::Gguf g(gguf_path, false, ad_dir, 1.0f); }, "NaN LoRA weight");
++    }
++    // 8. check_all_finite must not false-positive on large finite sums, and must reject +/-Inf and NaN.
++    {
++        std::vector<float> big(500, 1e36f);   // sum would overflow float to +Inf, yet every element is finite
++        fnx::lora::detail::check_all_finite(big.data(), big.size(), "big_finite");
++        big[250] = std::numeric_limits<float>::infinity();
++        expect_throws([&] { fnx::lora::detail::check_all_finite(big.data(), big.size(), "pos_inf"); }, "+Inf");
++        big[250] = -std::numeric_limits<float>::infinity();
++        expect_throws([&] { fnx::lora::detail::check_all_finite(big.data(), big.size(), "neg_inf"); }, "-Inf");
++        big[250] = std::numeric_limits<float>::quiet_NaN();
++        expect_throws([&] { fnx::lora::detail::check_all_finite(big.data(), big.size(), "nan"); }, "NaN");
++    }
++    // 9. Overflowing / malformed JSON numbers must throw std::runtime_error cleanly.
++    {
++        ScopedTmpDir tmp;
++        write_safetensors(tmp.path + "/adapter_model.safetensors", {});
++        write_text(tmp.path + "/adapter_config.json", "{\"r\":1e9999,\"lora_alpha\":8}");
++        expect_throws([&] { (void)fnx::lora::load_adapter(tmp.path); }, "JSON number overflow");
++        write_text(tmp.path + "/adapter_config.json", "{\"r\":-,\"lora_alpha\":8}");
++        expect_throws([&] { (void)fnx::lora::load_adapter(tmp.path); }, "JSON bare minus");
++    }
++    // 10. Null base tensor data must throw rather than dereferencing nullptr.
++    {
++        fnx::lora::Adapter ad;
++        ad.effective_scale = 1.0f;
++        fnx::lora::Pair pr;
++        pr.in_dim = 32;
++        pr.out_dim = 32;
++        pr.rank = 4;
++        fnx::Tensor t;
++        t.name = "blk.3.attn_q.weight";
++        t.n_dims = 2;
++        t.ne[0] = 32;
++        t.ne[1] = 32;
++        t.type = fnx::T_Q8_0;
++        t.data = nullptr;
++        std::vector<uint8_t> out;
++        expect_throws([&] { (void)fnx::lora::merge_tensor_q8_0(ad, pr, t, out); }, "null tensor data");
      }
  }
  
-@@ -279,6 +373,7 @@ int main() {
+@@ -279,6 +411,7 @@ int main() {
      test_end_to_end_merge("BF16", fnx::T_BF16, false, 1.0f, true);
      test_end_to_end_merge("F16", fnx::T_Q8_0, true, 0.5f, false);
      test_end_to_end_merge("F32", fnx::T_Q8_0, false, 0.0f, false);
@@ -814,10 +906,10 @@ index 14e4938..902ac0a 100644
      std::printf("lora_merge_test: ALL PASSED\n");
      return 0;
 diff --git a/engine/src/split/tools/sfnx.cpp b/engine/src/split/tools/sfnx.cpp
-index 55b2547..7699d7d 100644
+index 55b2547..e2a89eb 100644
 --- a/engine/src/split/tools/sfnx.cpp
 +++ b/engine/src/split/tools/sfnx.cpp
-@@ -115,13 +115,33 @@ Args parse_args(int argc, char** argv) {
+@@ -115,13 +115,37 @@ Args parse_args(int argc, char** argv) {
  #endif
          }
          else if (k == "--lora") a.lora = val();
@@ -825,8 +917,10 @@ index 55b2547..7699d7d 100644
 +        else if (k == "--lora-scale") {
 +            const std::string s = val();
 +            size_t pos = 0;
-+            const float v = std::stof(s, &pos);
-+            if (pos != s.size() || !std::isfinite(v))
++            float v = 0.0f;
++            bool ok = false;
++            try { v = std::stof(s, &pos); ok = !s.empty() && pos == s.size() && std::isfinite(v); } catch (const std::exception&) {}
++            if (!ok)
 +                throw std::runtime_error("--lora-scale expects a finite float, got '" + s + "'");
 +            a.lora_scale = v;
 +            a.lora_scale_set = true;
@@ -841,8 +935,10 @@ index 55b2547..7699d7d 100644
 +        if (const char* e = std::getenv("FNX_LORA_SCALE"); e && e[0]) {
 +            const std::string s = e;
 +            size_t pos = 0;
-+            const float v = std::stof(s, &pos);
-+            if (pos != s.size() || !std::isfinite(v))
++            float v = 0.0f;
++            bool ok = false;
++            try { v = std::stof(s, &pos); ok = !s.empty() && pos == s.size() && std::isfinite(v); } catch (const std::exception&) {}
++            if (!ok)
 +                throw std::runtime_error("FNX_LORA_SCALE expects a finite float, got '" + s + "'");
 +            a.lora_scale = v;
 +            a.lora_scale_set = true;
