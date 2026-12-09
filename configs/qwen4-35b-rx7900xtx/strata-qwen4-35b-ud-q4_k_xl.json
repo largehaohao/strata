@@ -8,7 +8,7 @@
     "--draft-vocab",
     "/home/john/Strata/engine/src/split/data/draft_vocab_en.bin",
     "--max-context",
-    "131072",
+    "262144",
     "--spec",
     "4",
     "--lookup",
