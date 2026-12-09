@@ -517,11 +517,8 @@ Finish Session::generate(int max_new, const Sampling& s, const std::function<voi
     // FNX_DRAFT_ROUND_MS / FNX_DRAFT_ROW_MS / FNX_DRAFT_CALL_MS / FNX_DRAFT_PRIOR replace that curve and the 70% prior.
     // Unset, the numbers below stay, so a process that does not set them keeps the same chain lengths.
     const bool adapt = env_int("FNX_DRAFT_ADAPT", 1) != 0;
-    const double loop_scale = e_.loop_passes() > 1
-        ? (double) (NL + (e_.loop_passes() - 1) * e_.loop_core_len()) / (double) NL
-        : 1.0;
-    const double round_ms = env_num("FNX_DRAFT_ROUND_MS", 11.2 * loop_scale);
-    const double row_ms = env_num("FNX_DRAFT_ROW_MS", 1.3 * loop_scale);
+    const double round_ms = env_num("FNX_DRAFT_ROUND_MS", 11.2);
+    const double row_ms = env_num("FNX_DRAFT_ROW_MS", 1.3);
     const double call_ms = env_num("FNX_DRAFT_CALL_MS", 0.65);
     const double prior = env_num("FNX_DRAFT_PRIOR", 0.7);
     if (!(round_ms > 0.0 && row_ms > 0.0 && call_ms >= 0.0 && prior > 0.0 && prior < 1.0))
@@ -569,11 +566,6 @@ Finish Session::generate(int max_new, const Sampling& s, const std::function<voi
         if (n < -1) throw std::runtime_error("FNX_NUM_DRAFT: expected >= -1");
         return n;
     }();
-    static const int mtp_tail = [] {
-        const int n = (int) env_int("FNX_MTP_TAIL", 0);
-        if (n < 0 || n > MAXT) throw std::runtime_error("FNX_MTP_TAIL: expected 0..MAXT");
-        return n;
-    }();
     const int max_host = LK_ > 0 ? LK_ : std::min(MAXT - 1, K_);
     auto lookup = [&](int first) {
         std::vector<int> num_r;
@@ -611,22 +603,7 @@ Finish Session::generate(int max_new, const Sampling& s, const std::function<voi
     // DFlash2 in place of the draft layer: one drafter round after each window gives up to 7 fixed drafts with the selector's probabilities; the window
     // keeps the drafts while the product of those probabilities stays at or over FNX_DF2_CONF (as the main engine's --draft-conf), at most K
     const bool df2 = e_.df2_on();
-    const bool dmtp = df2 && e_.mtp_on() && e_.df2_is_dmtp();
     const double df2_conf = env_num("FNX_DF2_CONF", 0.35);
-    static const bool dmtp_overlap = env_int("FNX_DMTP_OVERLAP", 1) != 0;
-    const double dmtp_conf = env_num("FNX_DMTP_CONF", 0.25);
-    const double dmtp_skip_t1 = env_num("FNX_DMTP_SKIP_T1_CONF", 0.35);
-    const double dmtp_extra_ms = env_num("FNX_DMTP_ROUND_EXTRA_MS", 0.8);
-    auto dmtp_chain_len = [&]() {
-        int best = K_;
-        double best_rate = -1.0, expect = 1.0, reach = 1.0;
-        for (int k = 1; k <= K_; ++k) {
-            reach *= stood[(size_t) k - 1] / tried[(size_t) k - 1], expect += reach;
-            const double rate = expect / (round_ms + dmtp_extra_ms + k * row_ms);
-            if (rate > best_rate) best_rate = rate, best = k;
-        }
-        return best;
-    };
     Finish fin = Finish::length;
     for (;;) {
         if (stop && stop->load()) {
@@ -763,96 +740,6 @@ Finish Session::generate(int max_new, const Sampling& s, const std::function<voi
         mtp_round = false;
         static const int lookup_before_min = (int) env_int("FNX_LOOKUP_BEFORE_DRAFT_MIN", 0);
         static const bool lookup_pen = env_flag("FNX_LOOKUP_BEFORE_DRAFT_PEN");
-        if (dmtp) {
-            // DMTP (arXiv:2611.37561): optional pre-draft lookup -> 1-step MTP predicts T1 + h_MTP -> C1 lookup(T1) -> DFlash2 block drafts T2..T7.
-            const int ds = (mtp_tail > 0 && !sample && used > mtp_tail) ? std::min(used - mtp_tail, mtp_kv_filled) : 0;
-            const int dt = used - ds;
-            mtp_kv_filled = 0;
-            if (!speculate) {
-                e_.draft_catch_up(dt, ds, std::vector<int>(o.begin() + ds, o.begin() + used), p + ds);
-                e_.df2_defer(Engine::Df2Req{lane_, 0, used, p, x});
-                drafts.clear(), qs.clear();
-                continue;
-            }
-            static const bool lookup_first = env_flag("FNX_LOOKUP_BEFORE_DRAFT");
-            if ((!penalize || lookup_pen) && ((lookup_first && !sample) || lookup_before_min > 0)) {
-                std::vector<int> lk = lookup(-1);
-                const bool accept_lk = (lookup_first && !sample) ? !lk.empty() : ((int) lk.size() >= lookup_before_min);
-                if (accept_lk) {
-                    e_.draft_catch_up(dt, ds, std::vector<int>(o.begin() + ds, o.begin() + used), p + ds);
-                    if (!(dmtp_overlap && e_.df2_context_start(lane_, 0, used, p)))
-                        e_.df2_defer(Engine::Df2Req{lane_, 0, used, p, x});
-                    drafts = std::move(lk);
-                    st.draft_ms += e_.last_draft_ms, st.draft_gpu_ms += e_.last_draft_gpu_ms, ++st.draft_calls;
-                    qs.assign(drafts.size(), Dist{});
-                    mtp_round = false;
-                    ++st.lookup_rounds;
-                    continue;
-                }
-            }
-            const bool ctx_started = dmtp_overlap && e_.df2_context_start(lane_, 0, used, p, x);
-            const auto* draft_pen = pen_drafts ? &window->row : nullptr;
-            Dist q1;
-            const int d1 = draft_one(dt, true, ds, std::vector<int>(o.begin() + ds, o.begin() + used), p + ds, draft_pen, q1);
-            drafts = lookup(d1);
-            if (!drafts.empty()) {
-                if (!ctx_started) e_.df2_defer(Engine::Df2Req{lane_, 0, used, p, x});
-                ++st.lookup_rounds;
-                qs.assign(drafts.size(), Dist{});
-                qs[0] = std::move(q1);
-                continue;
-            }
-            if (K_ <= 1 || (dmtp_skip_t1 > 0.0 && !sample && (double) e_.last_draft_prob < dmtp_skip_t1)) {
-                if (!ctx_started) e_.df2_defer(Engine::Df2Req{lane_, 0, used, p, x});
-                drafts.assign(1, d1);
-                qs.assign(1, std::move(q1));
-                mtp_round = true;
-                continue;
-            }
-            static const bool df2_sample_on = env_flag("FNX_DF2_SAMPLE");
-            const bool df2_samp = df2_sample_on && sample;
-            std::vector<Engine::Df2Req> rq(1);
-            rq[0].lane = lane_, rq[0].row0 = 0, rq[0].used = used, rq[0].pos0 = p, rq[0].anchor = x;
-            rq[0].t1 = d1;
-            rq[0].use_hmtp = true;
-            rq[0].ctx_started = ctx_started;
-            if (df2_samp) {
-                rq[0].sample = true;
-                rq[0].temp = s.temperature;
-                rq[0].top_p = s.top_p;
-                rq[0].min_p = s.min_p;
-                rq[0].top_k = s.top_k;
-                for (int j = 0; j < df2::kDrafts; ++j) rq[0].u[j] = (float) unif(rng);
-            }
-            e_.df2_draft(rq);
-            st.draft_ms += e_.last_df2_ms, ++st.draft_calls;
-            auto df2_cand_dist = [&](int j) {
-                std::vector<std::pair<float, int>> c16(16);
-                for (int r = 0; r < 16; ++r)
-                    c16[(size_t) r] = {rq[0].cand_scores[(size_t) j * 16 + r], rq[0].cand_tokens[(size_t) j * 16 + r]};
-                std::sort(c16.begin(), c16.end(), [](const auto& a, const auto& b) {
-                    return a.first > b.first || (a.first == b.first && a.second < b.second);
-                });
-                return make_dist(c16, s);
-            };
-            const int max_extra = std::min(K_ - 1, rq[0].n_tokens);
-            int kmax = 0;
-            double cum = 1.0;
-            for (; kmax < max_extra; ++kmax) {
-                cum *= (double) rq[0].probs[kmax];
-                if (cum < dmtp_conf) break;
-            }
-            const int k_extra = !adapt ? kmax : std::min(kmax, std::max(0, dmtp_chain_len() - 1) + (++mtp_chains % 4 ? 0 : 1));
-            mtp_round = true;
-            drafts.clear();
-            drafts.push_back(d1);
-            for (int j = 0; j < k_extra; ++j) drafts.push_back(rq[0].tokens[j]);
-            qs.assign(drafts.size(), Dist{});
-            qs[0] = std::move(q1);
-            if (df2_samp)
-                for (int j = 0; j < k_extra; ++j) qs[(size_t) (1 + j)] = df2_cand_dist(j);
-            continue;
-        }
         if (df2) {
             if (!speculate) {
                 drafts.clear(), qs.clear();
@@ -920,8 +807,7 @@ Finish Session::generate(int max_new, const Sampling& s, const std::function<voi
         // FNX_LOOKUP_BEFORE_DRAFT_MIN additionally allows sampled/greedy fixed-length >= L lookup proposals.
         // Only skip prefix positions whose MTP K/V cells were already populated by the previous round's MTP chain;
         // skipping after a lookup round would leave uninitialized K/V holes in the draft layer.
-        const int ds = (mtp_tail > 0 && !sample && used > mtp_tail) ? std::min(used - mtp_tail, mtp_kv_filled) : 0;
-        const int dt = used - ds;
+        const int dt = used;
         mtp_kv_filled = 0;
         static const bool lookup_first = env_flag("FNX_LOOKUP_BEFORE_DRAFT");
         if (speculate && (!penalize || lookup_pen) && ((lookup_first && !sample) || lookup_before_min > 0)) {
@@ -929,7 +815,7 @@ Finish Session::generate(int max_new, const Sampling& s, const std::function<voi
             const bool accept_lk = (lookup_first && !sample) ? !lk.empty() : ((int) lk.size() >= lookup_before_min);
             if (accept_lk) {
                 // Skipping the whole draft layer would leave holes in its K/V when a later lookup misses.
-                e_.draft_catch_up(dt, ds, std::vector<int>(o.begin() + ds, o.begin() + used), p + ds);
+                e_.draft_catch_up(dt, 0, std::vector<int>(o.begin(), o.begin() + used), p);
                 drafts = std::move(lk);
                 st.draft_ms += e_.last_draft_ms, st.draft_gpu_ms += e_.last_draft_gpu_ms, ++st.draft_calls;
                 qs.assign(drafts.size(), Dist{});
@@ -940,7 +826,7 @@ Finish Session::generate(int max_new, const Sampling& s, const std::function<voi
         }
         const auto* draft_pen = pen_drafts ? &window->row : nullptr;
         Dist q1;
-        const int d1 = draft_one(dt, true, ds, std::vector<int>(o.begin() + ds, o.begin() + used), p + ds, draft_pen, q1);
+        const int d1 = draft_one(dt, true, 0, std::vector<int>(o.begin(), o.begin() + used), p, draft_pen, q1);
         if (!speculate) {
             drafts.clear(), qs.clear();
             mtp_round = false;

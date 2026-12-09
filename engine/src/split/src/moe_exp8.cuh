@@ -1,10 +1,5 @@
-// Fused decode MoE gate|up + SwiGLU + q8_1 kernel (EXP_MODE=8) writing directly into g_moe_hq,
-// with opt-in LDS staging modes:
+// Fused decode MoE gate|up + SwiGLU + q8_1 kernel (EXP_MODE=8) writing directly into g_moe_hq.
 //   FNX_MOE_EXP8=0|1 (default 0): enable fused kernel and force k_moe_down<PRE=true> for T=1..MAXT
-//   FNX_MOE_LDS=0|1|2 (default 0):
-//     0 = no x_q8_1 or IQ grid LDS staging (fusion-only ablation)
-//     1 = stage IQ grid codebook + chunked x_q8_1 (min(T, 4) rows) in LDS (<= 20.4 KiB / block)
-//     2 = stage IQ grid codebook only in LDS (<= 9.4 KiB / block)
 // Preserves 0-ULP bitwise identity with k_moe_gu<32>/k_moe_gu_q4k + k_moe_h across all 9 formats.
 #pragma once
 
@@ -15,16 +10,6 @@ inline bool moe_exp8_enabled() {
         return v == 1;
     }();
     return on;
-}
-
-inline int moe_lds_mode() {
-    static const int mode = [] {
-        const long long v = env_int("FNX_MOE_LDS", 0);
-        if (v < 0 || v > 2) throw std::runtime_error("FNX_MOE_LDS: expected 0, 1, or 2");
-        if (v > 0 && !moe_exp8_enabled()) throw std::runtime_error("FNX_MOE_LDS requires FNX_MOE_EXP8=1");
-        return (int) v;
-    }();
-    return mode;
 }
 
 inline bool moe_gu_can_exp8_type(uint32_t t) {
@@ -49,61 +34,6 @@ constexpr bool exp8_is_iq4() {
     return TA == T_IQ2_XXS || TA == T_IQ2_S || TA == T_IQ3_XXS || TA == T_IQ3_S;
 }
 
-// IQ codebook LDS layout (uint32_t words for aligned bank-conflict-free shared reads).
-template <GgmlType TA>
-struct Exp8Grid {
-    static constexpr bool has_grid = false;
-    static constexpr int words = 1;
-    __device__ __forceinline__ static const uint32_t* src() { return nullptr; }
-};
-
-template <>
-struct Exp8Grid<T_IQ2_XXS> {
-    static constexpr bool has_grid = true;
-    static constexpr int words = 512;   // 256 * uint64_t = 2048 B
-    __device__ __forceinline__ static const uint32_t* src() { return reinterpret_cast<const uint32_t*>(iq2xxs_grid); }
-};
-
-template <>
-struct Exp8Grid<T_IQ2_S> {
-    static constexpr bool has_grid = true;
-    static constexpr int words = 2048;  // 1024 * uint64_t = 8192 B
-    __device__ __forceinline__ static const uint32_t* src() { return reinterpret_cast<const uint32_t*>(iq2s_grid); }
-};
-
-template <>
-struct Exp8Grid<T_IQ3_XXS> {
-    static constexpr bool has_grid = true;
-    static constexpr int words = 256;   // 256 * uint32_t = 1024 B
-    __device__ __forceinline__ static const uint32_t* src() { return iq3xxs_grid; }
-};
-
-template <>
-struct Exp8Grid<T_IQ3_S> {
-    static constexpr bool has_grid = true;
-    static constexpr int words = 512;   // 512 * uint32_t = 2048 B
-    __device__ __forceinline__ static const uint32_t* src() { return iq3s_grid; }
-};
-
-template <bool StageGrid, GgmlType TA>
-struct Exp8GridSlot {
-    uint32_t dummy;
-    __device__ __forceinline__ const uint32_t* ptr() const { return nullptr; }
-    __device__ __forceinline__ void load(int) {}
-};
-
-template <GgmlType TA>
-struct Exp8GridSlot<true, TA> {
-    static_assert(Exp8Grid<TA>::has_grid, "LDS grid staging requires an IQ codebook type");
-    alignas(16) uint32_t data[Exp8Grid<TA>::words];
-    __device__ __forceinline__ const uint32_t* ptr() const { return data; }
-    __device__ __forceinline__ void load(int tid) {
-        const uint32_t* s = Exp8Grid<TA>::src();
-#pragma unroll
-        for (int i = tid; i < Exp8Grid<TA>::words; i += 256) data[i] = s[i];
-    }
-};
-
 template <bool GuCopy, GgmlType TA>
 struct Exp8StageSlot {
     uint32_t dummy;
@@ -123,8 +53,7 @@ struct SplitGu;
 template <>
 struct SplitGu<T_IQ2_XXS> {
     using W = IqDot32;
-    template <bool STAGE_GRID>
-    __device__ __forceinline__ static W load(const char* row, int kbx, int iqs, const uint32_t* sgrid) {
+    __device__ __forceinline__ static W load(const char* row, int kbx, int iqs) {
         const block_iq2_xxs* b = reinterpret_cast<const block_iq2_xxs*>(row) + kbx;
         const int packed = get_int_b2(b->qs, iqs);
         const uint8_t* qs = reinterpret_cast<const uint8_t*>(&packed);
@@ -132,8 +61,7 @@ struct SplitGu<T_IQ2_XXS> {
         W r;
 #pragma unroll
         for (int k = 0; k < 8; k += 2) {
-            const uint2 grid = STAGE_GRID ? reinterpret_cast<const uint2*>(sgrid)[qs[k / 2]]
-                                          : reinterpret_cast<const uint2*>(iq2xxs_grid)[qs[k / 2]];
+            const uint2 grid = reinterpret_cast<const uint2*>(iq2xxs_grid)[qs[k / 2]];
             const unsigned v7 = (aux >> (7 * k / 2)) & 127u;
             const unsigned signs = v7 | ((__popc(v7) & 1u) << 7);
             r.grid[k] = iq_signed_nibble((int) grid.x, signs);
@@ -152,8 +80,7 @@ struct SplitGu<T_IQ2_XXS> {
 template <>
 struct SplitGu<T_IQ2_S> {
     using W = IqDot32;
-    template <bool STAGE_GRID>
-    __device__ __forceinline__ static W load(const char* row, int kbx, int iqs, const uint32_t* sgrid) {
+    __device__ __forceinline__ static W load(const char* row, int kbx, int iqs) {
         const block_iq2_s* b = reinterpret_cast<const block_iq2_s*>(row) + kbx;
         const int packed = get_int_b2(b->qs, iqs / 2);
         const uint8_t* qs = reinterpret_cast<const uint8_t*>(&packed);
@@ -164,8 +91,7 @@ struct SplitGu<T_IQ2_S> {
 #pragma unroll
         for (int k = 0; k < 8; k += 2) {
             const int gidx = qs[k / 2] | ((qh << (8 - k)) & 0x300);
-            const int* grid = STAGE_GRID ? reinterpret_cast<const int*>(sgrid + 2 * gidx)
-                                         : reinterpret_cast<const int*>(iq2s_grid + gidx);
+            const int* grid = reinterpret_cast<const int*>(iq2s_grid + gidx);
             r.grid[k] = iq_signed_nibble(grid[0], signs[k / 2]);
             r.grid[k + 1] = iq_signed_nibble(grid[1], signs[k / 2] >> 4);
         }
@@ -182,8 +108,7 @@ struct SplitGu<T_IQ2_S> {
 template <>
 struct SplitGu<T_IQ3_XXS> {
     using W = IqDot32;
-    template <bool STAGE_GRID>
-    __device__ __forceinline__ static W load(const char* row, int kbx, int iqs, const uint32_t* sgrid) {
+    __device__ __forceinline__ static W load(const char* row, int kbx, int iqs) {
         const block_iq3_xxs* b = reinterpret_cast<const block_iq3_xxs*>(row) + kbx;
         const int2 packed = make_int2(get_int_b2(b->qs, iqs), get_int_b2(b->qs, iqs + 1));
         const uint8_t* qs = reinterpret_cast<const uint8_t*>(&packed);
@@ -192,8 +117,8 @@ struct SplitGu<T_IQ3_XXS> {
 #pragma unroll
         for (int k = 0; k < 8; k += 2) {
             const uint32_t signs = unpack_ksigns(aux >> (7 * k / 2));
-            const uint32_t g0 = STAGE_GRID ? sgrid[qs[k]] : iq3xxs_grid[qs[k]];
-            const uint32_t g1 = STAGE_GRID ? sgrid[qs[i_add1(k)]] : iq3xxs_grid[qs[k + 1]];
+            const uint32_t g0 = iq3xxs_grid[qs[k]];
+            const uint32_t g1 = iq3xxs_grid[qs[k + 1]];
             r.grid[k] = iq_signed_nibble((int) g0, signs);
             r.grid[k + 1] = iq_signed_nibble((int) g1, signs >> 4);
         }
@@ -202,7 +127,6 @@ struct SplitGu<T_IQ3_XXS> {
         r.scale1 = 0;
         return r;
     }
-    __device__ __forceinline__ static constexpr int i_add1(int k) { return k + 1; }
     __device__ __forceinline__ static float dot(const W& w, const block_q8_1* x_row, int kby, int iqs) {
         return iq_dot32<T_IQ3_XXS>(w, x_row[kby + iqs / 2]);
     }
@@ -211,8 +135,7 @@ struct SplitGu<T_IQ3_XXS> {
 template <>
 struct SplitGu<T_IQ3_S> {
     using W = IqDot32;
-    template <bool STAGE_GRID>
-    __device__ __forceinline__ static W load(const char* row, int kbx, int iqs, const uint32_t* sgrid) {
+    __device__ __forceinline__ static W load(const char* row, int kbx, int iqs) {
         const block_iq3_s* b = reinterpret_cast<const block_iq3_s*>(row) + kbx;
         const int2 packed = make_int2(get_int_b2(b->qs, iqs), get_int_b2(b->qs, iqs + 1));
         const uint8_t* qs = reinterpret_cast<const uint8_t*>(&packed);
@@ -224,8 +147,8 @@ struct SplitGu<T_IQ3_S> {
         for (int k = 0; k < 8; k += 2) {
             const int i0 = qs[k] | ((qh << (8 - k)) & 0x100);
             const int i1 = qs[k + 1] | ((qh << (7 - k)) & 0x100);
-            const uint32_t g0 = STAGE_GRID ? sgrid[i0] : iq3s_grid[i0];
-            const uint32_t g1 = STAGE_GRID ? sgrid[i1] : iq3s_grid[i1];
+            const uint32_t g0 = iq3s_grid[i0];
+            const uint32_t g1 = iq3s_grid[i1];
             r.grid[k] = iq_signed_nibble((int) g0, signs[k / 2]);
             r.grid[k + 1] = iq_signed_nibble((int) g1, signs[k / 2] >> 4);
         }
@@ -241,25 +164,98 @@ struct SplitGu<T_IQ3_S> {
 
 template <>
 struct SplitGu<T_IQ4_XS> {
-    using W = Iq4XsDot32;
-    template <bool STAGE_GRID>
-    __device__ __forceinline__ static W load(const char* row, int kbx, int iqs, const uint32_t*) {
-        return iq4xs_load32(row, kbx, iqs);
+    struct W {
+        int2 v[4];
+        int ls;
+        float d;
+    };
+    __device__ __forceinline__ static W load(const char* row, int kbx, int iqs) {
+        const block_iq4_xs* bq4 = reinterpret_cast<const block_iq4_xs*>(row) + kbx;
+        W r;
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            r.v[j] = get_int_from_table_16(get_int_b4(bq4->qs, iqs + j), kvalues_iq4nl);
+        }
+        r.ls = (((bq4->scales_l[iqs / 8] >> (iqs & 0x04)) & 0x0F) | (((bq4->scales_h >> (iqs / 2)) & 0x03) << 4)) - 32;
+        r.d = __half2float(bq4->d);
+        return r;
     }
     __device__ __forceinline__ static float dot(const W& w, const block_q8_1* x_row, int kby, int iqs) {
-        return iq4xs_dot32(w, x_row[kby + iqs / 4]);
+        const block_q8_1& x = x_row[kby + iqs / 4];
+        int sumi = 0;
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const int u0 = get_int_b4(x.qs, j + 0);
+            const int u1 = get_int_b4(x.qs, j + 4);
+            sumi = qd_dp4a(w.v[j].x, u0, sumi);
+            sumi = qd_dp4a(w.v[j].y, u1, sumi);
+        }
+        sumi *= w.ls;
+        return (w.d * __low2float(x.ds)) * sumi;
     }
 };
 
 template <>
 struct SplitGu<T_Q5_K> {
-    using W = Q5KDot16;
-    template <bool STAGE_GRID>
-    __device__ __forceinline__ static W load(const char* row, int kbx, int iqs, const uint32_t*) {
-        return q5k_load16(row, kbx, iqs);
+    struct W {
+        int v0[2];
+        int v1[2];
+        half2 dm;
+        uint8_t sc[2];
+        uint8_t m[2];
+    };
+    __device__ __forceinline__ static W load(const char* row, int kbx, int iqs) {
+        const block_q5_K* bq5_K = reinterpret_cast<const block_q5_K*>(row) + kbx;
+        const int bq8_offset = QR5_K * ((iqs / 2) / (QI8_1 / 2));
+        const int* ql = reinterpret_cast<const int*>(bq5_K->qs + 16 * bq8_offset + 4 * ((iqs / 2) % 4));
+        const int* qh = reinterpret_cast<const int*>(bq5_K->qh + 4 * ((iqs / 2) % 4));
+        const int vl0 = ql[0];
+        const int vl1 = ql[4];
+        const int vh0 = qh[0] >> bq8_offset;
+        const int vh1 = qh[4] >> bq8_offset;
+
+        const uint16_t* scales = reinterpret_cast<const uint16_t*>(bq5_K->scales);
+        const int j = bq8_offset / 2;
+        const int jm = j & 1;
+        const uint32_t s0 = scales[jm + 0];
+        const uint32_t s2 = scales[jm + 2];
+        const uint32_t s4 = scales[jm + 4];
+        const uint32_t hi = (uint32_t) -(int32_t) (j >= 2);
+        const uint16_t a0 = (uint16_t) (((s0 & 0x3f3f) & ~hi) | ((((s4 >> 0) & 0x0f0f) | ((s0 & 0xc0c0) >> 2)) & hi));
+        const uint16_t a1 = (uint16_t) (((s2 & 0x3f3f) & ~hi) | ((((s4 >> 4) & 0x0f0f) | ((s2 & 0xc0c0) >> 2)) & hi));
+
+        W r;
+#pragma unroll
+        for (int i = 0; i < QR5_K; ++i) {
+            r.v0[i] = ((vl0 >> (4 * i)) & 0x0F0F0F0F) | (((vh0 >> i) << 4) & 0x10101010);
+            r.v1[i] = ((vl1 >> (4 * i)) & 0x0F0F0F0F) | (((vh1 >> i) << 4) & 0x10101010);
+        }
+        r.dm = bq5_K->dm;
+        r.sc[0] = (uint8_t) (a0 & 0xFF);
+        r.sc[1] = (uint8_t) (a0 >> 8);
+        r.m[0] = (uint8_t) (a1 & 0xFF);
+        r.m[1] = (uint8_t) (a1 >> 8);
+        return r;
     }
     __device__ __forceinline__ static float dot(const W& w, const block_q8_1* x_row, int kby, int iqs) {
-        return q5k_dot16(w, x_row + kby, iqs);
+        const block_q8_1* bq8_1 = x_row + kby;
+        const int bq8_offset = QR5_K * ((iqs / 2) / (QI8_1 / 2));
+        float sumf_d = 0.0f;
+        float sumf_m = 0.0f;
+#pragma unroll
+        for (int i = 0; i < QR5_K; ++i) {
+            const block_q8_1* bq8i = bq8_1 + bq8_offset + i;
+            const float d8 = __low2float(bq8i->ds);
+            const int* q8 = reinterpret_cast<const int*>(bq8i->qs) + ((iqs / 2) % 4);
+            const int u0 = q8[0];
+            const int u1 = q8[4];
+            const int dot1 = qd_dp4a(w.v0[i], u0, qd_dp4a(w.v1[i], u1, 0));
+            const int dot2 = qd_dp4a(0x01010101, u0, qd_dp4a(0x01010101, u1, 0));
+            sumf_d += d8 * (dot1 * w.sc[i]);
+            sumf_m += d8 * (dot2 * w.m[i]);
+        }
+        const float2 dm5f = __half22float2(w.dm);
+        return dm5f.x * sumf_d - dm5f.y * sumf_m;
     }
 };
 
@@ -270,8 +266,7 @@ struct SplitGu<T_Q6_K> {
         int sc[2];
         float d;
     };
-    template <bool STAGE_GRID>
-    __device__ __forceinline__ static W load(const char* row, int kbx, int iqs, const uint32_t*) {
+    __device__ __forceinline__ static W load(const char* row, int kbx, int iqs) {
         const block_q6_K* bq6_K = reinterpret_cast<const block_q6_K*>(row) + kbx;
         const int scale_offset = (QI6_K / 4) * (iqs / (QI6_K / 2)) + (iqs % (QI6_K / 2)) / (QI6_K / 8);
         const int vh_shift = 2 * ((iqs % (QI6_K / 2)) / (QI6_K / 4));
@@ -315,8 +310,7 @@ struct SplitGu<T_Q8_0> {
         int v[2];
         float d;
     };
-    template <bool STAGE_GRID>
-    __device__ __forceinline__ static W load(const char* row, int kbx, int iqs, const uint32_t*) {
+    __device__ __forceinline__ static W load(const char* row, int kbx, int iqs) {
         const block_q8_0* b = reinterpret_cast<const block_q8_0*>(row) + kbx;
         W r;
         r.v[0] = get_int_b2(b->qs, iqs + 0);
@@ -349,23 +343,11 @@ __device__ __forceinline__ void exp8_swiglu_epilogue(const float (&res)[NT_MAX][
     if (lane == 0) h.ds = make_half2(__float2half(d), __float2half(sm));
 }
 
-template <int NT_MAX>
-__device__ __forceinline__ void exp8_stage_x(block_q8_1* sx, const block_q8_1* y, const Job& jb,
-                                             int c0, int cn, int xb, int tid) {
-    static_assert(sizeof(block_q8_1) == 36, "a q8_1 block is 9 words");
-    const int words = cn * xb * 9;
-    int* s_words = reinterpret_cast<int*>(sx);
-    for (int q = tid; q < words; q += 256) {
-        const int b = q / 9, j = b / xb, bi = b % xb;
-        s_words[q] = reinterpret_cast<const int*>(y + (size_t) jb.y[c0 + j] * xb + bi)[q % 9];
-    }
-}
-
-template <GgmlType TA, int NT_MAX, bool STAGE_X, bool STAGE_GRID, bool COPY = false, bool GU_COPY = false>
+template <GgmlType TA, int NT_MAX, bool COPY = false, bool GU_COPY = false>
 __global__ void __launch_bounds__(256) k_moe_gu_exp8(
     MoeW w, const Job* __restrict__ jobs, const int* __restrict__ njobs,
     const block_q8_1* __restrict__ y, CacheDownCopy copy = {}, CacheGateUpCopy cache = {},
-    const int* __restrict__ job_idx = nullptr, block_q8_1* __restrict__ hq_out = nullptr) {
+    block_q8_1* __restrict__ hq_out = nullptr) {
     static_assert(TA != T_Q4_K, "Q4_K uses k_moe_gu_exp8_q4k");
     static_assert(NT_MAX == 1 || NT_MAX == 4, "chunk limit");
     static_assert(!COPY || exp8_is_iq4<TA>(), "CacheDownCopy requires IQ4 reuse type");
@@ -385,16 +367,13 @@ __global__ void __launch_bounds__(256) k_moe_gu_exp8(
     if (ji >= *njobs) return;
 
     const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
-    const int ji_real = job_idx ? job_idx[ji] : ji;
     __shared__ Job jb;
     __shared__ bool missing;
     __shared__ float res[NT_MAX][64];
-    __shared__ Exp8GridSlot<STAGE_GRID, TA> sgrid;
     __shared__ Exp8StageSlot<GU_COPY, TA> staged;
-    extern __shared__ int exp8_sx[];
 
     if (tid == 0) {
-        jb = jobs[ji_real];
+        jb = jobs[ji];
         if constexpr (GU_COPY) {
             missing = false;
             const int g = cache.layer * NEXP + jb.w;
@@ -403,7 +382,6 @@ __global__ void __launch_bounds__(256) k_moe_gu_exp8(
                 if (cache.list[1 + i] == g) { missing = true; break; }
         }
     }
-    if constexpr (STAGE_GRID) sgrid.load(tid);
     __syncthreads();
 
     constexpr int qk = qtraits<TA>::qk, vdr = vdr_of<TA>(), ipb = qtraits<TA>::qi / vdr;
@@ -412,9 +390,8 @@ __global__ void __launch_bounds__(256) k_moe_gu_exp8(
     const int iqs = vdr * (lane % ipb), kb0 = lane / ipb;
     const char* exp_base = moe_expert(w, jb.w);
     block_q8_1* hq_dst = moe_hq_resolve(hq_out);
-    block_q8_1* sx = STAGE_X ? reinterpret_cast<block_q8_1*>(exp8_sx) : nullptr;
 
-    if constexpr (!STAGE_X && !GU_COPY && !COPY && NT_MAX > 1) {
+    if constexpr (!GU_COPY && !COPY && NT_MAX > 1) {
         if (jb.n == 1) {
             const block_q8_1* x_row = y + (size_t) jb.y[0] * xb;
 #pragma unroll 1
@@ -425,7 +402,7 @@ __global__ void __launch_bounds__(256) k_moe_gu_exp8(
                 float acc = 0.f;
 #pragma unroll 8
                 for (int kbx = kb0; kbx < bpr; kbx += 32 / ipb) {
-                    const auto rw = SplitGu<TA>::template load<STAGE_GRID>(wr, kbx, iqs, sgrid.ptr());
+                    const auto rw = SplitGu<TA>::load(wr, kbx, iqs);
                     acc += SplitGu<TA>::dot(rw, x_row, kbx * (qk / QK8_1), iqs);
                 }
                 const float s = wsum(acc);
@@ -440,10 +417,6 @@ __global__ void __launch_bounds__(256) k_moe_gu_exp8(
 #pragma unroll 1
     for (int c0 = 0; c0 < jb.n; c0 += NT_MAX) {
         const int cn = min(NT_MAX, jb.n - c0);
-        if constexpr (STAGE_X) {
-            exp8_stage_x<NT_MAX>(sx, y, jb, c0, cn, xb, tid);
-            __syncthreads();
-        }
         if constexpr (GU_COPY) {
             // 8 passes of 8 contiguous rows so missing cache rows fit in 5.2-8.6 KiB LDS.
 #pragma unroll 1
@@ -471,12 +444,12 @@ __global__ void __launch_bounds__(256) k_moe_gu_exp8(
                 float acc[NT_MAX] = {};
 #pragma unroll 8
                 for (int kbx = kb0; kbx < bpr; kbx += 32 / ipb) {
-                    const auto rw = SplitGu<TA>::template load<STAGE_GRID>(wr, kbx, iqs, sgrid.ptr());
+                    const auto rw = SplitGu<TA>::load(wr, kbx, iqs);
                     const int kby = kbx * (qk / QK8_1);
 #pragma unroll
                     for (int j = 0; j < NT_MAX; ++j) {
                         if (j >= cn) break;
-                        const block_q8_1* x_row = STAGE_X ? (sx + j * xb) : (y + (size_t) jb.y[c0 + j] * xb);
+                        const block_q8_1* x_row = y + (size_t) jb.y[c0 + j] * xb;
                         acc[j] += SplitGu<TA>::dot(rw, x_row, kby, iqs);
                     }
                 }
@@ -496,10 +469,10 @@ __global__ void __launch_bounds__(256) k_moe_gu_exp8(
                 const int global_row = (local_row < 32 ? 0 : ffs) + r0 + (local_row & 31);
                 const char* wr = exp_base + (size_t) global_row * w.row_a;
                 float acc = 0.f;
-                const block_q8_1* x_row = STAGE_X ? sx : (y + (size_t) jb.y[c0] * xb);
+                const block_q8_1* x_row = y + (size_t) jb.y[c0] * xb;
 #pragma unroll 8
                 for (int kbx = kb0; kbx < bpr; kbx += 32 / ipb) {
-                    const auto rw = SplitGu<TA>::template load<STAGE_GRID>(wr, kbx, iqs, sgrid.ptr());
+                    const auto rw = SplitGu<TA>::load(wr, kbx, iqs);
                     acc += SplitGu<TA>::dot(rw, x_row, kbx * (qk / QK8_1), iqs);
                 }
                 const float s = wsum(acc);
@@ -519,13 +492,13 @@ __global__ void __launch_bounds__(256) k_moe_gu_exp8(
                 float a1[NT_MAX] = {};
 #pragma unroll 8
                 for (int kbx = kb0; kbx < bpr; kbx += 32 / ipb) {
-                    const auto rw0 = SplitGu<TA>::template load<STAGE_GRID>(w0, kbx, iqs, sgrid.ptr());
-                    const auto rw1 = SplitGu<TA>::template load<STAGE_GRID>(w1, kbx, iqs, sgrid.ptr());
+                    const auto rw0 = SplitGu<TA>::load(w0, kbx, iqs);
+                    const auto rw1 = SplitGu<TA>::load(w1, kbx, iqs);
                     const int kby = kbx * (qk / QK8_1);
 #pragma unroll
                     for (int j = 0; j < NT_MAX; ++j) {
                         if (j >= cn) break;
-                        const block_q8_1* x_row = STAGE_X ? (sx + j * xb) : (y + (size_t) jb.y[c0 + j] * xb);
+                        const block_q8_1* x_row = y + (size_t) jb.y[c0 + j] * xb;
                         a0[j] += SplitGu<TA>::dot(rw0, x_row, kby, iqs);
                         a1[j] += SplitGu<TA>::dot(rw1, x_row, kby, iqs);
                     }
@@ -553,22 +526,19 @@ __global__ void __launch_bounds__(256) k_moe_gu_exp8(
 
 #if FNX_KPART == 2 || FNX_KPART == 99
 // Q4_K uses Q4K_LPR=8 lanes/row (16-byte uint4 loads and 64-value super-groups) so gate|up sums match k_moe_gu_q4k bit-for-bit.
-template <int NT_MAX, bool STAGE_X, bool FAST_SUM = false>
+template <int NT_MAX, bool FAST_SUM = false>
 __global__ void __launch_bounds__(Q4K_THREADS) k_moe_gu_exp8_q4k(
     MoeW w, const Job* __restrict__ jobs, const int* __restrict__ njobs,
-    const block_q8_1* __restrict__ y, const int* __restrict__ job_idx = nullptr,
-    block_q8_1* __restrict__ hq_out = nullptr) {
+    const block_q8_1* __restrict__ y, block_q8_1* __restrict__ hq_out = nullptr) {
     static_assert(NT_MAX == 1 || NT_MAX == 4, "chunk limit");
     const int ji = blockIdx.y;
     if (ji >= *njobs) return;
 
     const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
     const int row_in_blk = tid / Q4K_LPR, lane8 = tid % Q4K_LPR;
-    const int ji_real = job_idx ? job_idx[ji] : ji;
     __shared__ Job jb;
     __shared__ float res[NT_MAX][64];
-    extern __shared__ int exp8_sx[];
-    if (tid == 0) jb = jobs[ji_real];
+    if (tid == 0) jb = jobs[ji];
     __syncthreads();
 
     const int bx = blockIdx.x, ffs = w.nrows / 2, r0 = bx * 32, xb = w.ncols / QK8_1;
@@ -576,10 +546,8 @@ __global__ void __launch_bounds__(Q4K_THREADS) k_moe_gu_exp8_q4k(
     const char* wg = exp_base + (size_t) (r0 + row_in_blk) * w.row_a;
     const char* wu = exp_base + (size_t) (ffs + r0 + row_in_blk) * w.row_a;
     block_q8_1* hq_dst = moe_hq_resolve(hq_out);
-    block_q8_1* sx = STAGE_X ? reinterpret_cast<block_q8_1*>(exp8_sx) : nullptr;
-    const int sx_y[4] = {0, 1, 2, 3};
 
-    if constexpr (!STAGE_X && NT_MAX > 1) {
+    if constexpr (NT_MAX > 1) {
         if (jb.n == 1) {
             {
                 float tg[1] = {};
@@ -607,15 +575,10 @@ __global__ void __launch_bounds__(Q4K_THREADS) k_moe_gu_exp8_q4k(
 #pragma unroll 1
     for (int c0 = 0; c0 < jb.n; c0 += NT_MAX) {
         const int cn = min(NT_MAX, jb.n - c0);
-        if constexpr (STAGE_X) {
-            exp8_stage_x<NT_MAX>(sx, y, jb, c0, cn, xb, tid);
-            __syncthreads();
-        }
-        const block_q8_1* x_ptr = STAGE_X ? sx : y;
-        const int* y_idx = STAGE_X ? sx_y : (jb.y + c0);
+        const int* y_idx = jb.y + c0;
         {
             float tg[NT_MAX] = {};
-            q4k_row<NT_MAX, FAST_SUM>(wg, lane8, cn, x_ptr, y_idx, xb, tg);
+            q4k_row<NT_MAX, FAST_SUM>(wg, lane8, cn, y, y_idx, xb, tg);
 #pragma unroll
             for (int j = 0; j < NT_MAX; ++j) {
                 if (j >= cn) break;
@@ -628,7 +591,7 @@ __global__ void __launch_bounds__(Q4K_THREADS) k_moe_gu_exp8_q4k(
         asm volatile("" ::: "memory");
         {
             float tu[NT_MAX] = {};
-            q4k_row<NT_MAX, FAST_SUM>(wu, lane8, cn, x_ptr, y_idx, xb, tu);
+            q4k_row<NT_MAX, FAST_SUM>(wu, lane8, cn, y, y_idx, xb, tu);
 #pragma unroll
             for (int j = 0; j < NT_MAX; ++j) {
                 if (j >= cn) break;
@@ -645,84 +608,53 @@ __global__ void __launch_bounds__(Q4K_THREADS) k_moe_gu_exp8_q4k(
 }
 #endif
 
-template <GgmlType TA, int NT_MAX, bool STAGE_X>
+template <GgmlType TA, int NT_MAX>
 void moe_exp8_launch_iq(const MoeW& w, const Job* jobs, const int* njobs, int njobs_max, const block_q8_1* x,
-                        cudaStream_t s, size_t smem, bool stage_grid, const CacheDownCopy* copy,
-                        const CacheGateUpCopy* gu_copy, const int* job_idx, block_q8_1* hq_out) {
+                        cudaStream_t s, const CacheDownCopy* copy,
+                        const CacheGateUpCopy* gu_copy, block_q8_1* hq_out) {
     const int nxb = (w.nrows / 2) / 32;
     const dim3 grid(nxb, njobs_max);
     const dim3 fused_grid(nxb * njobs_max + (copy ? copy->blocks : 0));
     const CacheDownCopy empty_dn{};
     const CacheGateUpCopy empty_gu{};
-    if (stage_grid) {
-        if (gu_copy && copy) k_moe_gu_exp8<TA, NT_MAX, STAGE_X, true, true, true><<<fused_grid, 256, smem, s>>>(w, jobs, njobs, x, *copy, *gu_copy, job_idx, hq_out);
-        else if (gu_copy)    k_moe_gu_exp8<TA, NT_MAX, STAGE_X, true, false, true><<<grid, 256, smem, s>>>(w, jobs, njobs, x, empty_dn, *gu_copy, job_idx, hq_out);
-        else if (copy)       k_moe_gu_exp8<TA, NT_MAX, STAGE_X, true, true, false><<<fused_grid, 256, smem, s>>>(w, jobs, njobs, x, *copy, empty_gu, job_idx, hq_out);
-        else                 k_moe_gu_exp8<TA, NT_MAX, STAGE_X, true, false, false><<<grid, 256, smem, s>>>(w, jobs, njobs, x, empty_dn, empty_gu, job_idx, hq_out);
-    } else {
-        if (gu_copy && copy) k_moe_gu_exp8<TA, NT_MAX, STAGE_X, false, true, true><<<fused_grid, 256, smem, s>>>(w, jobs, njobs, x, *copy, *gu_copy, job_idx, hq_out);
-        else if (gu_copy)    k_moe_gu_exp8<TA, NT_MAX, STAGE_X, false, false, true><<<grid, 256, smem, s>>>(w, jobs, njobs, x, empty_dn, *gu_copy, job_idx, hq_out);
-        else if (copy)       k_moe_gu_exp8<TA, NT_MAX, STAGE_X, false, true, false><<<fused_grid, 256, smem, s>>>(w, jobs, njobs, x, *copy, empty_gu, job_idx, hq_out);
-        else                 k_moe_gu_exp8<TA, NT_MAX, STAGE_X, false, false, false><<<grid, 256, smem, s>>>(w, jobs, njobs, x, empty_dn, empty_gu, job_idx, hq_out);
-    }
+    if (gu_copy && copy) k_moe_gu_exp8<TA, NT_MAX, true, true><<<fused_grid, 256, 0, s>>>(w, jobs, njobs, x, *copy, *gu_copy, hq_out);
+    else if (gu_copy)    k_moe_gu_exp8<TA, NT_MAX, false, true><<<grid, 256, 0, s>>>(w, jobs, njobs, x, empty_dn, *gu_copy, hq_out);
+    else if (copy)       k_moe_gu_exp8<TA, NT_MAX, true, false><<<fused_grid, 256, 0, s>>>(w, jobs, njobs, x, *copy, empty_gu, hq_out);
+    else                 k_moe_gu_exp8<TA, NT_MAX, false, false><<<grid, 256, 0, s>>>(w, jobs, njobs, x, empty_dn, empty_gu, hq_out);
 }
 
 template <GgmlType TA>
 void moe_exp8_launch_typed(const MoeW& w, const Job* jobs, const int* njobs, int njobs_max, const block_q8_1* x,
-                           cudaStream_t s, int T, int lds_mode, const CacheDownCopy* copy,
-                           const CacheGateUpCopy* gu_copy, const int* job_idx) {
+                           cudaStream_t s, int T, const CacheDownCopy* copy, const CacheGateUpCopy* gu_copy) {
     if (w.row_a != (size_t) N / qtraits<TA>::qk * qtraits<TA>::bs)
         throw std::runtime_error("moe_gate_up (exp8): invalid row stride");
     const int nxb = (w.nrows / 2) / 32;
-    const bool stage_x = (lds_mode == 1);
-    const bool stage_grid = exp8_is_iq4<TA>() && (lds_mode == 1 || lds_mode == 2);
     const int nt = (T == 1) ? 1 : 4;
-    const size_t smem = stage_x ? (size_t) (T < nt ? T : nt) * (w.ncols / QK8_1) * sizeof(block_q8_1) : 0;
     block_q8_1* hq_out = moe_hq_ptr();
     if constexpr (TA == T_Q4_K) {
 #if FNX_KPART == 2 || FNX_KPART == 99
         static const bool fast_sum = env_flag("FNX_Q4K_FAST_SUM");
         const dim3 grid(nxb, njobs_max);
         if (fast_sum) {
-            if (nt == 1) {
-                if (stage_x) k_moe_gu_exp8_q4k<1, true, true><<<grid, Q4K_THREADS, smem, s>>>(w, jobs, njobs, x, job_idx, hq_out);
-                else         k_moe_gu_exp8_q4k<1, false, true><<<grid, Q4K_THREADS, 0, s>>>(w, jobs, njobs, x, job_idx, hq_out);
-            } else {
-                if (stage_x) k_moe_gu_exp8_q4k<4, true, true><<<grid, Q4K_THREADS, smem, s>>>(w, jobs, njobs, x, job_idx, hq_out);
-                else         k_moe_gu_exp8_q4k<4, false, true><<<grid, Q4K_THREADS, 0, s>>>(w, jobs, njobs, x, job_idx, hq_out);
-            }
+            if (nt == 1) k_moe_gu_exp8_q4k<1, true><<<grid, Q4K_THREADS, 0, s>>>(w, jobs, njobs, x, hq_out);
+            else         k_moe_gu_exp8_q4k<4, true><<<grid, Q4K_THREADS, 0, s>>>(w, jobs, njobs, x, hq_out);
         } else {
-            if (nt == 1) {
-                if (stage_x) k_moe_gu_exp8_q4k<1, true, false><<<grid, Q4K_THREADS, smem, s>>>(w, jobs, njobs, x, job_idx, hq_out);
-                else         k_moe_gu_exp8_q4k<1, false, false><<<grid, Q4K_THREADS, 0, s>>>(w, jobs, njobs, x, job_idx, hq_out);
-            } else {
-                if (stage_x) k_moe_gu_exp8_q4k<4, true, false><<<grid, Q4K_THREADS, smem, s>>>(w, jobs, njobs, x, job_idx, hq_out);
-                else         k_moe_gu_exp8_q4k<4, false, false><<<grid, Q4K_THREADS, 0, s>>>(w, jobs, njobs, x, job_idx, hq_out);
-            }
+            if (nt == 1) k_moe_gu_exp8_q4k<1, false><<<grid, Q4K_THREADS, 0, s>>>(w, jobs, njobs, x, hq_out);
+            else         k_moe_gu_exp8_q4k<4, false><<<grid, Q4K_THREADS, 0, s>>>(w, jobs, njobs, x, hq_out);
         }
 #endif
     } else if constexpr (exp8_is_iq4<TA>()) {
-        if (nt == 1) {
-            if (stage_x) moe_exp8_launch_iq<TA, 1, true>(w, jobs, njobs, njobs_max, x, s, smem, stage_grid, copy, gu_copy, job_idx, hq_out);
-            else         moe_exp8_launch_iq<TA, 1, false>(w, jobs, njobs, njobs_max, x, s, 0, stage_grid, copy, gu_copy, job_idx, hq_out);
-        } else {
-            if (stage_x) moe_exp8_launch_iq<TA, 4, true>(w, jobs, njobs, njobs_max, x, s, smem, stage_grid, copy, gu_copy, job_idx, hq_out);
-            else         moe_exp8_launch_iq<TA, 4, false>(w, jobs, njobs, njobs_max, x, s, 0, stage_grid, copy, gu_copy, job_idx, hq_out);
-        }
+        if (nt == 1) moe_exp8_launch_iq<TA, 1>(w, jobs, njobs, njobs_max, x, s, copy, gu_copy, hq_out);
+        else         moe_exp8_launch_iq<TA, 4>(w, jobs, njobs, njobs_max, x, s, copy, gu_copy, hq_out);
     } else {
         const dim3 grid(nxb, njobs_max);
-        if (nt == 1) {
-            if (stage_x) k_moe_gu_exp8<TA, 1, true, false><<<grid, 256, smem, s>>>(w, jobs, njobs, x, {}, {}, job_idx, hq_out);
-            else         k_moe_gu_exp8<TA, 1, false, false><<<grid, 256, 0, s>>>(w, jobs, njobs, x, {}, {}, job_idx, hq_out);
-        } else {
-            if (stage_x) k_moe_gu_exp8<TA, 4, true, false><<<grid, 256, smem, s>>>(w, jobs, njobs, x, {}, {}, job_idx, hq_out);
-            else         k_moe_gu_exp8<TA, 4, false, false><<<grid, 256, 0, s>>>(w, jobs, njobs, x, {}, {}, job_idx, hq_out);
-        }
+        if (nt == 1) k_moe_gu_exp8<TA, 1><<<grid, 256, 0, s>>>(w, jobs, njobs, x, {}, {}, hq_out);
+        else         k_moe_gu_exp8<TA, 4><<<grid, 256, 0, s>>>(w, jobs, njobs, x, {}, {}, hq_out);
     }
 }
 
 inline void moe_exp8_validate(uint32_t type, const MoeW& w, int njobs_max, int T,
-                              const CacheDownCopy* copy, const CacheGateUpCopy* gu_copy, const int* job_idx) {
+                              const CacheDownCopy* copy, const CacheGateUpCopy* gu_copy) {
     if (!moe_gu_can_exp8_type(type))
         throw std::runtime_error("moe_gate_up (exp8): unsupported weight type " + std::to_string(type));
     if (w.ncols != N || (w.nrows % 64) != 0 || (w.nrows / 2) / 32 > DN_MAXB)
@@ -736,8 +668,8 @@ inline void moe_exp8_validate(uint32_t type, const MoeW& w, int njobs_max, int T
                  !copy->pool || !copy->bytes || copy->bytes % 16 || copy->offset % 16 || copy->slot_bytes % 16 ||
                  copy->offset > copy->slot_bytes || copy->bytes > copy->slot_bytes - copy->offset))
         throw std::runtime_error("invalid EXP8 IQ down copy descriptor");
-    if (gu_copy && (!gu_copy->host || (!gu_copy->list && !gu_copy->miss_bits) || (!copy && !job_idx) ||
-                    (copy && gu_copy->list != copy->list) ||
+    if (gu_copy && (!gu_copy->host || (!gu_copy->list && !gu_copy->miss_bits) || !copy ||
+                    gu_copy->list != copy->list ||
                     gu_copy->layer < 0 || gu_copy->layer >= NL || !w.ep))
         throw std::runtime_error("invalid EXP8 IQ gate/up copy descriptor");
 }
@@ -745,19 +677,18 @@ inline void moe_exp8_validate(uint32_t type, const MoeW& w, int njobs_max, int T
 #if FNX_KPART == 99
 void moe_exp8_dispatch(uint32_t type, const MoeW& w, const Job* jobs, const int* njobs, int njobs_max,
                        const block_q8_1* x, cudaStream_t s, int T, const CacheDownCopy* copy = nullptr,
-                       const CacheGateUpCopy* gu_copy = nullptr, const int* job_idx = nullptr) {
-    moe_exp8_validate(type, w, njobs_max, T, copy, gu_copy, job_idx);
-    const int lds_mode = moe_lds_mode();
+                       const CacheGateUpCopy* gu_copy = nullptr) {
+    moe_exp8_validate(type, w, njobs_max, T, copy, gu_copy);
     switch (type) {
-        case T_IQ2_XXS: moe_exp8_launch_typed<T_IQ2_XXS>(w, jobs, njobs, njobs_max, x, s, T, lds_mode, copy, gu_copy, job_idx); break;
-        case T_IQ2_S:   moe_exp8_launch_typed<T_IQ2_S>(w, jobs, njobs, njobs_max, x, s, T, lds_mode, copy, gu_copy, job_idx); break;
-        case T_IQ3_XXS: moe_exp8_launch_typed<T_IQ3_XXS>(w, jobs, njobs, njobs_max, x, s, T, lds_mode, copy, gu_copy, job_idx); break;
-        case T_IQ3_S:   moe_exp8_launch_typed<T_IQ3_S>(w, jobs, njobs, njobs_max, x, s, T, lds_mode, copy, gu_copy, job_idx); break;
-        case T_IQ4_XS:  moe_exp8_launch_typed<T_IQ4_XS>(w, jobs, njobs, njobs_max, x, s, T, lds_mode, copy, gu_copy, job_idx); break;
-        case T_Q4_K:    moe_exp8_launch_typed<T_Q4_K>(w, jobs, njobs, njobs_max, x, s, T, lds_mode, copy, gu_copy, job_idx); break;
-        case T_Q5_K:    moe_exp8_launch_typed<T_Q5_K>(w, jobs, njobs, njobs_max, x, s, T, lds_mode, copy, gu_copy, job_idx); break;
-        case T_Q6_K:    moe_exp8_launch_typed<T_Q6_K>(w, jobs, njobs, njobs_max, x, s, T, lds_mode, copy, gu_copy, job_idx); break;
-        case T_Q8_0:    moe_exp8_launch_typed<T_Q8_0>(w, jobs, njobs, njobs_max, x, s, T, lds_mode, copy, gu_copy, job_idx); break;
+        case T_IQ2_XXS: moe_exp8_launch_typed<T_IQ2_XXS>(w, jobs, njobs, njobs_max, x, s, T, copy, gu_copy); break;
+        case T_IQ2_S:   moe_exp8_launch_typed<T_IQ2_S>(w, jobs, njobs, njobs_max, x, s, T, copy, gu_copy); break;
+        case T_IQ3_XXS: moe_exp8_launch_typed<T_IQ3_XXS>(w, jobs, njobs, njobs_max, x, s, T, copy, gu_copy); break;
+        case T_IQ3_S:   moe_exp8_launch_typed<T_IQ3_S>(w, jobs, njobs, njobs_max, x, s, T, copy, gu_copy); break;
+        case T_IQ4_XS:  moe_exp8_launch_typed<T_IQ4_XS>(w, jobs, njobs, njobs_max, x, s, T, copy, gu_copy); break;
+        case T_Q4_K:    moe_exp8_launch_typed<T_Q4_K>(w, jobs, njobs, njobs_max, x, s, T, copy, gu_copy); break;
+        case T_Q5_K:    moe_exp8_launch_typed<T_Q5_K>(w, jobs, njobs, njobs_max, x, s, T, copy, gu_copy); break;
+        case T_Q6_K:    moe_exp8_launch_typed<T_Q6_K>(w, jobs, njobs, njobs_max, x, s, T, copy, gu_copy); break;
+        case T_Q8_0:    moe_exp8_launch_typed<T_Q8_0>(w, jobs, njobs, njobs_max, x, s, T, copy, gu_copy); break;
         default: throw std::runtime_error("moe_gate_up (exp8): unhandled weight type");
     }
 }

@@ -43,7 +43,6 @@
 
 #include "../src/batch.hpp"
 #include "../src/engine.hpp"
-#include "../src/loop_adapter.hpp"
 #include "../src/env.hpp"
 #include "../src/session.hpp"
 #include "../src/tensor_convert.hpp"
@@ -70,13 +69,11 @@ void say(const std::string& line) {
 
 struct Args {
     std::string gguf, mtp_dir, draft_vocab;
-    std::string draft = "mtp", draft_model;   // --draft mtp|dflash2|dmtp (FNX_DRAFT), --draft-model PACK: DFlash2/DMTP pack (tools/dflash2_pack.py)
+    std::string draft = "mtp", draft_model;   // --draft mtp|dflash2 (FNX_DRAFT), --draft-model PACK: DFlash2's runtime pack (tools/dflash2_pack.py)
     bool draft_tap_block = false;             // --draft-tap output|block-input (core/tap_plan.hpp)
     int max_ctx = 262144, K = 6, lookup = 15, batch = 1;
     long cache_mib = 0;   // checkpoints and parked conversations in host memory (0: none)
     bool vision = false;  // GENI / BGENI: prompts with images (embeddings from sfnx-vision)
-    std::string loop_adapter;   // --loop-adapter PATH: Open-Channel v4 pure-recurrence safetensors
-    int loop_passes = 0;        // --loop-passes 1|2|3 (default 3 when --loop-adapter is given)
 };
 
 Args parse_args(int argc, char** argv) {
@@ -116,31 +113,17 @@ Args parse_args(int argc, char** argv) {
 #endif
         }
         else if (k == "--vision") a.vision = true;
-        else if (k == "--loop-adapter") a.loop_adapter = val();
-        else if (k == "--loop-passes") {
-            a.loop_passes = std::stoi(val());
-            if (a.loop_passes < 1) throw std::runtime_error("--loop-passes must be >= 1");
-        }
         else throw std::runtime_error("unknown argument " + k);
     }
     if (!serve) throw std::runtime_error("sfnx runs as --serve");
     if (const char* e = std::getenv("FNX_DRAFT"); e && e[0]) a.draft = e;
-    if (a.draft != "mtp" && a.draft != "dflash2" && a.draft != "dmtp") throw std::runtime_error("--draft takes mtp, dflash2, or dmtp");
+    if (a.draft != "mtp" && a.draft != "dflash2") throw std::runtime_error("--draft takes mtp or dflash2");
     if (a.draft == "dflash2") {
         if (a.gguf.empty() || a.draft_model.empty() || (a.draft_vocab.empty() && a.mtp_dir.empty()))
             throw std::runtime_error("--draft dflash2 needs --native, --draft-model PACK and --draft-vocab FILE (or --mtp DIR for DIR/draft_vocab.bin)");
         if (a.draft_vocab.empty()) a.draft_vocab = a.mtp_dir + "/draft_vocab.bin";
-    } else if (a.draft == "dmtp") {
-        if (a.gguf.empty() || a.mtp_dir.empty() || a.draft_model.empty())
-            throw std::runtime_error("--draft dmtp needs --native, --mtp DIR, and --draft-model PACK");
-        if (a.draft_vocab.empty()) a.draft_vocab = a.mtp_dir + "/draft_vocab.bin";
-        a.draft_tap_block = true;   // DMTP taps post_next_hc_mix (block-input, including final output_hc at layer 39)
     } else if (a.gguf.empty() || a.mtp_dir.empty()) throw std::runtime_error("--native and --mtp are required");
     if (a.batch < 1 || a.batch > MAX_SLOTS) throw std::runtime_error("--batch must be 1.." + std::to_string(MAX_SLOTS));
-    if (!a.loop_adapter.empty() && a.loop_passes != 1 && a.batch > 1)
-        throw std::runtime_error("--loop-adapter with passes > 1 requires --batch 1");
-    if (a.draft == "dmtp" && a.batch > 1)
-        throw std::runtime_error("--draft dmtp currently requires --batch 1");
     fnx::rope_scale();   // a bad scale stops here, not after the minute of loading (the context's limit needs the model)
     return a;
 }
@@ -1076,10 +1059,7 @@ void check_test_prompt() {
 // Engine::embed_token does) handed to the bridge, which puts them on the first card
 void load_dflash2(fnx::df2::Bridge& br, const fnx::Model& m, const Args& a) {
     std::vector<int32_t> vocab;
-    if (fnx::env_flag("FNX_DF2_FULL_VOCAB")) {
-        vocab.resize((size_t) m.vocab);
-        for (int32_t i = 0; i < (int32_t) m.vocab; ++i) vocab[(size_t) i] = i;
-    } else {
+    {
         std::FILE* f = std::fopen(a.draft_vocab.c_str(), "rb");
         if (!f) throw std::runtime_error("dflash2: cannot open the draft vocabulary " + a.draft_vocab);
         int32_t id;
@@ -1090,24 +1070,10 @@ void load_dflash2(fnx::df2::Bridge& br, const fnx::Model& m, const Args& a) {
             if (t < 0 || t >= m.vocab) throw std::runtime_error("dflash2: " + a.draft_vocab + " holds a token outside the vocabulary");
     }
     const fnx::Tensor* out = m.g.find("output.weight");
-    if (!out || (out->type != fnx::T_Q8_0 && out->type != fnx::T_Q6_K))
-        throw std::runtime_error("dflash2: output.weight must be Q8_0 or Q6_K");
-    const bool q4_head = fnx::env_int("FNX_DF2_HEAD_Q4", a.draft == "dmtp" ? 1 : 0) != 0;
-    const int head_type = q4_head ? (int) fnx::T_Q4_0 : (int) fnx::T_Q8_0;
-    const size_t rb = (size_t) (fnx::N / 32) * (q4_head ? 18 : 34);
+    if (!out || out->type != fnx::T_Q8_0) throw std::runtime_error("dflash2: output.weight is not Q8_0");
+    const size_t rb = out->row_bytes();
     std::vector<uint8_t> rows(vocab.size() * rb);
-    if (!q4_head && out->type == fnx::T_Q8_0) {
-        for (size_t i = 0; i < vocab.size(); ++i)
-            std::memcpy(rows.data() + i * rb, out->data + (size_t) vocab[i] * rb, rb);
-    } else {
-        const size_t src_rb = out->row_bytes();
-        std::vector<float> tmp((size_t) fnx::N);
-        for (size_t i = 0; i < vocab.size(); ++i) {
-            fnx::conv::dequantize(out->type, out->data + (size_t) vocab[i] * src_rb, (size_t) fnx::N, tmp.data());
-            if (q4_head) fnx::conv::quantize_q4_0(tmp.data(), (size_t) fnx::N, rows.data() + i * rb);
-            else fnx::conv::quantize_q8_0(tmp.data(), (size_t) fnx::N, rows.data() + i * rb);
-        }
-    }
+    for (size_t i = 0; i < vocab.size(); ++i) std::memcpy(rows.data() + i * rb, out->data + (size_t) vocab[i] * rb, rb);
     const fnx::Tensor* te = m.tok_embd;
     auto embed = [te, &m](int tok, float* o) {
         if (tok < 0 || tok >= m.vocab) throw std::runtime_error("dflash2: embedding of token " + std::to_string(tok));
@@ -1115,9 +1081,8 @@ void load_dflash2(fnx::df2::Bridge& br, const fnx::Model& m, const Args& a) {
         fnx::conv::dequantize(te->type, row, (size_t) fnx::N, o);
     };
     std::string err;
-    if (!br.load(a.draft_model, m.cards[0].dev, a.batch, vocab, rows.data(), rb, head_type, embed, err)) throw std::runtime_error(err);
-    std::fprintf(stderr, "sfnx: DFlash2 on card 0: %zu draft tokens (%s head), %d drafter(s), %.0f MiB of VRAM\n",
-                 vocab.size(), q4_head ? "Q4_0" : "Q8_0", br.lanes(), (double) br.vram_bytes() / 1048576.0);
+    if (!br.load(a.draft_model, m.cards[0].dev, a.batch, vocab, rows.data(), rb, 8, embed, err)) throw std::runtime_error(err);
+    std::fprintf(stderr, "sfnx: DFlash2 on card 0: %zu draft tokens, %d drafter(s), %.0f MiB of VRAM\n", vocab.size(), br.lanes(), (double) br.vram_bytes() / 1048576.0);
 }
 
 // the engine state after a failure part way is unknown: say why and _exit at once (the front end starts it again). No
@@ -1169,31 +1134,15 @@ int main(int argc, char** argv) {
     std::optional<fnx::Engine> e;
     try {
         m.emplace(a.gguf.c_str());
-        if (a.draft == "dflash2" || a.draft == "dmtp") {
+        if (a.draft == "dflash2") {
             df2.emplace();
             load_dflash2(*df2, *m, a);   // before the Engine: it sizes its K/V pool from what is left on the cards
-        }
-        if (a.draft == "mtp" || a.draft == "dmtp") {
+        } else {
             mtp.emplace(*m, a.mtp_dir, a.draft_vocab);
         }
-        std::optional<fnx::LoopAdapterHost> la;
-        int lp = 1, loop_extra_attn = 0;
-        if (!a.loop_adapter.empty()) {
-            la.emplace();
-            std::string lerr;
-            if (!la->load(a.loop_adapter, lerr)) throw std::runtime_error(lerr);
-            lp = a.loop_passes > 0 ? a.loop_passes : la->cfg.max_trained_passes;
-            if (lp > 1) {
-                int core_attn = 0;
-                for (int l = std::max(0, la->cfg.core_start); l < la->cfg.core_end && l < fnx::NL; ++l)
-                    if (fnx::is_attn(l)) ++core_attn;
-                loop_extra_attn = (lp - 1) * core_attn;
-            }
-        }
-        e.emplace(*m, a.max_ctx, a.batch, loop_extra_attn);
+        e.emplace(*m, a.max_ctx, a.batch);
         if (mtp) e->mtp_attach(*mtp);
         if (df2) e->df2_attach(*df2, a.draft_tap_block);
-        if (la) e->loop_attach(*la, lp);
     } catch (const std::exception& ex) {
         fail(ex);
     }
@@ -1216,8 +1165,7 @@ int main(int argc, char** argv) {
             std::fprintf(stderr, "sfnx: %d cards builds and passes the CPU checks but has not been validated on hardware "
                                  "(docs/verification.md, \"Other card counts\")\n", fnx::NCARD);
         say("INFO engine=sfnx version=0.2 spec=" + std::to_string(a.K) + " conversation_cache_mib=" + std::to_string(a.cache_mib) +
-            (a.batch > 1 ? " batch_slots=" + std::to_string(a.batch) + " slot_cache=1" : "") +
-            (e->loop_passes() > 1 ? " loop_passes=" + std::to_string(e->loop_passes()) : ""));
+            (a.batch > 1 ? " batch_slots=" + std::to_string(a.batch) + " slot_cache=1" : ""));
         say("READY " + std::to_string(a.max_ctx) + " stop");
         std::thread reader([&] { in.run(); });
         reader.detach();

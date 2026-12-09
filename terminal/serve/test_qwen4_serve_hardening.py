@@ -17,13 +17,7 @@ for p in (str(TERMINAL_DIR), str(SERVE_DIR)):
 from serve import server  # noqa: E402
 
 
-class LoopAndMtpOffTest(unittest.TestCase):
-    def test_loop_false_strips_stale_loop_flags(self) -> None:
-        args = ["--native", "m.gguf", "--loop-adapter", "/old/loop.safetensors", "--loop-passes", "2", "--loop-coda", "compact", "--loop-direct-t1", "--spec", "4"]
-        for key in ({"loop": False}, {"loop": "off"}, {"loop_adapter": False}, {"qwen4_loop": False}, {"qwen4_loop": "off"}):
-            out = server.loop_adapter_args(key, args)
-            self.assertEqual(out, ["--native", "m.gguf", "--spec", "4"])
-
+class MtpOffTest(unittest.TestCase):
     def test_qwen4_mtp_mode_off_strips_draft_flags(self) -> None:
         cfg = {
             "exe": "/nonexistent/strata",

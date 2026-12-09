@@ -54,24 +54,6 @@ bool q8s_fused_ab() {
     return enabled;
 }
 
-int moe_split_wl_mode() {
-    static const int mode = [] {
-        const long long v = env_int("FNX_MOE_SPLIT_WL", 0);
-        if (v < 0 || v > 3) throw std::runtime_error("FNX_MOE_SPLIT_WL: expected 0..3");
-        return (int) v;
-    }();
-    return mode;
-}
-
-int moe_split_wl_min_t() {
-    static const int min_t = [] {
-        const long long v = env_int("FNX_MOE_SPLIT_WL_MIN_T", 4);
-        if (v < 2 || v > MAXT) throw std::runtime_error("FNX_MOE_SPLIT_WL_MIN_T: expected 2.." + std::to_string(MAXT));
-        return (int) v;
-    }();
-    return min_t;
-}
-
 bool moe_exp8_env() {
     static const bool on = [] {
         const long long v = env_int("FNX_MOE_EXP8", 0);
@@ -80,20 +62,10 @@ bool moe_exp8_env() {
     }();
     return on;
 }
-
-int moe_lds_env() {
-    static const int mode = [] {
-        const long long v = env_int("FNX_MOE_LDS", 0);
-        if (v < 0 || v > 2) throw std::runtime_error("FNX_MOE_LDS: expected 0, 1, or 2");
-        if (v > 0 && !moe_exp8_env()) throw std::runtime_error("FNX_MOE_LDS requires FNX_MOE_EXP8=1");
-        return (int) v;
-    }();
-    return mode;
-}
 } // namespace
 
 
-Engine::Engine(Model& m, int max_ctx, int lanes, int loop_extra_attn) : m_(m), max_ctx_(max_ctx) {
+Engine::Engine(Model& m, int max_ctx, int lanes) : m_(m), max_ctx_(max_ctx) {
     struct Construction {
         std::vector<CardBuf*>& cards;
         size_t mark;
@@ -153,7 +125,6 @@ Engine::Engine(Model& m, int max_ctx, int lanes, int loop_extra_attn) : m_(m), m
     const long long fused_dn = env_int("FNX_STATIC_CACHE_FUSED_DN", 0);
     const bool iq_reuse_16 = env_int("FNX_IQ_REUSE", 0) == 1 && env_int("FNX_IQ_GROUP", 32) == 16;
     const bool exp8_on = moe_exp8_env();
-    (void) moe_lds_env();
     if (fused_dn < 0 || fused_dn > 256 || (fused_dn && (!static_slots || (!iq_reuse_16 && !exp8_on))))
         throw std::runtime_error("FNX_STATIC_CACHE_FUSED_DN: 0..256 blocks, needs static cache and IQ reuse group 16 or FNX_MOE_EXP8=1");
     const long long fused_gu = env_int("FNX_STATIC_CACHE_FUSED_GU", 0);
@@ -184,10 +155,6 @@ Engine::Engine(Model& m, int max_ctx, int lanes, int loop_extra_attn) : m_(m), m
 #endif
     }
     hc1_rows();   // FNX_HC1 checked now, not at the first hc read (inside a graph capture)
-    const long long moe_hoist = env_int("FNX_MOE_HOIST", 0);
-    if (moe_hoist != 0 && moe_hoist != 1) throw std::runtime_error("FNX_MOE_HOIST: expected 0 or 1");
-    (void) moe_split_wl_mode();
-    (void) moe_split_wl_min_t();
     const int extra_pages = (std::max(lanes, 1) - 1) * lane_block_pages();
     // the paged K/V pool: pages for the whole context (one more for the block a position past the last one needs)
     // and the extra lanes' blocks. Int8 rows: the context's pages as many as fit in their f16 bytes (the smallest ratio
@@ -198,7 +165,7 @@ Engine::Engine(Model& m, int max_ctx, int lanes, int loop_extra_attn) : m_(m), m
     if (context_only && m.arena)
         throw std::runtime_error("FNX_KV_CONTEXT_ONLY requires a plain K/V pool");
     int ctx_pages = max_ctx / KVP_POS + 2;
-    if (kv_q8() && !context_only && loop_extra_attn <= 0) {
+    if (kv_q8() && !context_only) {
         double ratio = 1e9;
         for (int cc = 0; cc < NCARD; ++cc) ratio = std::min(ratio, (double) kvp_page(cc, false) / kvp_page(cc, true));
         ctx_pages = (int) (ctx_pages * ratio);
@@ -227,8 +194,7 @@ Engine::Engine(Model& m, int max_ctx, int lanes, int loop_extra_attn) : m_(m), m
                 const size_t arena_c = pf_arena_unallocated(m.cards[c].ec, m.arena);
                 free_min = std::min(free_min, pf_free_after_arena(fr, arena_c));
                 arena_max = std::max(arena_max, arena_c);
-                const size_t card_kv = (size_t) n_pages * kvp_page(c) * sizeof(uint16_t) +
-                                       (loop_extra_attn > 0 ? (size_t) n_pages * (size_t) loop_extra_attn * kvp_slot(c) * sizeof(uint16_t) : 0);
+                const size_t card_kv = (size_t) n_pages * kvp_page(c) * sizeof(uint16_t);
                 kv_max = std::max(kv_max, card_kv);
             }
             const size_t margin = kv_max + (PF_MARGIN_MIB << 20);
@@ -353,9 +319,6 @@ Engine::Engine(Model& m, int max_ctx, int lanes, int loop_extra_attn) : m_(m), m
         b->njobs = dalloc<int>(2);
         b->jobs_gu = dalloc<Job>(P + 1);
         b->jobs_dn = dalloc<Job>(P + 1);
-        b->jobs_wl1 = dalloc<int>(P);
-        b->jobs_wlm = dalloc<int>(P / 2);
-        b->njobs_wl = dalloc<int>(2);
         if (env_flag("FNX_MOE_STAGE")) {
             if (env_flag("FNX_MOE_STAGE_COLD_ONLY")) {
                 if (env_int("FNX_STATIC_EXPERTS", 0) != 1 || m.resident.size() != NL)
@@ -521,18 +484,6 @@ Engine::Engine(Model& m, int max_ctx, int lanes, int loop_extra_attn) : m_(m), m
         const long long reserve_mib = env_int("FNX_ARENA_RESERVE_MIB", 512);
         if (reserve_mib < 0) throw std::runtime_error("FNX_ARENA_RESERVE_MIB: want MiB >= 0, got " + std::to_string(reserve_mib));
         const size_t base_reserve = (size_t) reserve_mib << 20;
-        auto loop_reserve_for = [&](int c) -> size_t {
-            if (loop_extra_attn <= 0) return 0;
-            const size_t side_kv = (size_t) ctx_pages * (size_t) loop_extra_attn * kvp_slot(c) * sizeof(uint16_t);
-            size_t pf_loop = 0;
-            if (!env_flag("FNX_PF_LOOP_DECODE")) {
-                const int max_k = pf_c_ >= 2048 ? 1 : 2;
-                const size_t slice = (size_t) std::min(pf_c_, 256);
-                pf_loop = (size_t) max_k * 2 * (size_t) pf_c_ * D * sizeof(float) +
-                          slice * (3 * (size_t) D + 256) * sizeof(float);
-            }
-            return side_kv + pf_loop + (128u << 20);   // side KV pool + native loop prefill buffers + loop GDN states/snapshots + adapter weights
-        };
         // a card with less free VRAM than the slots, the reserve and the smallest own pool (two cards, another process
         // on it, a leak): the coldest experts that many slots' worth go to RAM, placed again, and the engine goes on.
         // Too few slots left for a window is still an error (Model::place_experts says so)
@@ -546,8 +497,7 @@ Engine::Engine(Model& m, int max_ctx, int lanes, int loop_extra_attn) : m_(m), m
                 size_t fr = 0, tot = 0;
                 ck(cudaMemGetInfo(&fr, &tot), "cudaMemGetInfo");
                 const size_t sb = ec.slot_bytes[ec.arena_pool],
-                             reserve = base_reserve + loop_reserve_for(c),
-                             need = (size_t) ec.n[ec.arena_pool] * sb + reserve + (size_t) (extra_pages + 1) * kvp_page(c) * sizeof(uint16_t) +
+                             need = (size_t) ec.n[ec.arena_pool] * sb + base_reserve + (size_t) (extra_pages + 1) * kvp_page(c) * sizeof(uint16_t) +
                                     2 * pf_stage_bytes(c);
                 if (fr < need) {   // 256 MiB more than short, so the next engine's few MiB of drift place nothing again
                     more = std::max(more, (int) ((need - fr + (256u << 20) + sb - 1) / sb));
@@ -571,7 +521,7 @@ Engine::Engine(Model& m, int max_ctx, int lanes, int loop_extra_attn) : m_(m), m
             size_t fr = 0, tot = 0;
             ck(cudaMemGetInfo(&fr, &tot), "cudaMemGetInfo");
             const size_t slots = (size_t) ec.n[ec.arena_pool] * ec.slot_bytes[ec.arena_pool], page = kvp_page(c) * sizeof(uint16_t);
-            const size_t reserve = base_reserve + loop_reserve_for(c);
+            const size_t reserve = base_reserve;
             const int fit = fr > slots + reserve ? (int) ((fr - slots - reserve) / page) : 0;
             if (fit <= extra_pages)
                 throw std::runtime_error("FNX_ARENA: card " + std::to_string(c) + " has " + std::to_string(fr >> 20) + " MiB free: the arena's " +
@@ -1034,7 +984,6 @@ std::vector<int> Engine::graph_key(const std::vector<int>& lanes) const {
     std::vector<int> k(lanes);
     for (int l : lanes) k.push_back(cb_[0]->lanes[(size_t) l].mrope != nullptr);
     k.push_back(cache_live());
-    k.push_back(loop_passes_);
     return k;
 }
 
@@ -1058,8 +1007,6 @@ int Engine::add_lane() {
     attn_head_check_runtime(2, batch_drafts() != BatchDrafts::off);
     if (gdn_replay_ || cb_[0]->static_cache.n_slots)
         throw std::runtime_error("add_lane: GDN replay and static expert caching require one lane");
-    if (loop_passes_ > 1)
-        throw std::runtime_error("add_lane: loop adapter with passes > 1 requires one lane (--batch 1)");
     if (!pending_.empty() || !rows_pending_.lanes.empty()) throw std::runtime_error("add_lane: a window is not committed");
     const size_t ring_bytes = (size_t) qsa_ring_rows() * 128 * sizeof(uint16_t);
     auto page_bytes = [](int c) { return kvp_page(c) * sizeof(uint16_t); };
@@ -1200,21 +1147,10 @@ std::vector<std::pair<char*, size_t>> state_pieces(CardBuf& b, const CardW& w, b
     }
     v.emplace_back((char*) b.ple_hist, (size_t) 9 * D * sizeof(float));
     if (mtp) v.emplace_back((char*) b.mtp_qsa_ring, ring_bytes);
-    for (size_t es = 0; es < b.loop_S.size(); ++es) {
-        if (b.loop_qsa_ring[es]) {
-            v.emplace_back((char*) b.loop_qsa_ring[es], ring_bytes);
-        } else if (b.loop_S[es]) {
-            v.emplace_back((char*) b.loop_S[es], (size_t) w.nv() * HS * HS * sizeof(float));
-            v.emplace_back((char*) (b.loop_chist[es] + (size_t) hist_half * 3 * w.conv_ch()), (size_t) 3 * w.conv_ch() * sizeof(float));
-        }
-    }
     // the pages holding positions 0 .. pos (every layer's K/V rows and pooled keys, the draft layer's too)
     if (kv) {
         for (int i = 0; i <= pos / KVP_POS && i < (int) pages.size(); ++i)
             v.emplace_back((char*) (b.pool + (size_t) pages[(size_t) i] * b.pg.page), b.pg.page * sizeof(uint16_t));
-        if (b.loop_pool && b.loop_pg.page > 0)
-            for (int i = 0; i <= pos / KVP_POS && i < (int) pages.size(); ++i)
-                v.emplace_back((char*) (b.loop_pool + (size_t) pages[(size_t) i] * b.loop_pg.page), b.loop_pg.page * sizeof(uint16_t));
     }
     return v;
 }
@@ -1277,8 +1213,7 @@ void Engine::attention(int T, CardBuf& b, const CardW& w, const LayerW& L, uint1
 // the FFN half: the hc read with the attention half's write folded in, the shared expert (in the router's and the
 // routed gate|up's launches on Q4_K layers, else on the second stream beside the router), the routing and the routed
 // experts, the weighted sum across the cards into b.bo_f
-void Engine::ffn_half(int T, int call, CardBuf& b, const CardW& w, const LayerW& L, float* R, const int* ctl, int lyr, bool prof,
-                      bool allow_fuse_ring) {
+void Engine::ffn_half(int T, int call, CardBuf& b, const CardW& w, const LayerW& L, float* R, const int* ctl, int lyr, bool prof) {
     const int P = T * TOPK, ffs = w.ff1 - w.ff0;
     hc_read(R, b.bo_a, b.inj_a, L.hc_norm[1], L.hc_down[1], L.hc_up[1], L.hc_inj[1], m_.eps, b.mixed, b.inj_f, b.hcs, b.ring.err, T, b.st, b.xq);
     if (prof) vp_stamp(12);
@@ -1316,13 +1251,8 @@ void Engine::ffn_half(int T, int call, CardBuf& b, const CardW& w, const LayerW&
     // the slots as they were, so with it the plan runs after, in moe_cache)
     const bool live = (static_live || cache_live()) && lyr >= 0 && lyr < NL;
     const bool plan_in_router = live && !b.probe_cnt;
-    const int split_wl_mode = moe_split_wl_mode();
-    const bool use_wl = split_wl_mode != 0 && T >= moe_split_wl_min_t();
-    const bool split_dn = use_wl && ((split_wl_mode & 1) != 0);
-    const bool split_gu = use_wl && ((split_wl_mode & 2) != 0);
     router_route(L.router, b.mixed, b.logits, T, b.topi, b.topw, b.jobs_gu, b.jobs_dn, b.njobs, b.st, plan_in_router ? &ec : nullptr,
-                 lyr, b.cache_list, (sh_in || sh_in_down) ? &L.sh_gu.s : nullptr, 2 * ffs, b.xq, b.sh_gu, L.router_bf16, b.ring.err,
-                 use_wl ? b.jobs_wl1 : nullptr, use_wl ? b.jobs_wlm : nullptr, use_wl ? b.njobs_wl : nullptr);
+                 lyr, b.cache_list, (sh_in || sh_in_down) ? &L.sh_gu.s : nullptr, 2 * ffs, b.xq, b.sh_gu, L.router_bf16, b.ring.err);
     if (const int l = lyr; l >= 0 && l < NL) {
         if (b.route_cnt) route_count(b.topi, P, b.route_cnt + (size_t) l * NEXP, b.st);
         if (b.route_trace) fnx::route_trace(b.topi, P, l, b.route_trace, b.route_trace_len, b.route_trace_cap, b.st);
@@ -1357,52 +1287,28 @@ void Engine::ffn_half(int T, int call, CardBuf& b, const CardW& w, const LayerW&
         copy = {ec.host_dn, ec.slot_of, b.cache_list, ec.pool[p], ec.slot_bytes[p], ec.dn_off[p],
                 L.down_e_stride, ec.s0[p], fused_dn_blocks};
     }
-    if (split_gu) {
-        if (sh_in) {
-            moe_gate_up(gu, L.gu_e_stride, b.jobs_gu, b.njobs_wl, P, b.xq, b.gu, b.st,
-                        nullptr, 0, nullptr, nullptr, nullptr, nullptr, b.jobs_wl1, 1, exp8);
-            moe_gate_up(gu, L.gu_e_stride, b.jobs_gu, b.njobs_wl + 1, P / 2, b.xq, b.gu, b.st,
-                        &L.sh_down.s, ffs, b.sh_gu, b.part + (size_t) P * N, nullptr, nullptr, b.jobs_wlm, T, exp8);
-        } else {
-            moe_gate_up(gu, L.gu_e_stride, b.jobs_gu, b.njobs_wl, P, b.xq, b.gu, b.st,
-                        nullptr, 0, nullptr, nullptr, fused_dn ? &copy : nullptr, fused_gu ? &gu_copy : nullptr, b.jobs_wl1, 1, exp8);
-            moe_gate_up(gu, L.gu_e_stride, b.jobs_gu, b.njobs_wl + 1, P / 2, b.xq, b.gu, b.st,
-                        nullptr, 0, nullptr, nullptr, nullptr, fused_gu ? &gu_copy : nullptr, b.jobs_wlm, T, exp8);
-        }
-    } else if (sh_in) {
+    if (sh_in) {
         moe_gate_up(gu, L.gu_e_stride, b.jobs_gu, b.njobs, P, b.xq, b.gu, b.st, &L.sh_down.s, ffs, b.sh_gu, b.part + (size_t) P * N,
-                    nullptr, nullptr, nullptr, 0, exp8);
+                    nullptr, nullptr, exp8);
     } else {
         moe_gate_up(gu, L.gu_e_stride, b.jobs_gu, b.njobs, P, b.xq, b.gu, b.st, nullptr, 0, nullptr, nullptr,
-                    fused_dn ? &copy : nullptr, fused_gu ? &gu_copy : nullptr, nullptr, 0, exp8);
+                    fused_dn ? &copy : nullptr, fused_gu ? &gu_copy : nullptr, exp8);
     }
     if (prof) vp_stamp(14);
     const DW down = stage_moe(down_source, L.down_e_stride, b.jobs_dn, b.njobs, P, stage, b.moe_stage_ep, b.st, hot);
-    bool did_ring = false;
-    if (allow_fuse_ring && sh_in_down && exp8 && !split_dn &&
-        moe_down_ring_can(b.ring, down, ffs, T, &L.sh_down.s, ffs, true)) {
-        moe_down_ring_sum(down, L.down_e_stride, b.jobs_dn, b.njobs, T, L.sh_down.s, ffs, b.sh_gu,
-                          b.topw, b.logits, b.bo_f, b.ring, (const unsigned*) (ctl + 1), call, b.st);
-        did_ring = true;
-    } else if (sh_in_down) {
-        moe_down(down, L.down_e_stride, b.jobs_dn, b.njobs, P, b.gu, b.part, b.st, &L.sh_down.s, ffs, b.sh_gu, b.sh_hq, b.part + (size_t) P * N,
-                 split_dn ? b.jobs_wl1 : nullptr, split_dn ? b.jobs_wlm : nullptr, split_dn ? b.njobs_wl : nullptr, exp8);
-    } else if (split_dn) {
-        moe_down(down, L.down_e_stride, b.jobs_dn, b.njobs, P, b.gu, b.part, b.st,
-                 nullptr, 0, nullptr, nullptr, nullptr, b.jobs_wl1, b.jobs_wlm, b.njobs_wl, exp8);
+    if (sh_in_down) {
+        moe_down(down, L.down_e_stride, b.jobs_dn, b.njobs, P, b.gu, b.part, b.st, &L.sh_down.s, ffs, b.sh_gu, b.sh_hq, b.part + (size_t) P * N, exp8);
     } else {
         moe_down(down, L.down_e_stride, b.jobs_dn, b.njobs, P, b.gu, b.part, b.st,
-                 nullptr, 0, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, exp8);
+                 nullptr, 0, nullptr, nullptr, nullptr, exp8);
     }
     if (!sh_in && !sh_in_down) ck(cudaStreamWaitEvent(b.st, b.join, 0), "join wait");
     if (prof) vp_stamp(15);
-    if (!did_ring) {
-        RingMoe m;
-        m.part = b.part;
-        m.topw = b.topw;
-        m.logits = b.logits;
-        ring_sum(b.ring, b.bo_f, T, (const unsigned*) (ctl + 1), call, b.st, m);
-    }
+    RingMoe m;
+    m.part = b.part;
+    m.topw = b.topw;
+    m.logits = b.logits;
+    ring_sum(b.ring, b.bo_f, T, (const unsigned*) (ctl + 1), call, b.st, m);
     if (prof) vp_stamp(16);
 }
 
@@ -1420,12 +1326,12 @@ void Engine::enqueue(int T, bool dumps, bool greedy, bool compute_head) {
     auto dd = [&](const std::string& name, int layer, const float* p, int n) {
         if (dumps) dump_dev(name, layer, p, T, n);
     };
-    auto run_layer = [&](int l, int pass, bool pending) {
+    for (int l = 0; l < NL; ++l) {
         // ---- attention half
         each([&](int c, CardBuf& b, const CardW& w) {
             const LayerW& L = w.L[l];
             const bool p0 = prof && c == 0;
-            bool apply = pending;
+            bool apply = l > 0;
             if (l == PLE_LAYER) {
                 hc_write(b.R, b.bo_f, b.inj_f, T, b.st);
                 apply = false;
@@ -1438,7 +1344,7 @@ void Engine::enqueue(int T, bool dumps, bool greedy, bool compute_head) {
             }
             hc_read(b.R, apply ? b.bo_f : nullptr, b.inj_f, L.hc_norm[0], L.hc_down[0], L.hc_up[0], L.hc_inj[0], eps, b.mixed,
                     b.inj_a, b.hcs, b.ring.err, T, b.st, b.xq);
-            if (c == 0 && (loop_passes_ <= 1 || l < loop_core_start_ || l >= loop_core_end_ || pass == loop_passes_ - 1)) df2_tap_block(l, T);
+            if (c == 0) df2_tap_block(l, T);
             if (p0) vp_stamp(1);
             bool did_ring = false;
             if (!is_attn(l)) {
@@ -1457,14 +1363,8 @@ void Engine::enqueue(int T, bool dumps, bool greedy, bool compute_head) {
                     ck(cudaStreamWaitEvent(b.st, b.join, 0), "join wait");
                 }
                 if (p0) vp_stamp(2);
-                const int es = pass > 0 ? (pass - 1) * (loop_core_end_ - loop_core_start_) + (l - loop_core_start_) : -1;
-                float* st_S = es >= 0 ? b.loop_S[(size_t) es] : b.S[l];
-                float* st_chist = es >= 0 ? b.loop_chist[(size_t) es] : b.chist[l];
-                float* st_snap = es >= 0 ? b.loop_snap[(size_t) es] : b.snap[l];
-                float* st_hsnap = es >= 0 ? b.loop_hsnap[(size_t) es] : b.hsnap[l];
-                float* st_upd = es >= 0 ? b.loop_gdn_updates[(size_t) es] : b.gdn_updates[l];
-                gdn_core(b.qkvz, b.ab, st_chist, L.conv, L.dt_bias, L.ssm_a, L.ssm_norm, st_S, b.xq, b.ctl, b.gdn_scratch, st_snap,
-                         st_hsnap, w.nk, nv, w.vmap, T, eps, b.st, nullptr, st_upd);
+                gdn_core(b.qkvz, b.ab, b.chist[l], L.conv, L.dt_bias, L.ssm_a, L.ssm_norm, b.S[l], b.xq, b.ctl, b.gdn_scratch, b.snap[l],
+                         b.hsnap[l], w.nk, nv, w.vmap, T, eps, b.st, nullptr, b.gdn_updates[l]);
                 if (p0) vp_stamp(3);
                 if (!dumps && q8s_gemv_ring_can(b.ring, L.ssm_out.s, L.ssm_out.n_out, L.ssm_out.n_in, T)) {
                     q8s_gemv_ring_sum(L.ssm_out.s, L.ssm_out.n_out, L.ssm_out.n_in, b.xq, b.bo_a, b.ring, T, (const unsigned*) (b.ctl + 1), call, b.st);
@@ -1475,15 +1375,7 @@ void Engine::enqueue(int T, bool dumps, bool greedy, bool compute_head) {
                 if (p0) vp_stamp(4);
             } else {
                 const bool fr = !dumps && q8s_gemv_ring_can(b.ring, L.wo.s, L.wo.n_out, L.wo.n_in, T);
-                const int es = pass > 0 ? (pass - 1) * (loop_core_end_ - loop_core_start_) + (l - loop_core_start_) : -1;
-                const int att_tag = 128 + (es >= 0 ? (NL + es) : l);
-                attention(T, b, w, L,
-                          es >= 0 ? b.loop_kc[(size_t) es] : b.kc[l],
-                          es >= 0 ? b.loop_vc[(size_t) es] : b.vc[l],
-                          b.ctl,
-                          es >= 0 ? b.loop_qsa_ring[(size_t) es] : b.qsa_ring[l],
-                          es >= 0 ? b.loop_qsa_pooled[(size_t) es] : b.qsa_pooled[l],
-                          att_tag, false, p0, fr, call, es >= 0 ? &b.loop_pg : nullptr);
+                attention(T, b, w, L, b.kc[l], b.vc[l], b.ctl, b.qsa_ring[l], b.qsa_pooled[l], 128 + l, false, p0, fr, call);
                 did_ring = fr;
             }
             if (!did_ring) ring_sum(b.ring, b.bo_a, T, (const unsigned*) (b.ctl + 1), call, b.st);
@@ -1493,71 +1385,26 @@ void Engine::enqueue(int T, bool dumps, bool greedy, bool compute_head) {
         dd("hc_mixed", l, cb_[0]->mixed, N);
         dd("mixer_out", l, cb_[0]->bo_a, N);
         // ---- FFN half
-        each([&](int c, CardBuf& b, const CardW& w) { ffn_half(T, call, b, w, w.L[l], b.R, b.ctl, l, prof && c == 0, !dumps); });
-        if (loop_passes_ <= 1 || l < loop_core_start_ || l >= loop_core_end_ || pass == loop_passes_ - 1) df2_tap_window(l, T);
+        each([&](int c, CardBuf& b, const CardW& w) { ffn_half(T, call, b, w, w.L[l], b.R, b.ctl, l, prof && c == 0); });
+        df2_tap_window(l, T);
         ++call;
         dd("ffn_mixed", l, cb_[0]->mixed, N);
         dd("ffn_out", l, cb_[0]->bo_f, N);
         dd("R_pending", l, cb_[0]->R, D);
         dd("inj_ffn", l, cb_[0]->inj_f, HC);
-        };
-    if (loop_passes_ <= 1) {
-        for (int l = 0; l < NL; ++l) run_layer(l, 0, l > 0);
-    } else {
-        for (int l = 0; l < loop_core_start_; ++l) run_layer(l, 0, l > 0);
-        // Flush prelude HcPending into R and save anchor for all extra passes
-        each([&](int, CardBuf& b, const CardW&) {
-            hc_write(b.R, b.bo_f, b.inj_f, T, b.st);
-            ck(cudaMemcpyAsync(b.loop_anchor, b.R, (size_t) T * D * sizeof(float), cudaMemcpyDeviceToDevice, b.st), "loop anchor");
-        });
-        for (int p = 0; p < loop_passes_; ++p) {
-            if (p > 0) {
-                each([&](int, CardBuf& b, const CardW&) {
-                    b.loop_dev.launch_entry(b.loop_anchor, b.loop_mprev, b.R, p, T, b.loop_sc, b.st);
-                });
-            }
-            bool pend = false;
-            for (int l = loop_core_start_; l < loop_core_end_; ++l) {
-                if (p > 0) {
-                    const int mi = cb_[0]->loop_dev.cfg.mixer_slot(l);
-                    if (mi >= 0) {
-                        each([&](int, CardBuf& b, const CardW&) {
-                            b.loop_dev.launch_mixer(b.R, b.loop_mprev, b.R, p, mi, T, b.loop_sc, b.st,
-                                                    pend ? b.bo_f : nullptr, pend ? b.inj_f : nullptr);
-                        });
-                        pend = false;
-                    }
-                }
-                run_layer(l, p, pend);
-                pend = true;
-            }
-            if (p + 1 < loop_passes_) {
-                each([&](int, CardBuf& b, const CardW&) {
-                    hc_write(b.R, b.bo_f, b.inj_f, T, b.st);
-                    ck(cudaMemcpyAsync(b.loop_mprev, b.R, (size_t) T * D * sizeof(float), cudaMemcpyDeviceToDevice, b.st), "loop mprev");
-                });
-            }
-        }
-        for (int l = loop_core_end_; l < NL; ++l) run_layer(l, 0, true);
     }
     // ---- head: the final mixer (no injection) with the last write folded in, then this card's vocabulary
     if (compute_head) {
         each([&](int c, CardBuf& b, const CardW& w) {
             hc_read(b.R, b.bo_f, b.inj_f, w.head_norm, w.head_down, w.head_up, nullptr, eps, b.mixed, b.inj_a, b.hcs, b.ring.err, T, b.st, b.xq);
-            if (c == 0) df2_tap_block(NL, T);
             dense(w.out, b.xq, b.head_logits, b, T);
             if (prof && c == 0) vp_stamp(17);
             if (greedy) argmax(b.head_logits, w.v1 - w.v0, T, w.v0, b.best_v, b.best_i, b.am_keys, b.ring.err, b.st);
         });
         dd("result_norm", -1, cb_[0]->mixed, N);
     } else {
-        each([&](int c, CardBuf& b, const CardW& w) {
-            if (c == 0 && df2_ && df2_tap_block_ && (size_t) NL < df2_slot_.size() && df2_slot_[(size_t) NL] >= 0) {
-                hc_read(b.R, b.bo_f, b.inj_f, w.head_norm, w.head_down, w.head_up, nullptr, eps, b.mixed, b.inj_a, b.hcs, b.ring.err, T, b.st, b.xq);
-                df2_tap_block(NL, T);
-            } else {
-                hc_write(b.R, b.bo_f, b.inj_f, T, b.st);
-            }
+        each([&](int, CardBuf& b, const CardW&) {
+            hc_write(b.R, b.bo_f, b.inj_f, T, b.st);
         });
     }
 }
@@ -1632,9 +1479,8 @@ void Engine::enqueue_batch(const std::vector<int>& lanes) {
         each([&](int, CardBuf& b, const CardW& w) { ffn_half(T, call, b, w, w.L[l], b.R, b.ctl, l); });
         ++call;
     }
-    each([&](int c, CardBuf& b, const CardW& w) {
+    each([&](int, CardBuf& b, const CardW& w) {
         hc_read(b.R, b.bo_f, b.inj_f, w.head_norm, w.head_down, w.head_up, nullptr, eps, b.mixed, b.inj_a, b.hcs, b.ring.err, T, b.st, b.xq);
-        if (c == 0) df2_tap_block(NL, T);
         dense(w.out, b.xq, b.head_logits, b, T);
         argmax(b.head_logits, w.v1 - w.v0, T, w.v0, b.best_v, b.best_i, b.am_keys, b.ring.err, b.st);
     });
@@ -1720,9 +1566,8 @@ void Engine::enqueue_rows(const std::vector<int>& lanes, const std::vector<int>&
         df2_tap_window(l, T);
         ++call;
     }
-    each([&](int c, CardBuf& b, const CardW& w) {
+    each([&](int, CardBuf& b, const CardW& w) {
         hc_read(b.R, b.bo_f, b.inj_f, w.head_norm, w.head_down, w.head_up, nullptr, eps, b.mixed, b.inj_a, b.hcs, b.ring.err, T, b.st, b.xq);
-        if (c == 0) df2_tap_block(NL, T);
         dense(w.out, b.xq, b.head_logits, b, T);
         argmax(b.head_logits, w.v1 - w.v0, T, w.v0, b.best_v, b.best_i, b.am_keys, b.ring.err, b.st);
     });
@@ -1754,22 +1599,16 @@ void Engine::df2_attach(df2::Bridge& br, bool tap_block_input) {
     if (br.tap_layers().size() != (size_t) df2::kTaps) throw std::runtime_error("df2_attach: the pack taps " + std::to_string(br.tap_layers().size()) + " layers, the engine expects " + std::to_string(df2::kTaps));
     df2_tap_block_ = tap_block_input;
     const auto style = tap_block_input ? strata::core::tap_plan::Style::BlockInput : strata::core::tap_plan::Style::Output;
-    df2_slot_.assign((size_t) NL + 1, -1);
+    df2_slot_.assign((size_t) NL, -1);
     for (size_t i = 0; i < br.tap_layers().size(); ++i) {
         const int r = br.tap_layers()[i];
-        const bool last_block_ok = tap_block_input && (r == NL - 1);
-        if (!last_block_ok && !strata::core::tap_plan::requested_ok(r, NL))
+        if (!strata::core::tap_plan::requested_ok(r, NL))
             throw std::runtime_error("df2_attach: tapped layer " + std::to_string(r) + " is outside the model");
         const int l = strata::core::tap_plan::layer_of(r, style);
         df2_slot_[(size_t) l] = (int) i;
     }
     ck(cudaSetDevice(cb_[0]->dev), "set");
     df2_tapw_ = dalloc<float>((size_t) MAXT * df2::kTaps * df2::kNEmbd);
-    cudaEvent_t ev = nullptr;
-    ck(cudaEventCreateWithFlags(&ev, cudaEventDisableTiming), "df2 tap event");
-    df2_tap_ev_ = ev;
-    df2_tap_ev_pending_ = false;
-    df2_tap_ev_lane_ = -1;
     df2_lane_.assign((size_t) br.lanes(), Df2Lane{});
     df2_ = &br;
 }
@@ -1815,7 +1654,6 @@ void Engine::mtp_attach(const Mtp& mtp) {
         b.mtp_hn = dalloc<float>((size_t) MAXT * D);
         b.mtp_h2 = dalloc<float>((size_t) MAXT * D);
         b.mtp_R = dalloc<float>((size_t) MAXT * D);
-        if (c == 0) { b.df2_hmtp = dalloc<float>(N); ck(cudaMemset(b.df2_hmtp, 0, (size_t) N * sizeof(float)), "df2_hmtp init"); }
         b.mtp_kc = b.pool + (size_t) (KVP_SLOTS - 1) * kvp_slot(c);   // the draft layer: the pool's last slot
         b.mtp_vc = b.mtp_kc + kvp_rows_halves(c, kv_q8());
         b.lanes[0].mtp_ring = dalloc<uint16_t>((size_t) qsa_ring_rows() * 128);   // lanes after 0 carry theirs in their blocks
@@ -1923,15 +1761,13 @@ void Engine::mtp_enqueue(int T, bool head, bool candidates, bool skip_pen, bool 
     for (int c = 0; c < NCARD; ++c) {
         CardBuf& b = *cb_[c];
         ck(cudaSetDevice(b.dev), "set");
-        ffn_half(T, 1, b, m_.cards[c], mtp_->cards[c].L, b.mtp_R, b.mtp_ctl, -1, false, true);
+        ffn_half(T, 1, b, m_.cards[c], mtp_->cards[c].L, b.mtp_R, b.mtp_ctl, -1, false);
     }
     for (int c = 0; c < NCARD; ++c) {
         CardBuf& b = *cb_[c];
         const MtpCard& mc = mtp_->cards[c];
         ck(cudaSetDevice(b.dev), "set");
         hc_read(b.mtp_R, b.bo_f, b.inj_f, mc.mix_norm, mc.mix_down, mc.mix_up, nullptr, eps, b.mixed, b.inj_a, b.hcs, b.ring.err, T, b.st, b.xq);
-        if (c == 0 && b.df2_hmtp)
-            ck(cudaMemcpyAsync(b.df2_hmtp, b.mixed + (size_t) (T - 1) * N, (size_t) N * sizeof(float), cudaMemcpyDeviceToDevice, b.st), "df2_hmtp save");
         if (mtp_last_head() && T > 1) {
             // draft_rows consumes only the final row. Keep its original output
             // slot for penalties, argmax, sampled candidates and host readback.
@@ -2049,127 +1885,5 @@ void Engine::mtp_enqueue_lanes(const std::vector<DraftReq>& reqs, int T) {
     }
 }
 
-
-void Engine::loop_attach(const LoopAdapterHost& la, int passes) {
-    if (passes < 1) throw std::runtime_error("loop_attach: passes must be >= 1");
-    if (la.cfg.core_start < 0 || la.cfg.core_end > NL || la.cfg.core_start >= la.cfg.core_end)
-        throw std::runtime_error("loop_attach: core range out of bounds for model NL");
-    if (la.cfg.hc != HC || la.cfg.hidden != N)
-        throw std::runtime_error("loop_attach: adapter hc/hidden mismatch with compiled split geometry");
-    loop_core_start_ = la.cfg.core_start;
-    loop_core_end_ = la.cfg.core_end;
-    if (passes == 1) {
-        loop_passes_ = 1;
-        return;
-    }
-    if (pos_ > 0 || !pending_.empty() || !rows_pending_.lanes.empty() || h_.commit_jobs)
-        throw std::runtime_error("loop_attach: must be called before any inference or commit");
-    if (df2_)
-        throw std::runtime_error("loop_attach: loop adapter with passes > 1 is not supported with --draft dflash2");
-    if (lanes_.size() > 1)
-        throw std::runtime_error("loop_attach: loop adapter with passes > 1 requires one lane (--batch 1)");
-    const int extra = passes - 1;
-    const int clen = loop_core_end_ - loop_core_start_;
-    const int max_ring_call = 2 * (NL + extra * clen) - 1;
-    const int max_att_tag = 128 + NL + extra * clen - 1;
-    if (max_ring_call >= RING_CALLS || max_att_tag >= RING_CALLS)
-        throw std::runtime_error("loop_attach: passes=" + std::to_string(passes) + " exceeds RING_CALLS (" + std::to_string(RING_CALLS) + ")");
-    if (passes > la.loaded_extra_passes + 1)
-        std::fprintf(stderr, "fnx: loop_attach: warning: passes=%d exceeds adapter's %d trained passes; extra passes reuse pass %d gates\n",
-                     passes, la.loaded_extra_passes + 1, la.loaded_extra_passes);
-    const int total_slots = extra * clen;
-    int core_attn = 0, core_rec = 0;
-    for (int l = loop_core_start_; l < loop_core_end_; ++l) {
-        if (is_attn(l)) ++core_attn;
-        else ++core_rec;
-    }
-    for (int c = 0; c < NCARD; ++c) {
-        CardBuf& b = *cb_[c];
-        const CardW& w = m_.cards[c];
-        ck(cudaSetDevice(b.dev), "loop set");
-        std::string err;
-        if (!b.loop_dev.upload(la, b.dev, err)) throw std::runtime_error(err);
-        b.loop_dev.alloc_scratch(b.loop_sc, MAXT);
-        own([&b] { b.loop_dev.free_scratch(b.loop_sc); b.loop_dev.destroy(); });
-
-        b.loop_anchor = dalloc<float>((size_t) MAXT * D);
-        b.loop_mprev = dalloc<float>((size_t) MAXT * D);
-
-        b.loop_S.assign((size_t) total_slots, nullptr);
-        b.loop_chist.assign((size_t) total_slots, nullptr);
-        b.loop_snap.assign((size_t) total_slots, nullptr);
-        b.loop_hsnap.assign((size_t) total_slots, nullptr);
-        b.loop_gdn_updates.assign((size_t) total_slots, nullptr);
-        b.loop_kc.assign((size_t) total_slots, nullptr);
-        b.loop_vc.assign((size_t) total_slots, nullptr);
-        b.loop_qsa_ring.assign((size_t) total_slots, nullptr);
-        b.loop_qsa_pooled.assign((size_t) total_slots, nullptr);
-
-        // Dedicated side KV pool sharing b.pt (zero impact on T=1 KVP_SLOTS or FNX_ARENA)
-        const int extra_attn_slots = extra * core_attn;
-        const size_t kv_halves = kvp_rows_halves(c, kv_q8());
-        b.loop_pg = b.pg;
-        b.loop_pg.page = (size_t) extra_attn_slots * kvp_slot(c);
-        {
-            const size_t pool_bytes = (size_t) b.n_pages * b.loop_pg.page * sizeof(uint16_t);
-            size_t pf_loop_bytes = 0;
-            if (!env_flag("FNX_PF_LOOP_DECODE")) {
-                const int max_k = pf_c_ >= 2048 ? 1 : 2;
-                const size_t slice = (size_t) std::min(pf_c_, 256);
-                pf_loop_bytes = (size_t) max_k * 2 * (size_t) pf_c_ * D * sizeof(float) +
-                                slice * (3 * (size_t) D + (size_t) la.cfg.rank + (size_t) (la.cfg.hc * 2)) * sizeof(float);
-            }
-            const size_t need_bytes = pool_bytes + pf_loop_bytes;
-            size_t fr = 0, tot = 0;
-            if (cudaMemGetInfo(&fr, &tot) == cudaSuccess && need_bytes > fr)
-                throw std::runtime_error("loop_attach: card " + std::to_string(c) + " needs " +
-                                         std::to_string(need_bytes >> 20) + " MiB for loop side KV pool (" +
-                                         std::to_string(pool_bytes >> 20) + " MiB) + native loop prefill (" +
-                                         std::to_string(pf_loop_bytes >> 20) + " MiB) at passes=" + std::to_string(passes) +
-                                         ", but only " + std::to_string(fr >> 20) +
-                                         " MiB free (reduce --max-context, set FNX_PF_ROWS=1024, or use --loop-passes 2)");
-        }
-        b.loop_pool = dalloc<uint16_t>((size_t) b.n_pages * b.loop_pg.page);
-
-        const size_t snap_floats = (size_t) (gdn_replay_ ? 1 : MAXT - 1) * w.nv() * HS * HS;
-        const size_t update_floats = gdn_replay_ ? (size_t) (MAXT - 2) * w.nv() * GDN_REPLAY_STRIDE : 0;
-        const int extra_rec_slots = extra * core_rec;
-        float* extra_snap_block = extra_rec_slots > 0 ? dalloc<float>((snap_floats + update_floats) * (size_t) extra_rec_slots) : nullptr;
-
-        std::vector<GdnReplayJob> rjobs;
-        int aslot = 0, rslot = 0;
-        for (int p = 1; p < passes; ++p) {
-            for (int l = loop_core_start_; l < loop_core_end_; ++l) {
-                const size_t es = (size_t) ((p - 1) * clen + (l - loop_core_start_));
-                if (is_attn(l)) {
-                    b.loop_kc[es] = b.loop_pool + (size_t) aslot * kvp_slot(c);
-                    b.loop_vc[es] = b.loop_kc[es] + kv_halves;
-                    b.loop_qsa_pooled[es] = b.loop_kc[es] + 2 * kv_halves;
-                    b.loop_qsa_ring[es] = dalloc<uint16_t>((size_t) qsa_ring_rows() * 128);
-                    ++aslot;
-                } else {
-                    b.loop_S[es] = dalloc<float>((size_t) w.nv() * HS * HS);
-                    b.loop_chist[es] = dalloc<float>((size_t) 2 * 3 * w.conv_ch());
-                    b.loop_snap[es] = extra_snap_block + snap_floats * (size_t) rslot;
-                    if (gdn_replay_) {
-                        b.loop_gdn_updates[es] = extra_snap_block + snap_floats * (size_t) extra_rec_slots + update_floats * (size_t) rslot;
-                        rjobs.push_back({b.loop_S[es], b.loop_snap[es], b.loop_gdn_updates[es]});
-                    }
-                    b.loop_hsnap[es] = dalloc<float>((size_t) MAXT * 3 * w.conv_ch());
-                    ++rslot;
-                }
-            }
-        }
-        if (gdn_replay_ && !rjobs.empty()) {
-            b.loop_gdn_replay_layers = (int) rjobs.size();
-            b.loop_gdn_replay_jobs = dalloc<GdnReplayJob>(rjobs.size());
-            ck(cudaMemcpy(b.loop_gdn_replay_jobs, rjobs.data(), rjobs.size() * sizeof(GdnReplayJob), cudaMemcpyHostToDevice), "loop GDN replay jobs");
-        }
-        ck(cudaDeviceSynchronize(), "loop attach sync");
-    }
-    loop_passes_ = passes;
-    std::fprintf(stderr, "fnx: loop adapter attached (passes=%d, core=%d..%d, rank=%d, delta_rms_match=%d)\n",
-                 passes, loop_core_start_, loop_core_end_, la.cfg.rank, la.cfg.delta_rms_match ? 1 : 0);
-}
 
 }  // namespace fnx

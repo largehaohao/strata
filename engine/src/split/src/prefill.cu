@@ -21,7 +21,6 @@
 #if FNX_HIP
 #include "hip/rccl.h"
 #include "wmma_gemm.h"
-#include "dense_i8_wmma.cuh"
 #endif
 
 #include <cublas_v2.h>
@@ -421,12 +420,6 @@ struct Engine::Pf {
     size_t staged = 0, in_place = 0;  // the pass's expert bytes copied in, and left in RAM
     cudaStream_t cs = nullptr;
     cudaEvent_t ev_ready[2], ev_done[2];   // stage[k] filled; its layer's experts done with
-    // Native looped prefill (loop_passes_ > 1)
-    static constexpr int PF_LOOP_SLICE = 256;
-    float* loop_anchor[Engine::PF_PASS] = {};
-    float* loop_mprev[Engine::PF_PASS] = {};
-    int loop_chunks = 0;
-    LoopAdapterDev::Scratch loop_sc;
 };
 
 #include "hc_row_split_dispatch.cuh"
@@ -469,9 +462,6 @@ void pf_gemm(Engine::Pf& p, const __half* W, int rows, int cols, const __half* X
 void pf_dense_xh(Engine::Pf& p, const Q8S& w, int rows, int cols, int C, float* out, int ldo, cudaStream_t s) {
     if (!w.q) throw std::runtime_error("prefill: a dense matrix without the split Q8_0 layout");
     if (cols % 32 != 0 || (size_t) cols > PF_WH) throw std::runtime_error("prefill: a dense matrix's rows don't fit the f16 staging");
-#if FNX_HIP
-    if (pf_dense_i8_wmma(p.xh, p.wh, PF_WH * sizeof(__half), w.q, w.d, rows, cols, C, out, ldo, s)) return;
-#endif
     // in slices of rows that fit the staging buffer (each slice: its rows of out)
     const int slice = (int) std::min<size_t>(rows, PF_WH / cols / 128 * 128);   // whole 128-row tiles
     for (int r0 = 0; r0 < rows; r0 += slice) {
@@ -494,13 +484,8 @@ void pf_dense_head_xh(Engine::Pf& p, const Q8S& w, int rows, int full_rows, int 
         pf_dense_xh(p, w, rows, cols, C, out, rows, s);
         return;
     }
-#if FNX_HIP
-    const bool dense_i8_done = pf_dense_i8_wmma(p.xh, p.wh, PF_WH * sizeof(__half), w.q, w.d, rows, cols, C, out + first, full_rows, s);
-#else
-    constexpr bool dense_i8_done = false;
-#endif
     const int slice = (int) std::min<size_t>(full_rows, PF_WH / cols / 128 * 128);
-    for (int r0 = 0; !dense_i8_done && r0 < full_rows; r0 += slice) {
+    for (int r0 = 0; r0 < full_rows; r0 += slice) {
         const int nr = std::min(slice, full_rows - r0);
         const int lo = std::max(first, r0), hi = std::min(first + rows, r0 + nr);
         if (hi <= lo) continue;
@@ -668,8 +653,6 @@ void pf_hc_read(Engine::Pf& p, float* R, const float* bo, const float* inj_prev,
         if (!fused_down && hcdown_q8 && p.native_gemm && !p.f16acc && C >= 64 && C <= 4096)
             fused_down = strata_pf_hcdown_q8_f16_nk(reinterpret_cast<const uint16_t*>(p.xh),
                 w_down.q, w_down.d, p.lo32, C, LR, D, s);
-        if (!fused_down)
-            fused_down = pf_dense_i8_wmma(p.xh, p.wh, PF_WH * sizeof(__half), w_down.q, w_down.d, LR, D, C, p.lo32, LR, s);
 #endif
         if (!fused_down) {
             k_q8s_f16<<<grid_for((size_t) LR * D), 256, 0, s>>>(w_down.q, w_down.d, (size_t) LR * D, p.wh);
@@ -689,7 +672,6 @@ void pf_hc_read(Engine::Pf& p, float* R, const float* bo, const float* inj_prev,
             R, w_norm, p.rs, mixed, reinterpret_cast<uint16_t*>(p.xh), C, D, LR, s);
     if (!mixed_up && p.q8_k320) fused_up = strata_pf_q8_k320_f16(reinterpret_cast<const uint16_t*>(p.lo16),
         w_up.q, w_up.d, p.up32, C, D, LR, D, s);
-    if (!mixed_up && !fused_up) fused_up = pf_dense_i8_wmma(p.lo16, p.wh, PF_WH * sizeof(__half), w_up.q, w_up.d, D, LR, C, p.up32, D, s);
 #endif
     if (!mixed_up && !fused_up) k_q8s_f16<<<grid_for((size_t) D * LR), 256, 0, s>>>(w_up.q, w_up.d, (size_t) D * LR, p.wh);
 #if FNX_HIP
@@ -1524,7 +1506,7 @@ void Engine::prefill_stages() {
         if (p.static_stage) {
             const CardW& w = m_.cards[c];
             p.staged = p.in_place = 0;
-            for (int l = 0; l < NL; ++l) {
+            for (int l = 0; l < NL - 1; ++l) {
                 const LayerW& layer = w.L[l];
                 if (!layer.gu_e.ep || !layer.down_e.ep)
                     throw std::runtime_error("static prefill staging: missing immutable pointer tables");
@@ -1540,11 +1522,12 @@ void Engine::prefill_stages() {
                 std::copy(plan.gu.begin(), plan.gu.end(), p.ep_hgu + (size_t) l * NEXP);
                 std::copy(plan.down.begin(), plan.down.end(), p.ep_hdn + (size_t) l * NEXP);
                 p.copies[l] = std::move(plan.copies);
-                if (l < NL - 1) {
-                    p.staged += plan.staged;
-                    p.in_place += plan.in_place;
-                }
+                p.staged += plan.staged;
+                p.in_place += plan.in_place;
             }
+            // The last layer's FFN is not evaluated during prefill.
+            std::fill(p.ep_hgu + (size_t) (NL - 1) * NEXP, p.ep_hgu + (size_t) NL * NEXP, nullptr);
+            std::fill(p.ep_hdn + (size_t) (NL - 1) * NEXP, p.ep_hdn + (size_t) NL * NEXP, nullptr);
             ckc(cudaMemcpy(p.ep_gu, p.ep_hgu, (size_t) NL * NEXP * sizeof(char*), cudaMemcpyHostToDevice), "static GU tables");
             ckc(cudaMemcpy(p.ep_dn, p.ep_hdn, (size_t) NL * NEXP * sizeof(char*), cudaMemcpyHostToDevice), "static down tables");
             std::fprintf(stderr, "fnx: card %d: static prefill stages %zu MiB x %d, %zu MiB %s per pass, %zu MiB read in place\n",
@@ -1604,10 +1587,6 @@ void Engine::prefill_draft(int C, int set) {
 void Engine::prefill(const std::vector<int>& tokens, int after) {
     if (!pending_.empty() || !rows_pending_.lanes.empty()) throw std::runtime_error("prefill: a window is not committed");
     if (mtp_ && after < 0) throw std::runtime_error("prefill: the draft layer needs the token after the last row");
-    if (loop_passes_ > 1 && env_flag("FNX_PF_LOOP_DECODE")) {
-        prefill_via_decode(tokens, after);
-        return;
-    }
     static const int max_decode_rows = [] {
         const long long n = env_int("FNX_PF_DECODE_MAX_ROWS", 0);
         if (n < 0) throw std::runtime_error("FNX_PF_DECODE_MAX_ROWS: expected >= 0");
@@ -1631,35 +1610,6 @@ void Engine::prefill(const std::vector<int>& tokens, int after) {
     for (const Pf* p : pf_) {
         borrow_K = std::min(borrow_K,p->borrow_pass);
         same_base = same_base && p->pass == base_K;
-    }
-    if (loop_passes_ > 1) {
-        const int max_k = pf_c_ >= 2048 ? 1 : 2;
-        K = std::min(K, max_k);
-        base_K = K;
-        borrow_K = K;
-        for (int c = 0; c < NCARD; ++c) {
-            Pf* p = pf_[c];
-            if (p->loop_chunks >= K) continue;
-            CardBuf& b = *cb_[c];
-            ckc(cudaSetDevice(p->dev), "loop prefill set");
-            const size_t prev_bytes = pf_card_bytes;
-            pf_card_bytes = p->alloc_bytes;
-            for (int k = p->loop_chunks; k < K; ++k) {
-                p->loop_anchor[k] = palloc<float>((size_t) pf_c_ * D);
-                p->loop_mprev[k] = palloc<float>((size_t) pf_c_ * D);
-            }
-            if (!p->loop_sc.cat) {
-                const int slice = std::min(pf_c_, Pf::PF_LOOP_SLICE);
-                p->loop_sc.max_rows = slice;
-                p->loop_sc.cat = palloc<float>((size_t) slice * (2 * D));
-                p->loop_sc.tmp = palloc<float>((size_t) slice * b.loop_dev.cfg.rank);
-                p->loop_sc.delta = palloc<float>((size_t) slice * D);
-                p->loop_sc.stats = palloc<float>((size_t) slice * (b.loop_dev.cfg.hc * 2));
-            }
-            p->loop_chunks = K;
-            p->alloc_bytes = pf_card_bytes;
-            pf_card_bytes = prev_bytes;
-        }
     }
     bool borrowed = false;
     bool pass_in_flight = false;
@@ -2026,7 +1976,6 @@ void Engine::prefill_pass(const std::vector<PfChunk>& chunks, bool staging, bool
     int C = 0, ng = 0, set = 0;
     // FNX_PF_HCSPLIT: this pass's hyper-connection reads are split between the cards (every chunk of the pass long enough to be worth it)
     bool hs = pf_[0]->hcs;
-    if (loop_passes_ > 1) hs = false;
     static const int hs_full = (int) env_int("FNX_PF_HCSPLIT_FULL", 0);   // 1: every card reads all rows in one call; 2: all rows in two halves (the split's GEMM shapes)
       // debugging: every card reads all the rows (the swap still runs): the answers must equal the unsplit path's
     // fewer than hcs_min chunks in the pass (default 3): the swap and the sum have nothing to hide behind, and the split read is slower than the plain one (6.4K prompt: 1.8 -> 2.3 s)
@@ -2034,12 +1983,6 @@ void Engine::prefill_pass(const std::vector<PfChunk>& chunks, bool staging, bool
     if ((int) chunks.size() < hcs_min) hs = false;
     for (const PfChunk& ck : chunks)
         if ((int) ck.tokens.size() < 512 || (pf_[0]->hcs_mode == 1 && (!pf_[0]->down_lt || (int) ck.tokens.size() != 4096))) hs = false;
-#if FNX_DF2
-    const bool df2_need_final_tap = df2_ && df2_tap_block_ && (size_t) NL < df2_slot_.size() &&
-                                    df2_slot_[(size_t) NL] >= 0 && (pos_ + rows > df2_seg_end_ - df2::kRing);
-#else
-    const bool df2_need_final_tap = false;
-#endif
     auto use = [&](int j) {
         C = (int) chunks[(size_t) j].tokens.size(), ng = (C + MAXT - 1) / MAXT, set = chunks[(size_t) j].set;
         for (Pf* p : pf_) {
@@ -2051,7 +1994,7 @@ void Engine::prefill_pass(const std::vector<PfChunk>& chunks, bool staging, bool
         if (p.cache_check || (staging && p.direct_gu)) pass_in_flight = true;
         if (p.cache_check) ckc(cudaMemsetAsync(p.cache_check,0,3*sizeof(unsigned long long),b.st),"cache check reset");
         if (staging && p.direct_gu) {
-            const int count = (df2_need_final_tap ? NL : NL - 1) * NEXP;
+            const int count = (NL - 1) * NEXP;
             const auto& ec = b.static_cache;
             k_static_prefill_tables<<<(count + 255) / 256, 256, 0, b.st>>>(ec.slot_of, ec.ep_gu, ec.ep_dn,
                 p.ep_gu, p.ep_dn, p.direct_gu, p.direct_dn, count);
@@ -2148,7 +2091,7 @@ void Engine::prefill_pass(const std::vector<PfChunk>& chunks, bool staging, bool
         p.att_pend = -1;
         pf_attn_finish(p, c, rows, j & 1, b.st);
         pf_dense(p, w.L[l].wo.s, N, w.nq * HD, p.att, rows, p.boak[j], N, b.st);
-        if (l < NL - 1 || mtp_ || df2_need_final_tap) ring_async(c, b, p, p.boak[j], nullptr, j, p.ev_ra[j], rows, hs && l >= PLE_LAYER);   // the last layer's sum: unused
+        if (l < NL - 1 || mtp_) ring_async(c, b, p, p.boak[j], nullptr, j, p.ev_ra[j], rows, hs && l >= PLE_LAYER);   // the last layer's sum: unused
     };
     // FNX_PF_HCSPLIT: layer l's attention half (half 0) or FFN half (1) reads its hyper-connection on this card's rows of chunk j (use(j) done) and starts the
     // swap of the resulting `mixed` rows; the half's heavy part waits for the swap (ev_ag). The sum that feeds a split read is a reduce-scatter only (ring_async's
@@ -2216,8 +2159,6 @@ void Engine::prefill_pass(const std::vector<PfChunk>& chunks, bool staging, bool
 #if FNX_HIP
         if (p.q8_k320 && strata_pf_q8_k320_f16(reinterpret_cast<const uint16_t*>(p.shh),
                 L.sh_down.s.q, L.sh_down.s.d, p.part + (size_t) P * N, C, N, ffs, N, s)) return;
-        if (pf_dense_i8_wmma(p.shh, p.wh, PF_WH * sizeof(__half),
-                L.sh_down.s.q, L.sh_down.s.d, N, ffs, C, p.part + (size_t) P * N, N, s)) return;
 #endif
         k_q8s_f16<<<grid_for((size_t) N * ffs), 256, 0, s>>>(L.sh_down.s.q, L.sh_down.s.d, (size_t) N * ffs, p.wh);
         pf_gemm(p, p.wh, N, ffs, p.shh, C, p.part + (size_t) P * N, N, s);
@@ -2244,45 +2185,14 @@ void Engine::prefill_pass(const std::vector<PfChunk>& chunks, bool staging, bool
             moe_down_mma(down, L.down_e_stride, p.jobs_dn, p.njobs, jobs, p.h16, p.part, b.st);
         }
     };
-    struct PfStep {
-        int l = 0, pass = 0;
-        bool pending = false;
-        bool flush_anchor_after = false;
-        bool entry_before = false;
-        int mixer_before = -1;
-        bool flush_mprev_after = false;
-        bool is_final_layer_pass = true;
-    };
-    std::vector<PfStep> sched;
-    if (loop_passes_ <= 1) {
-        sched.reserve(NL);
-        for (int l = 0; l < NL; ++l) sched.push_back({l, 0, l > 0, false, false, -1, false, true});
-    } else {
-        const int cs = loop_core_start_, ce = loop_core_end_;
-        sched.reserve((size_t) NL + (size_t) (loop_passes_ - 1) * (ce - cs));
-        for (int l = 0; l < cs; ++l)
-            sched.push_back({l, 0, l > 0, l == cs - 1, false, -1, false, true});
-        for (int p = 0; p < loop_passes_; ++p) {
-            for (int l = cs; l < ce; ++l) {
-                const int mi = p > 0 ? cb_[0]->loop_dev.cfg.mixer_slot(l) : -1;
-                const bool pend = (l > cs) && (mi < 0);
-                sched.push_back({l, p, pend, false, p > 0 && l == cs, mi, l == ce - 1 && p + 1 < loop_passes_, p == loop_passes_ - 1});
-            }
-        }
-        for (int l = ce; l < NL; ++l)
-            sched.push_back({l, 0, true, false, false, -1, false, true});
-    }
-    for (size_t si = 0; si < sched.size(); ++si) {
-        const PfStep& st = sched[si];
-        const int l = st.l;
-        const int es = st.pass > 0 ? (st.pass - 1) * (loop_core_end_ - loop_core_start_) + (l - loop_core_start_) : -1;
-        const bool next_stage = staging && !pf_[0]->selective_stage && si + 1 < sched.size() && sched[si + 1].l < (df2_need_final_tap ? NL : NL - 1);
-        if (next_stage && (sched[si + 1].l & 1) != (l & 1)) stage_in(sched[si + 1].l);   // the last layer runs no experts
+    for (int l = 0; l < NL; ++l) {
+        const bool next_stage = staging && !pf_[0]->selective_stage && l + 1 < NL - 1;
+        if (next_stage) stage_in(l + 1);   // the last layer runs no experts
 #if FNX_DF2
         // DFlash2: layer l - 1's completed output (its FFN half's sum folded into R as the next read would) is the tap of the rows of the last kRing positions of
         // this read. Before this layer's reads fold the sum into R; in the split read (HCSPLIT) a card holds the sums of its own rows only and taps those
-        if (df2_ && !df2_tap_block_ && si > 0 && sched[si - 1].is_final_layer_pass && df2_slot_[(size_t) sched[si - 1].l] >= 0) {
-            const int prev_l = sched[si - 1].l;
+        if (df2_ && !df2_tap_block_ && l > 0 && df2_slot_[(size_t) l - 1] >= 0) {
+            const int prev_l = l - 1;
             const int slot = df2_slot_[(size_t) prev_l];
             for (int j2 = 0; j2 < nk; ++j2) {
                 use(j2);
@@ -2304,31 +2214,10 @@ void Engine::prefill_pass(const std::vector<PfChunk>& chunks, bool staging, bool
             }
         }
 #endif
-        if (st.entry_before) {
-            for (int j = 0; j < nk; ++j) {
-                use(j);
-                each([&](int, CardBuf& b, const CardW&, Pf& p) {
-                    b.loop_dev.launch_entry(p.loop_anchor[j], p.loop_mprev[j], p.R, st.pass, C, p.loop_sc, b.st,
-                                            p.blas, reinterpret_cast<float*>(p.wh), PF_WH / 2);
-                });
-            }
-        }
-        if (st.mixer_before >= 0) {
-            const bool fold_pend = l > loop_core_start_;
-            for (int j = 0; j < nk; ++j) {
-                use(j);
-                each([&](int, CardBuf& b, const CardW&, Pf& p) {
-                    if (fold_pend && p.overlap) ckc(cudaStreamWaitEvent(b.st, p.ev_rf[j], 0), "ffn sum");
-                    b.loop_dev.launch_mixer(p.R, p.loop_mprev[j], p.R, st.pass, st.mixer_before, C, p.loop_sc, b.st,
-                                            fold_pend ? p.bo_f : nullptr, fold_pend ? p.inj_f : nullptr,
-                                            p.blas, reinterpret_cast<float*>(p.wh), PF_WH / 2);
-                });
-            }
-        }
         for (int j = 0; j < nk; ++j) {
             use(j);
             // ---- attention half: the last layer's FFN sum (pending in bo_f) first
-            const bool pending = st.pending;
+            const bool pending = l > 0;
             const bool sa = hs && l > PLE_LAYER;   // this half's read is split (the PLE layer's own attention half is not: it writes every row of R)
             if (sa && j == 0)
                 for (int j2 = 0; j2 < nk; ++j2) use(j2), hc_phase(l, 0, j2);
@@ -2356,7 +2245,7 @@ void Engine::prefill_pass(const std::vector<PfChunk>& chunks, bool staging, bool
                     pf_hc_read(p, p.R, apply ? p.bo_f : nullptr, p.inj_f, L.hc_norm[0], L.hc_down[0], L.hc_up[0], L.hc_inj[0], eps, p.mixed,
                                p.inj_a, C, s);
 #if FNX_DF2
-                if (df2_ && df2_tap_block_ && st.is_final_layer_pass && c == 0 && df2_slot_[(size_t) l] >= 0) {
+                if (df2_ && df2_tap_block_ && c == 0 && df2_slot_[(size_t) l] >= 0) {
                     const int lo = std::max(0, df2_seg_end_ - df2::kRing - pos0[(size_t) j]);
                     if (lo < C) df2_prompt_tap_rows(df2_slot_[(size_t) l], pos0[(size_t) j] + lo, lo, C - lo, b, p.mixed);
                 }
@@ -2365,18 +2254,11 @@ void Engine::prefill_pass(const std::vector<PfChunk>& chunks, bool staging, bool
                     const int nv = w.nv(), ch = w.conv_ch(), rs_qkvz = ch + nv * HS;
                     pf_dense_xh(p, L.qkvz.s, rs_qkvz, N, C, p.qkvz, rs_qkvz, s);   // xh: the hc read's f16 of mixed
                     pf_sgemm(p, L.ab, 2 * nv, N, p.mixed, C, p.ab, 2 * nv);
-                    float* st_S = es >= 0 ? b.loop_S[(size_t) es] : b.S[l];
-                    float* st_chist = es >= 0 ? b.loop_chist[(size_t) es] : b.chist[l];
-                    gdn_prompt(p.qkvz, p.ab, st_chist, L.conv, L.dt_bias, L.ssm_a, L.ssm_norm, st_S, p.ctl, ng, w.nk, nv, w.vmap, C, eps,
+                    gdn_prompt(p.qkvz, p.ab, b.chist[l], L.conv, L.dt_bias, L.ssm_a, L.ssm_norm, b.S[l], p.ctl, ng, w.nk, nv, w.vmap, C, eps,
                                p.gdn_xc, p.gdn_sq, p.y32, p.gdn_ch, s);
                     pf_dense(p, L.ssm_out.s, N, nv * HS, p.y32, C, p.bo_a, N, s);
                 } else {
                     finish_att(c, b, w, p, l);   // the previous chunk's, before qg is this chunk's
-                    uint16_t* const kc = es >= 0 ? b.loop_kc[(size_t) es] : b.kc[l];
-                    uint16_t* const vc = es >= 0 ? b.loop_vc[(size_t) es] : b.vc[l];
-                    uint16_t* const qsa_ring = es >= 0 ? b.loop_qsa_ring[(size_t) es] : b.qsa_ring[l];
-                    uint16_t* const qsa_pooled = es >= 0 ? b.loop_qsa_pooled[(size_t) es] : b.qsa_pooled[l];
-                    const KvPages& pg = es >= 0 ? b.loop_pg : b.pg;
                     // mixed to f16 again (finish_att's wo used xh), then k and v from that
                     if (attn_head_split()) {
                         // With local heads there is no pending merge; HC already produced xh.
@@ -2389,53 +2271,53 @@ void Engine::prefill_pass(const std::vector<PfChunk>& chunks, bool staging, bool
                         pf_dense_xh(p, L.wv.s, L.wv.n_out, N, C, p.v, L.wv.n_out, s);
                     }
                     attn_prep(p.qg, p.k, L.q_norm, L.k_norm, attn_projected_q_heads(), attn_projected_kv_heads(), p.ctl, C, eps, rope_of(b.mrope), s);
-                    kv_append(p.k, p.v, kc, vc, pg, b.att_ring.card, C, p.ctl, s);
+                    kv_append(p.k, p.v, b.kc[l], b.vc[l], b.pg, b.att_ring.card, C, p.ctl, s);
                     // the indexer: bf16 projections as f32 (llama.cpp's choice past 8 rows on a V100)
                     if (j == 0) {
                         k_bf16_f32<<<grid_for((size_t) 512 * N), 256, 0, s>>>(L.idx_wq, (size_t) 512 * N, p.widx);
                         k_bf16_f32<<<grid_for((size_t) 128 * N), 256, 0, s>>>(L.idx_wk, (size_t) 128 * N, p.widx + (size_t) 512 * N);
                     }
                     pf_sgemm(p, p.widx, qsa_rows(), N, p.mixed, C, p.yidx, qsa_rows());
-                    qsa_index(p.yidx, L.idx_qn, L.idx_kn, qsa_ring, qsa_pooled, pg, p.qidx, p.ctl, C, eps, rope_of(b.mrope), s);
+                    qsa_index(p.yidx, L.idx_qn, L.idx_kn, b.qsa_ring[l], b.qsa_pooled[l], b.pg, p.qidx, p.ctl, C, eps, rope_of(b.mrope), s);
                     // groups of rows (each with the position and tag of its first MAXT group) for QSA's block selection:
                     // qsa_pf_rows (FNX_PF_QSA_ROWS), or attn_rows() when the decode attention takes the groups too
                     const int AR = p.attn_dec ? attn_rows() : p.qsa_pf_rows;
                     for (int g = 0; g * AR < C; ++g) {
                         const int r0 = g * AR, Tg = std::min(AR, C - r0);
                         const int* gctl = p.ctl + 2 + 2 * (r0 / MAXT);
-                        if (!qsa_query_split(p.qidx + (size_t) r0 * 512, qsa_pooled, pg, p.scores,
+                        if (!qsa_query_split(p.qidx + (size_t) r0 * 512, b.qsa_pooled[l], b.pg, p.scores,
                                              p.cells + (size_t) r0 * qsa_maxsel(), p.ncells + r0, max_ctx_ / 4,
                                              gctl, Tg, b.att_ring.card, s, C, pos0[(size_t) j] + r0))
-                            qsa_select(p.qidx + (size_t) r0 * 512, qsa_pooled, pg, p.scores, p.cells + (size_t) r0 * qsa_maxsel(),
+                            qsa_select(p.qidx + (size_t) r0 * 512, b.qsa_pooled[l], b.pg, p.scores, p.cells + (size_t) r0 * qsa_maxsel(),
                                        p.ncells + r0, max_ctx_ / 4, gctl, Tg, b.att_ring.card, s, C);
                         if (!p.attn_dec) continue;
-                        attn(p.qg + (size_t) r0 * attn_projected_q_heads() * 2 * HD, kc, vc, pg, p.att + (size_t) r0 * w.nq * HD, b.att_ring,
-                             (const unsigned*) (gctl + 1), 128 + 2 * (es >= 0 ? (NL / 4 + es / 4) : (l / 4)) + (p.att_decode_seq++ & 1u), gctl, Tg, b.att_part, s, p.cells + (size_t) r0 * qsa_maxsel(),
+                        attn(p.qg + (size_t) r0 * attn_projected_q_heads() * 2 * HD, b.kc[l], b.vc[l], b.pg, p.att + (size_t) r0 * w.nq * HD, b.att_ring,
+                             (const unsigned*) (gctl + 1), 128 + 2 * (l / 4) + (p.att_decode_seq++ & 1u), gctl, Tg, b.att_part, s, p.cells + (size_t) r0 * qsa_maxsel(),
                              p.ncells + r0, C);
                     }
                     if (!p.attn_dec && p.overlap && !attn_head_split()) {
-                        pf_attn_start(p, b, kc, vc, pg, c, C, j & 1, s);   // merged by finish_att
+                        pf_attn_start(p, b, b.kc[l], b.vc[l], b.pg, c, C, j & 1, s);   // merged by finish_att
                         p.att_pend = j, p.att_pend_rows = C;
                     } else {
                         if (!p.attn_dec) {
-                            if (attn_head_split()) attn_prompt_heads(p.qg, kc, vc, pg, p.ctl, p.cells, p.ncells,
+                            if (attn_head_split()) attn_prompt_heads(p.qg, b.kc[l], b.vc[l], b.pg, p.ctl, p.cells, p.ncells,
                                 c, C, p.apart[0], p.att, s);
-                            else pf_attention(p, b, kc, vc, pg, c, C, s);
+                            else pf_attention(p, b, b.kc[l], b.vc[l], b.pg, c, C, s);
                         }
                         pf_dense(p, L.wo.s, N, w.nq * HD, p.att, C, p.bo_a, N, s);
                     }
                 }
             });
-            if (l == NL - 1 && !mtp_ && !df2_need_final_tap) continue;   // the last layer's FFN half changes no state
+            if (l == NL - 1 && !mtp_) continue;   // the last layer's FFN half changes no state
             each([&](int c, CardBuf& b, const CardW&, Pf& p) {
-                if (p.ring_sm) ring_sum(p.ring, p.bo_a, C, (const unsigned*) (p.ctl + 1), 2 * (int) si, b.st);
+                if (p.ring_sm) ring_sum(p.ring, p.bo_a, C, (const unsigned*) (p.ctl + 1), 2 * l, b.st);
                 else if (p.overlap) {
                     if (!is_attn(l) || p.attn_dec || attn_head_split()) ring_async(c, b, p, p.bo_a, nullptr, j, p.ev_ra[j], C, hs && l >= PLE_LAYER);   // else finish_att's
                 } else pf_ring(p, c, p.bo_a, C, nullptr, b.ring.err, b.st);
             });
         }
         if (is_attn(l)) each([&](int c, CardBuf& b, const CardW& w, Pf& p) { finish_att(c, b, w, p, l); });   // the last chunk
-        if (l == NL - 1 && !mtp_ && !df2_need_final_tap) continue;
+        if (l == NL - 1 && !mtp_) continue;
         for (int j = 0; j < nk; ++j) {
             use(j);
             each([&](int, CardBuf& b, const CardW&, Pf& p) {
@@ -2445,13 +2327,13 @@ void Engine::prefill_pass(const std::vector<PfChunk>& chunks, bool staging, bool
             if (sf && j == 0) {
                 for (int j2 = 0; j2 < nk; ++j2) {
                     use(j2);
-                    if (l == NL - 1 && !df2_need_final_tap) draft_r_phase(l, j2);
+                    if (l == NL - 1) draft_r_phase(l, j2);
                     else hc_phase(l, 1, j2);
                 }
                 use(j);
             }
-            if (l == NL - 1 && !df2_need_final_tap && sf) continue;   // read and swap issued above
-            if (l == NL - 1 && !df2_need_final_tap) {
+            if (l == NL - 1 && sf) continue;   // read and swap issued above
+            if (l == NL - 1) {
                 // the draft layer's source: R with the last attention write folded in, as a window's FFN-half read leaves it
                 each([&](int, CardBuf& b, const CardW& w, Pf& p) {
                     const LayerW& L = w.L[l];
@@ -2578,65 +2460,12 @@ void Engine::prefill_pass(const std::vector<PfChunk>& chunks, bool staging, bool
                 m.part = p.part;
                 m.topw = p.topw;
                 m.logits = p.logits;
-                if (p.ring_sm) ring_sum(p.ring, p.bo_f, C, (const unsigned*) (p.ctl + 1), 2 * (int) si + 1, b.st, m);
+                if (p.ring_sm) ring_sum(p.ring, p.bo_f, C, (const unsigned*) (p.ctl + 1), 2 * l + 1, b.st, m);
                 else if (p.overlap) ring_async(c, b, p, p.bo_f, &m, j, p.ev_rf[j], C, hs && l >= PLE_LAYER);
                 else pf_ring(p, c, p.bo_f, C, &m, b.ring.err, b.st);
             });
         }
-        if (next_stage && (sched[si + 1].l & 1) == (l & 1)) stage_in(sched[si + 1].l);
-        if (st.flush_anchor_after || st.flush_mprev_after) {
-            for (int j = 0; j < nk; ++j) {
-                use(j);
-                each([&](int, CardBuf& b, const CardW&, Pf& p) {
-                    if (p.overlap) ckc(cudaStreamWaitEvent(b.st, p.ev_rf[j], 0), "ffn sum");
-                    hc_write(p.R, p.bo_f, p.inj_f, C, b.st);
-                    float* dst = st.flush_anchor_after ? p.loop_anchor[j] : p.loop_mprev[j];
-                    ckc(cudaMemcpyAsync(dst, p.R, (size_t) C * D * sizeof(float), cudaMemcpyDeviceToDevice, b.st),
-                        st.flush_anchor_after ? "loop anchor" : "loop mprev");
-                });
-            }
-        }
     }
-#if FNX_DF2
-    if (df2_need_final_tap) {
-        for (int j = 0; j < nk; ++j) {
-            use(j);
-            const int lo = std::max(0, df2_seg_end_ - df2::kRing - pos0[(size_t) j]);
-            each([&](int c, CardBuf& b, const CardW& w, Pf& p) {
-                cudaStream_t s = b.st;
-                if (p.overlap) ckc(cudaStreamWaitEvent(s, p.ev_rf[j], 0), "ffn sum");
-                if (hs) {
-                    const int own = (c + 1) % NCARD;
-                    const int r0 = hs_full ? 0 : own * C / NCARD;
-                    const int nr = hs_full ? C : (own + 1) * C / NCARD - r0;
-                    const int nq = hs_full == 2 ? 2 : 1;
-                    auto Q0 = [&](int q) { return hs_full == 2 ? q * (C / 2) : r0; };
-                    auto QN = [&](int q) { return hs_full == 2 ? (q == 0 ? C / 2 : C - C / 2) : nr; };
-                    for (int q = 0; q < nq; ++q)
-                        pf_hc_read_rows(p, p.R, p.bo_f, p.inj_f, w.head_norm, w.head_down, w.head_up, nullptr, m_.eps, p.mixed, nullptr, Q0(q), QN(q), s);
-                    const int a = std::max(lo, r0), z = std::min(C, r0 + nr);
-                    if ((!hs_full || c == 0) && a < z)
-                        df2_prompt_tap_rows(df2_slot_[(size_t) NL], pos0[(size_t) j] + a, a, z - a, b, p.mixed);
-                    if (mtp_) {
-                        ckc(cudaEventRecord(p.ev_hc[j], s), "hc event");
-                        ckc(cudaStreamWaitEvent(p.ag_st, p.ev_hc[j], 0), "hc wait");
-                        const unsigned sq = ++p.rg_seq;
-                        const int rset = (int) (sq & 1u);
-                        pf_swap_rows(p.R, D * sizeof(float), C, c, p.hg_pieces, p.rg_in[rset], p.rg_flags + rset * 8, p.nrg_in[rset], p.nrg_flags + rset * 8, sq, p.ag_st, p);
-                        ckc(cudaEventRecord(p.ev_rg[j], p.ag_st), "swap done");
-                    }
-                } else {
-                    if (c == 0) {
-                        pf_hc_read(p, p.R, p.bo_f, p.inj_f, w.head_norm, w.head_down, w.head_up, nullptr, m_.eps, p.mixed, nullptr, C, s);
-                        if (lo < C) df2_prompt_tap_rows(df2_slot_[(size_t) NL], pos0[(size_t) j] + lo, lo, C - lo, b, p.mixed);
-                    } else if (mtp_) {
-                        hc_write(p.R, p.bo_f, p.inj_f, C, s);
-                    }
-                }
-            });
-        }
-    }
-#endif
     static const bool draft8 = env_flag("FNX_PF_DRAFT8");
     if (mtp_ && !draft8)
         for (int j = 0; j < nk; ++j) {

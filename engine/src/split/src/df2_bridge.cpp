@@ -18,8 +18,7 @@ struct Bridge::Impl {
     int device = -1;
     std::vector<std::unique_ptr<Dflash2Drafter>> d;
     std::vector<float*> stage;              // per lane: the block's embeddings [kRows][N] on the card (row 0 the anchor, the rest the mask token)
-    std::vector<float*> anchor;             // per lane, pinned host: anchor (+ T1 when DMTP) embedding rows
-    std::vector<int> anchor_tok;            // per lane: token id currently pre-embedded in anchor[lane][0..N-1], -1 if none
+    std::vector<std::vector<float>> anchor; // per lane, host: the anchor's embedding row
     std::vector<float> mask;                // the mask token's embedding row
     std::function<void(int, float*)> embed;
     uint8_t* head = nullptr;
@@ -38,7 +37,6 @@ Bridge::~Bridge() {
     if (!p_) return;
     if (p_->device >= 0) cudaSetDevice(p_->device);
     for (auto& dr : p_->d) dr.reset();   // (their streams and buffers first)
-    for (float* a : p_->anchor) if (a) cudaFreeHost(a);
     for (float* s : p_->stage) if (s) cudaFree(s);
     if (p_->head) cudaFree(p_->head);
 }
@@ -83,19 +81,12 @@ bool Bridge::load(const std::string& pack, int device, int lanes, const std::vec
         for (int r = 0; r < kRows; ++r) std::memcpy(rows.data() + (size_t) r * N, I.mask.data(), (size_t) N * 4);
         cudaMemcpy(s, rows.data(), rows.size() * 4, cudaMemcpyHostToDevice);
         I.stage.push_back(s);
-        float* ap = nullptr;
-        if (cudaHostAlloc((void**) &ap, (size_t) (2 * N) * sizeof(float), cudaHostAllocDefault) != cudaSuccess) {
-            err = "dflash2: pinned anchor staging";
-            return false;
-        }
-        std::memset(ap, 0, (size_t) (2 * N) * sizeof(float));
-        I.anchor.push_back(ap);
-        I.anchor_tok.push_back(-1);
+        I.anchor.emplace_back((size_t) N, 0.f);
     }
     if (!parent.bind_raw(fn, I.head, head_type, (int64_t) vocab.size(), vocab, err)) return false;
     for (int i = 1; i < lanes; ++i)
         if (!I.d[(size_t) i]->clone_bind(parent, err)) return false;
-    for (auto& dr : I.d) dr->set_max_drafts(parent.is_dmtp() ? parent.scored_slots() : kDrafts);
+    for (auto& dr : I.d) dr->set_max_drafts(kDrafts);
     I.taps = parent.tap_layers();
     return true;
 }
@@ -103,8 +94,6 @@ bool Bridge::load(const std::string& pack, int device, int lanes, const std::vec
 int Bridge::device() const { return p_->device; }
 int Bridge::lanes() const { return (int) p_->d.size(); }
 const std::vector<int>& Bridge::tap_layers() const { return p_->taps; }
-bool Bridge::is_dmtp() const { return !p_->d.empty() && p_->d[0]->is_dmtp(); }
-int Bridge::scored_slots() const { return p_->d.empty() ? kDrafts : p_->d[0]->scored_slots(); }
 
 uint64_t Bridge::vram_bytes() const {
     uint64_t v = p_->extra;
@@ -127,44 +116,17 @@ bool Bridge::context(int lane, const float* taps_dev, int64_t n, int64_t pos0, s
     return p_->d[(size_t) lane]->context(taps_dev, n, pos0, err);
 }
 
-bool Bridge::context_wait(int lane, std::string& err) {
-    Impl& I = *p_;
-    if (cudaSetDevice(I.device) != cudaSuccess) { err = "dflash2: cannot select the card"; return false; }
-    return I.d[(size_t) lane]->context_wait(err);
-}
-
-bool Bridge::context_start(int lane, int n_new, int64_t pos0, std::string& err, int anchor) {
-    Impl& I = *p_;
-    if (cudaSetDevice(I.device) != cudaSuccess) { err = "dflash2: cannot select the card"; return false; }
-    Dflash2Drafter& d = *I.d[(size_t) lane];
-    if (!d.context_launch_graph(d.landing(), n_new, pos0, err)) return false;
-    if (anchor >= 0 && I.anchor_tok[(size_t) lane] != anchor) {
-        I.embed(anchor, I.anchor[(size_t) lane]);
-        I.anchor_tok[(size_t) lane] = anchor;
-    }
-    return true;
-}
-
-bool Bridge::launch(int lane, int n_new, int64_t pos0, int anchor, std::string& err, const SampleSpec& ss,
-                    int t1, const float* h_mtp_dev, bool ctx_started) {
+bool Bridge::launch(int lane, int n_new, int64_t pos0, int anchor, std::string& err, const SampleSpec& ss) {
     Impl& I = *p_;
     cudaSetDevice(I.device);
-    Dflash2Drafter& d = *I.d[(size_t) lane];
-    const size_t N = (size_t) d.n_embd();
-    float* a = I.anchor[(size_t) lane];
-    if (!(ctx_started && I.anchor_tok[(size_t) lane] == anchor)) {
-        I.embed(anchor, a);
-        I.anchor_tok[(size_t) lane] = anchor;
-    }
-    const bool use_t1 = d.is_dmtp() && t1 >= 0;
-    if (use_t1) I.embed(t1, a + N);
-    else if (d.is_dmtp()) std::memcpy(a + N, I.mask.data(), N * sizeof(float));
-    // rows 0.. (anchor, and T1/mask when DMTP) of the lane's block staging (the rest stays the mask row); ordered before the graph on the drafter's own stream
-    const size_t up_bytes = (d.is_dmtp() ? 2 * N : N) * sizeof(float);
-    if (cudaMemcpyAsync(I.stage[(size_t) lane], a, up_bytes, cudaMemcpyHostToDevice, d.stream()) != cudaSuccess) {
+    std::vector<float>& a = I.anchor[(size_t) lane];
+    I.embed(anchor, a.data());
+    // row 0 of the lane's block staging (the rest stays the mask row); ordered before the graph on the drafter's own stream
+    if (cudaMemcpyAsync(I.stage[(size_t) lane], a.data(), a.size() * 4, cudaMemcpyHostToDevice, I.d[(size_t) lane]->stream()) != cudaSuccess) {
         err = "dflash2: the anchor's embedding upload";
         return false;
     }
+    Dflash2Drafter& d = *I.d[(size_t) lane];
     Dflash2Drafter::SampleParams sp;
     sp.enabled = ss.enabled;
     sp.temp = ss.temp;
@@ -172,9 +134,7 @@ bool Bridge::launch(int lane, int n_new, int64_t pos0, int anchor, std::string& 
     sp.min_p = ss.min_p;
     sp.top_k = ss.top_k;
     for (int i = 0; i < kDrafts; ++i) sp.u[i] = ss.u[i];
-    return ctx_started
-        ? d.draft_block_launch(n_new, pos0, anchor, err, sp, t1, h_mtp_dev)
-        : d.draft_launch(d.landing(), n_new, pos0, anchor, err, sp, t1, h_mtp_dev);
+    return d.draft_launch(d.landing(), n_new, pos0, anchor, err, sp);
 }
 
 bool Bridge::finish(int lane, int32_t* drafts, float* probs, std::string& err, int32_t* cand_toks, float* cand_scores) {

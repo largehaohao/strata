@@ -1,6 +1,6 @@
 // Verify 0-ULP parity of fused EXP8 (gate+up+SwiGLU+q8_1) across all 9 weight formats,
-// LDS staging modes (0/1/2), NT_MAX=1/4 chunking, job_idx split worklists, CacheDownCopy,
-// CacheGateUpCopy, direct + HIP Graph replay, and end-to-end down integration on dual GPUs.
+// NT_MAX=1/4 chunking, CacheDownCopy, CacheGateUpCopy, direct + HIP Graph replay,
+// and end-to-end down integration on dual GPUs.
 #define FNX_KPART 99
 #include "../src/kernels.cu"
 #include <iostream>
@@ -48,49 +48,30 @@ void launch_baseline_gu(int T, int cap, const MoeW& w, const Job* jobs, const in
 }
 
 template <GgmlType TA>
-void launch_exp8_test(int T, int cap, int lds_mode, const MoeW& w, const Job* jobs, const int* njobs,
+void launch_exp8_test(int T, int cap, const MoeW& w, const Job* jobs, const int* njobs,
                       const block_q8_1* x, cudaStream_t s, const CacheDownCopy* copy = nullptr,
-                      const CacheGateUpCopy* gu_copy = nullptr, const int* job_idx = nullptr,
-                      block_q8_1* hq_out = nullptr) {
+                      const CacheGateUpCopy* gu_copy = nullptr, block_q8_1* hq_out = nullptr) {
     const int nxb = (w.nrows / 2) / 32;
-    const bool stage_x = (lds_mode == 1);
-    const bool stage_grid = exp8_is_iq4<TA>() && (lds_mode == 1 || lds_mode == 2);
     const int nt = (T == 1) ? 1 : 4;
-    const size_t smem = stage_x ? (size_t) (T < nt ? T : nt) * (w.ncols / QK8_1) * sizeof(block_q8_1) : 0;
     const dim3 grid(nxb, cap);
     if constexpr (TA == T_Q4_K) {
-        if (nt == 1) {
-            if (stage_x) k_moe_gu_exp8_q4k<1, true><<<grid, Q4K_THREADS, smem, s>>>(w, jobs, njobs, x, job_idx, hq_out);
-            else         k_moe_gu_exp8_q4k<1, false><<<grid, Q4K_THREADS, 0, s>>>(w, jobs, njobs, x, job_idx, hq_out);
-        } else {
-            if (stage_x) k_moe_gu_exp8_q4k<4, true><<<grid, Q4K_THREADS, smem, s>>>(w, jobs, njobs, x, job_idx, hq_out);
-            else         k_moe_gu_exp8_q4k<4, false><<<grid, Q4K_THREADS, 0, s>>>(w, jobs, njobs, x, job_idx, hq_out);
-        }
+        if (nt == 1) k_moe_gu_exp8_q4k<1><<<grid, Q4K_THREADS, 0, s>>>(w, jobs, njobs, x, hq_out);
+        else         k_moe_gu_exp8_q4k<4><<<grid, Q4K_THREADS, 0, s>>>(w, jobs, njobs, x, hq_out);
     } else if constexpr (exp8_is_iq4<TA>()) {
         const dim3 fused_grid(nxb * cap + (copy ? copy->blocks : 0));
         const CacheDownCopy empty_dn{};
         const CacheGateUpCopy empty_gu{};
-#define E8_IQ_CALL(NTVAL, SX, SG) \
-    if (gu_copy && copy) k_moe_gu_exp8<TA, NTVAL, SX, SG, true, true><<<fused_grid, 256, smem, s>>>(w, jobs, njobs, x, *copy, *gu_copy, job_idx, hq_out); \
-    else if (gu_copy)    k_moe_gu_exp8<TA, NTVAL, SX, SG, false, true><<<grid, 256, smem, s>>>(w, jobs, njobs, x, empty_dn, *gu_copy, job_idx, hq_out); \
-    else if (copy)       k_moe_gu_exp8<TA, NTVAL, SX, SG, true, false><<<fused_grid, 256, smem, s>>>(w, jobs, njobs, x, *copy, empty_gu, job_idx, hq_out); \
-    else                 k_moe_gu_exp8<TA, NTVAL, SX, SG, false, false><<<grid, 256, smem, s>>>(w, jobs, njobs, x, empty_dn, empty_gu, job_idx, hq_out)
-        if (nt == 1) {
-            if (stage_x) { if (stage_grid) { E8_IQ_CALL(1, true, true); } else { E8_IQ_CALL(1, true, false); } }
-            else         { if (stage_grid) { E8_IQ_CALL(1, false, true); } else { E8_IQ_CALL(1, false, false); } }
-        } else {
-            if (stage_x) { if (stage_grid) { E8_IQ_CALL(4, true, true); } else { E8_IQ_CALL(4, true, false); } }
-            else         { if (stage_grid) { E8_IQ_CALL(4, false, true); } else { E8_IQ_CALL(4, false, false); } }
-        }
+#define E8_IQ_CALL(NTVAL) \
+    if (gu_copy && copy) k_moe_gu_exp8<TA, NTVAL, true, true><<<fused_grid, 256, 0, s>>>(w, jobs, njobs, x, *copy, *gu_copy, hq_out); \
+    else if (gu_copy)    k_moe_gu_exp8<TA, NTVAL, false, true><<<grid, 256, 0, s>>>(w, jobs, njobs, x, empty_dn, *gu_copy, hq_out); \
+    else if (copy)       k_moe_gu_exp8<TA, NTVAL, true, false><<<fused_grid, 256, 0, s>>>(w, jobs, njobs, x, *copy, empty_gu, hq_out); \
+    else                 k_moe_gu_exp8<TA, NTVAL, false, false><<<grid, 256, 0, s>>>(w, jobs, njobs, x, empty_dn, empty_gu, hq_out)
+        if (nt == 1) { E8_IQ_CALL(1); }
+        else         { E8_IQ_CALL(4); }
 #undef E8_IQ_CALL
     } else {
-        if (nt == 1) {
-            if (stage_x) k_moe_gu_exp8<TA, 1, true, false><<<grid, 256, smem, s>>>(w, jobs, njobs, x, {}, {}, job_idx, hq_out);
-            else         k_moe_gu_exp8<TA, 1, false, false><<<grid, 256, 0, s>>>(w, jobs, njobs, x, {}, {}, job_idx, hq_out);
-        } else {
-            if (stage_x) k_moe_gu_exp8<TA, 4, true, false><<<grid, 256, smem, s>>>(w, jobs, njobs, x, {}, {}, job_idx, hq_out);
-            else         k_moe_gu_exp8<TA, 4, false, false><<<grid, 256, 0, s>>>(w, jobs, njobs, x, {}, {}, job_idx, hq_out);
-        }
+        if (nt == 1) k_moe_gu_exp8<TA, 1><<<grid, 256, 0, s>>>(w, jobs, njobs, x, {}, {}, hq_out);
+        else         k_moe_gu_exp8<TA, 4><<<grid, 256, 0, s>>>(w, jobs, njobs, x, {}, {}, hq_out);
     }
     ck(cudaGetLastError(), "exp8 launch");
 }
@@ -173,7 +154,7 @@ int run_type(int dev) {
     block_q8_1 *dx = nullptr, *dhq = nullptr;
     float *dgu = nullptr;
     Job* dj = nullptr;
-    int *dn = nullptr, *dwl1 = nullptr, *dwlm = nullptr, *dn1 = nullptr, *dnm = nullptr;
+    int* dn = nullptr;
     const size_t gu_bytes = (size_t) pairs * rows * sizeof(float);
     const size_t hq_payload = (size_t) pairs * DN_MAXB * sizeof(block_q8_1);
     const size_t hq_bytes = hq_payload + 2 * guard;
@@ -183,10 +164,6 @@ int run_type(int dev) {
     ck(cudaMalloc((void**) &dhq, hq_bytes), "hq");
     ck(cudaMalloc((void**) &dj, experts * sizeof(Job)), "jobs");
     ck(cudaMalloc((void**) &dn, sizeof(int)), "n");
-    ck(cudaMalloc((void**) &dwl1, experts * sizeof(int)), "wl1");
-    ck(cudaMalloc((void**) &dwlm, experts * sizeof(int)), "wlm");
-    ck(cudaMalloc((void**) &dn1, sizeof(int)), "n1");
-    ck(cudaMalloc((void**) &dnm, sizeof(int)), "nm");
     ck(cudaMemcpy(dw, weights.data(), weight_bytes, cudaMemcpyHostToDevice), "weights copy");
     ck(cudaMemcpy(dx, x.data(), x.size() * sizeof(block_q8_1), cudaMemcpyHostToDevice), "x copy");
 
@@ -212,16 +189,13 @@ int run_type(int dev) {
                 throw std::runtime_error(std::string(label) + " tail/guard overwrite");
     };
 
-    std::vector<int> lds_modes = {0, 1};
-    if constexpr (exp8_is_iq4<TA>()) lds_modes.push_back(2);
-
     for (int T = 1; T <= MAXT; ++T) {
         const int max_pairs = T * TOPK;
-        for (int lds : lds_modes) {
+        {
             cudaGraph_t graph;
             cudaGraphExec_t exec;
             ck(cudaStreamBeginCapture(stream, cudaStreamCaptureModeRelaxed), "exp8 capture");
-            launch_exp8_test<TA>(T, experts, lds, w, dj, dn, dx, stream, nullptr, nullptr, nullptr,
+            launch_exp8_test<TA>(T, experts, w, dj, dn, dx, stream, nullptr, nullptr,
                                  reinterpret_cast<block_q8_1*>(reinterpret_cast<unsigned char*>(dhq) + guard));
             ck(cudaStreamEndCapture(stream, &graph), "exp8 end capture");
             ck(cudaGraphInstantiate(&exec, graph, nullptr, nullptr, 0), "exp8 inst");
@@ -262,78 +236,14 @@ int run_type(int dev) {
 
                 ck(cudaMemsetAsync(dhq, 0xA5, hq_bytes, stream), "cand hq guard");
                 if ((rep / 4) % 2) ck(cudaGraphLaunch(exec, stream), "exp8 replay");
-                else launch_exp8_test<TA>(T, experts, lds, w, dj, dn, dx, stream, nullptr, nullptr, nullptr,
+                else launch_exp8_test<TA>(T, experts, w, dj, dn, dx, stream, nullptr, nullptr,
                                           reinterpret_cast<block_q8_1*>(reinterpret_cast<unsigned char*>(dhq) + guard));
                 ck(cudaStreamSynchronize(stream), "cand sync");
-                verify_hq(active_pairs, "exp8", T, lds, rep);
+                verify_hq(active_pairs, "exp8", T, 0, rep);
                 ++checks;
             }
             ck(cudaGraphExecDestroy(exec), "destroy exec");
             ck(cudaGraphDestroy(graph), "destroy graph");
-        }
-
-        // Split worklist (NT_MAX=1 on wl1 + NT_MAX=4 on wlm) parity with LDS=1.
-        {
-            cudaGraph_t graph;
-            cudaGraphExec_t exec;
-            auto* hq_dst = reinterpret_cast<block_q8_1*>(reinterpret_cast<unsigned char*>(dhq) + guard);
-            ck(cudaStreamBeginCapture(stream, cudaStreamCaptureModeRelaxed), "wl capture");
-            launch_exp8_test<TA>(1, experts, 1, w, dj, dn1, dx, stream, nullptr, nullptr, dwl1, hq_dst);
-            launch_exp8_test<TA>(T, experts, 1, w, dj, dnm, dx, stream, nullptr, nullptr, dwlm, hq_dst);
-            ck(cudaStreamEndCapture(stream, &graph), "wl end");
-            ck(cudaGraphInstantiate(&exec, graph, nullptr, nullptr, 0), "wl inst");
-            constexpr int counts[] = {0, 1, 7, 16};
-            for (int rep = 0; rep < 8; ++rep) {
-                const int want_count = counts[rep % 4];
-                std::vector<Job> jobs(experts);
-                std::vector<int> hwl1, hwlm;
-                int count = 0, cursor = 0, left = max_pairs;
-                while (count < want_count && left > 0) {
-                    const int want_n = (rep % 4 == 2) ? 1 : (1 + (count + rep) % T);
-                    const int nj = std::min(left, want_n);
-                    jobs[count].w = (count * 7 + rep * 11) % experts;
-                    jobs[count].n = nj;
-                    for (int t = 0; t < nj; ++t) {
-                        jobs[count].y[t] = (t + rep) % T;
-                        jobs[count].out[t] = cursor++;
-                    }
-                    if (nj == 1) hwl1.push_back(count);
-                    else hwlm.push_back(count);
-                    left -= nj;
-                    ++count;
-                }
-                const int active_pairs = cursor;
-                const int n1 = (int) hwl1.size(), nm = (int) hwlm.size();
-                if (count) ck(cudaMemcpyAsync(dj, jobs.data(), count * sizeof(Job), cudaMemcpyHostToDevice, stream), "wl jobs");
-                ck(cudaMemcpyAsync(dn, &count, sizeof(int), cudaMemcpyHostToDevice, stream), "wl count");
-                ck(cudaMemcpyAsync(dn1, &n1, sizeof(int), cudaMemcpyHostToDevice, stream), "wl n1");
-                ck(cudaMemcpyAsync(dnm, &nm, sizeof(int), cudaMemcpyHostToDevice, stream), "wl nm");
-                if (n1) ck(cudaMemcpyAsync(dwl1, hwl1.data(), n1 * sizeof(int), cudaMemcpyHostToDevice, stream), "wl1");
-                if (nm) ck(cudaMemcpyAsync(dwlm, hwlm.data(), nm * sizeof(int), cudaMemcpyHostToDevice, stream), "wlm");
-
-                ck(cudaMemsetAsync(dgu, 0, gu_bytes, stream), "wl ref gu");
-                launch_baseline_gu<TA>(T, experts, w, dj, dn, dx, dgu, stream);
-                ck(cudaMemsetAsync(dhq, 0xA5, hq_bytes, stream), "wl ref hq");
-                if (active_pairs > 0) {
-                    k_moe_h<<<(active_pairs * DN_MAXB + 7) / 8, 256, 0, stream>>>(dgu, ffs, active_pairs);
-                    k_copy_g_moe_hq<<<(active_pairs * DN_MAXB + 255) / 256, 256, 0, stream>>>(hq_dst, active_pairs);
-                    ck(cudaGetLastError(), "wl copy ref hq");
-                }
-                ck(cudaStreamSynchronize(stream), "wl ref sync");
-                ck(cudaMemcpy(ref_hq.data(), dhq, hq_bytes, cudaMemcpyDeviceToHost), "wl ref read");
-
-                ck(cudaMemsetAsync(dhq, 0xA5, hq_bytes, stream), "wl cand hq");
-                if ((rep / 4) % 2) ck(cudaGraphLaunch(exec, stream), "wl replay");
-                else {
-                    launch_exp8_test<TA>(1, experts, 1, w, dj, dn1, dx, stream, nullptr, nullptr, dwl1, hq_dst);
-                    launch_exp8_test<TA>(T, experts, 1, w, dj, dnm, dx, stream, nullptr, nullptr, dwlm, hq_dst);
-                }
-                ck(cudaStreamSynchronize(stream), "wl cand sync");
-                verify_hq(active_pairs, "exp8_wl", T, 1, rep);
-                ++checks;
-            }
-            ck(cudaGraphExecDestroy(exec), "wl destroy exec");
-            ck(cudaGraphDestroy(graph), "wl destroy graph");
         }
         (void) max_pairs;
     }
@@ -370,14 +280,14 @@ int run_type(int dev) {
 
         for (int T : {1, 4, 8, 16}) {
             for (bool with_dn : {true, false}) {
-                for (int lds : {1, 2}) {
+                {
                     Exp8DownCopy dc(T, true);
                     const CacheGateUpCopy gu_copy{gu_ht, with_dn ? dc.list : gu_list, 3, miss_bits};
                     cudaGraph_t graph;
                     cudaGraphExec_t exec;
                     ck(cudaStreamBeginCapture(stream, cudaStreamCaptureModeRelaxed), "cache capture");
-                    launch_exp8_test<TA>(T, 16, lds, w_ep, dj, dn, dx, stream, with_dn ? &dc.view : nullptr,
-                                         &gu_copy, nullptr, hq_dst);
+                    launch_exp8_test<TA>(T, 16, w_ep, dj, dn, dx, stream, with_dn ? &dc.view : nullptr,
+                                         &gu_copy, hq_dst);
                     ck(cudaStreamEndCapture(stream, &graph), "cache end");
                     ck(cudaGraphInstantiate(&exec, graph, nullptr, nullptr, 0), "cache inst");
 
@@ -444,14 +354,14 @@ int run_type(int dev) {
                         ck(cudaMemcpyAsync(gu_pool, initial.data(), pool_bytes, cudaMemcpyHostToDevice, stream), "poison cold pool");
                         ck(cudaMemsetAsync(dhq, 0xA5, hq_bytes, stream), "cache cand hq");
                         if (rep >= 2) ck(cudaGraphLaunch(exec, stream), "cache replay");
-                        else launch_exp8_test<TA>(T, 16, lds, w_ep, dj, dn, dx, stream, with_dn ? &dc.view : nullptr,
-                                                  &gu_copy, nullptr, hq_dst);
+                        else launch_exp8_test<TA>(T, 16, w_ep, dj, dn, dx, stream, with_dn ? &dc.view : nullptr,
+                                                  &gu_copy, hq_dst);
                         ck(cudaStreamSynchronize(stream), "cache cand sync");
                         if (with_dn) dc.check();
                         ck(cudaMemcpy(got_pool.data(), gu_pool, pool_bytes, cudaMemcpyDeviceToHost), "gu pool read");
                         if (got_pool != expected)
                             throw std::runtime_error("EXP8 CacheGateUpCopy pool/guard mismatch");
-                        verify_hq(active_pairs, "exp8_cache", T, lds, rep);
+                        verify_hq(active_pairs, "exp8_cache", T, 0, rep);
                         ++checks;
                     }
                     ck(cudaGraphExecDestroy(exec), "cache exec destroy");
@@ -524,9 +434,9 @@ int run_type(int dev) {
                 ck(cudaMemcpy(ref_p.data(), d_part, part_bytes, cudaMemcpyDeviceToHost), "e2e ref read");
 
                 ck(cudaMemsetAsync(d_part, 0xA5, part_bytes, stream), "e2e cand part");
-                launch_exp8_test<TA>(T, count, 1, w, dj, dn, dx, stream, nullptr, nullptr, nullptr, nullptr);
+                launch_exp8_test<TA>(T, count, w, dj, dn, dx, stream, nullptr, nullptr, nullptr);
                 if (packed_q2) k_moe_down<T_Q4_0, true, true><<<grid_dn, DN_THREADS, smem_dn, stream>>>(w_q2, dj_dn, dn, nullptr, part_mid);
-                else           k_moe_down<T_IQ4_NL, true, false, true><<<grid_dn, DN_THREADS, smem_dn, stream>>>(w_iq4, dj_dn, dn, nullptr, part_mid);
+                else           k_moe_down<T_IQ4_NL, true, false><<<grid_dn, DN_THREADS, smem_dn, stream>>>(w_iq4, dj_dn, dn, nullptr, part_mid);
                 ck(cudaStreamSynchronize(stream), "e2e cand wait");
                 ck(cudaMemcpy(got_p.data(), d_part, part_bytes, cudaMemcpyDeviceToHost), "e2e cand read");
                 if (ref_p != got_p)
@@ -540,8 +450,7 @@ int run_type(int dev) {
     }
 
     ck(cudaStreamDestroy(stream), "free stream");
-    for (void* p : {(void*) dw, (void*) dx, (void*) dgu, (void*) dhq, (void*) dj, (void*) dn,
-                    (void*) dwl1, (void*) dwlm, (void*) dn1, (void*) dnm})
+    for (void* p : {(void*) dw, (void*) dx, (void*) dgu, (void*) dhq, (void*) dj, (void*) dn})
         ck(cudaFree(p), "free");
     return checks;
 }
@@ -567,7 +476,7 @@ void bench_type() {
     block_q8_1* dx = nullptr;
     float *d_gu = nullptr, *d_part = nullptr;
     Job *dj_gu = nullptr, *dj_dn = nullptr;
-    int *dn = nullptr, *dwl1 = nullptr, *dwlm = nullptr, *dn_wl = nullptr;
+    int* dn = nullptr;
     ck(cudaMalloc((void**) &d_wgu, w_gu.size()), "b wgu");
     ck(cudaMalloc((void**) &d_wdn, w_dn.size()), "b wdn");
     ck(cudaMalloc((void**) &dx, x.size() * sizeof(block_q8_1)), "b x");
@@ -576,9 +485,6 @@ void bench_type() {
     ck(cudaMalloc((void**) &dj_gu, pairs * sizeof(Job)), "b jgu");
     ck(cudaMalloc((void**) &dj_dn, pairs * sizeof(Job)), "b jdn");
     ck(cudaMalloc((void**) &dn, sizeof(int)), "b n");
-    ck(cudaMalloc((void**) &dwl1, pairs * sizeof(int)), "b wl1");
-    ck(cudaMalloc((void**) &dwlm, pairs * sizeof(int)), "b wlm");
-    ck(cudaMalloc((void**) &dn_wl, 2 * sizeof(int)), "b nwl");
     ck(cudaMemcpy(d_wgu, w_gu.data(), w_gu.size(), cudaMemcpyHostToDevice), "b wgu copy");
     ck(cudaMemcpy(d_wdn, w_dn.data(), w_dn.size(), cudaMemcpyHostToDevice), "b wdn copy");
     ck(cudaMemcpy(dx, x.data(), x.size() * sizeof(block_q8_1), cudaMemcpyHostToDevice), "b x copy");
@@ -609,24 +515,14 @@ void bench_type() {
             left -= n_each;
             ++count;
         }
-        std::vector<int> hwl1, hwlm;
-        for (int j = 0; j < count; ++j) {
-            if (jg[j].n == 1) hwl1.push_back(j);
-            else hwlm.push_back(j);
-        }
-        const int h_nwl[2] = {(int) hwl1.size(), (int) hwlm.size()};
         ck(cudaMemcpyAsync(dj_gu, jg.data(), count * sizeof(Job), cudaMemcpyHostToDevice, s), "b jg");
         ck(cudaMemcpyAsync(dj_dn, jd.data(), count * sizeof(Job), cudaMemcpyHostToDevice, s), "b jd");
         ck(cudaMemcpyAsync(dn, &count, sizeof(int), cudaMemcpyHostToDevice, s), "b count");
-        ck(cudaMemcpyAsync(dn_wl, h_nwl, sizeof(h_nwl), cudaMemcpyHostToDevice, s), "b nwl");
-        if (!hwl1.empty()) ck(cudaMemcpyAsync(dwl1, hwl1.data(), hwl1.size() * sizeof(int), cudaMemcpyHostToDevice, s), "b wl1");
-        if (!hwlm.empty()) ck(cudaMemcpyAsync(dwlm, hwlm.data(), hwlm.size() * sizeof(int), cudaMemcpyHostToDevice, s), "b wlm");
         ck(cudaStreamSynchronize(s), "b up wait");
 
         const int rpb = DN_THREADS / (ffs / DN_U), gx_dn = (cols + rpb - 1) / rpb;
         const size_t smem_dn = (size_t) T * DN_THREADS * sizeof(float);
         auto run_arm = [&](int arm) {
-            // arm 0=base, 1=exp8_lds0, 2=exp8_lds1, 3=exp8_lds2, 4=exp8_lds1+p5, 5=exp8_lds2+p5
             if (arm == 0) {
                 if constexpr (exp8_is_iq4<TA>()) {
                     const dim3 g16((rows + 7) / 8, cap);
@@ -638,37 +534,20 @@ void bench_type() {
                 }
                 if (T >= 9) {
                     k_moe_h<<<(cap * DN_MAXB + 7) / 8, 256, 0, s>>>(d_gu, ffs, cap);
-                    k_moe_down<T_IQ4_NL, true, false, false><<<dim3(gx_dn, cap), DN_THREADS, smem_dn, s>>>(wd, dj_dn, dn, d_gu, d_part);
+                    k_moe_down<T_IQ4_NL, true, false><<<dim3(gx_dn, cap), DN_THREADS, smem_dn, s>>>(wd, dj_dn, dn, d_gu, d_part);
                 } else {
-                    k_moe_down<T_IQ4_NL, false, false, false><<<dim3(gx_dn, cap), DN_THREADS, smem_dn, s>>>(wd, dj_dn, dn, d_gu, d_part);
+                    k_moe_down<T_IQ4_NL, false, false><<<dim3(gx_dn, cap), DN_THREADS, smem_dn, s>>>(wd, dj_dn, dn, d_gu, d_part);
                 }
                 return;
             }
-            if (arm == 1 || arm == 2 || arm == 3) {
-                const int lds = arm - 1;
-                launch_exp8_test<TA>(T, cap, lds, wg, dj_gu, dn, dx, s, nullptr, nullptr, nullptr, nullptr);
-                k_moe_down<T_IQ4_NL, true, false, false><<<dim3(gx_dn, cap), DN_THREADS, smem_dn, s>>>(wd, dj_dn, dn, nullptr, d_part);
-                return;
-            }
-            const int lds = (arm == 5) ? 2 : 1;
-            const bool split = (T >= 4);
-            if (split) {
-                launch_exp8_test<TA>(1, cap, lds, wg, dj_gu, dn_wl, dx, s, nullptr, nullptr, dwl1, nullptr);
-                launch_exp8_test<TA>(T, std::max(1, cap / 2), lds, wg, dj_gu, dn_wl + 1, dx, s, nullptr, nullptr, dwlm, nullptr);
-                k_moe_down1<T_IQ4_NL, true, false><<<dim3(gx_dn, cap), DN_THREADS, 0, s>>>(wd, dj_dn, dn_wl, nullptr, d_part, dwl1);
-                k_moe_down<T_IQ4_NL, true, false, true><<<dim3(gx_dn, std::max(1, cap / 2)), DN_THREADS, smem_dn, s>>>(wd, dj_dn, dn_wl + 1, nullptr, d_part, dwlm);
-            } else {
-                launch_exp8_test<TA>(T, cap, lds, wg, dj_gu, dn, dx, s, nullptr, nullptr, nullptr, nullptr);
-                k_moe_down<T_IQ4_NL, true, false, false><<<dim3(gx_dn, cap), DN_THREADS, smem_dn, s>>>(wd, dj_dn, dn, nullptr, d_part);
-            }
+            launch_exp8_test<TA>(T, cap, wg, dj_gu, dn, dx, s, nullptr, nullptr, nullptr);
+            k_moe_down<T_IQ4_NL, true, false><<<dim3(gx_dn, cap), DN_THREADS, smem_dn, s>>>(wd, dj_dn, dn, nullptr, d_part);
         };
 
-        std::vector<int> arms = {0, 1, 2, 4};
-        if constexpr (exp8_is_iq4<TA>()) arms = {0, 1, 2, 3, 4, 5};
-        const char* names[] = {"base", "lds0", "lds1", "lds2", "full1", "full2"};
-        std::vector<int> order = arms;
-        order.insert(order.end(), arms.rbegin(), arms.rend());
-        double sum_us[6] = {};
+        std::vector<int> arms = {0, 1};
+        const char* names[] = {"base", "exp8"};
+        std::vector<int> order = {0, 1, 1, 0};
+        double sum_us[2] = {};
         for (int arm : order) {
             cudaGraph_t bg;
             cudaGraphExec_t be;
@@ -687,8 +566,7 @@ void bench_type() {
             ck(cudaGraphExecDestroy(be), "b exec d");
             ck(cudaGraphDestroy(bg), "b graph d");
         }
-        std::cout << "bench card 0 type " << TA << " T " << T << " jobs " << count
-                  << " (n1=" << h_nwl[0] << ",nm=" << h_nwl[1] << "):";
+        std::cout << "bench card 0 type " << TA << " T " << T << " jobs " << count << ":";
         for (int arm : arms) std::cout << " " << names[arm] << "=" << sum_us[arm] << "us";
         std::cout << "\n";
     }
@@ -697,7 +575,7 @@ void bench_type() {
     ck(cudaEventDestroy(b), "b eb d");
     ck(cudaStreamDestroy(s), "b stream d");
     for (void* p : {(void*) d_wgu, (void*) d_wdn, (void*) dx, (void*) d_gu, (void*) d_part,
-                    (void*) dj_gu, (void*) dj_dn, (void*) dn, (void*) dwl1, (void*) dwlm, (void*) dn_wl})
+                    (void*) dj_gu, (void*) dj_dn, (void*) dn})
         ck(cudaFree(p), "b free");
 }
 } // namespace fnx

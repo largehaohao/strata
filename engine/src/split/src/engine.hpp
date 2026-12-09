@@ -47,7 +47,7 @@ double rope_scale();
 class Engine {
 public:
     // lanes: how many add_lane() blocks the K/V pool has room for on top of max_ctx positions
-    explicit Engine(Model& m, int max_ctx = 4096, int lanes = 1, int loop_extra_attn = 0);
+    explicit Engine(Model& m, int max_ctx = 4096, int lanes = 1);
     ~Engine();
     // tokens at positions pos()..pos()+T-1; returns the greedy next token after each row; advances pos()
     std::vector<int> window(const std::vector<int>& tokens);
@@ -97,11 +97,6 @@ public:
     // the draft layer: its buffers and K/V on every card. Make the Mtp before this Engine: the Engine sizes its arena
     // from the VRAM left after the draft layer's weights are already on the cards
     void mtp_attach(const Mtp& mtp);
-    bool mtp_on() const { return mtp_ != nullptr; }
-    // Open-Channel v4 pure-recurrence loop adapter (0-LoRA, passes = 1..3; passes == 1 is zero-overhead stock)
-    void loop_attach(const LoopAdapterHost& la, int passes);
-    int loop_passes() const { return loop_passes_; }
-    int loop_core_len() const { return loop_core_end_ - loop_core_start_; }
     // one draft-layer window: T rows of a source residual (from_main: rows src_row.. of the last verify window's final
     // residuals; else the draft layer's own row src_row from the window before), paired with tokens (the token after
     // each row), at cells pos0 .. pos0 + T - 1. Returns the draft for the token after the last row's: the draft head's
@@ -135,13 +130,8 @@ public:
     // segment into a host ring per lane that the drafter takes at its first round
     void df2_attach(df2::Bridge& br, bool tap_block_input = false);
     bool df2_on() const { return df2_ != nullptr; }
-    bool df2_is_dmtp() const;
     struct Df2Req {
         int lane = 0, row0 = 0, used = 1, pos0 = 0, anchor = 0;   // rows row0 .. row0 + used - 1 of the last window were kept, the first at position pos0
-        int t1 = -1;                                               // DMTP: MTP-predicted first token (or -1 for Flash-Next)
-        bool use_hmtp = false;                                     // DMTP: pass card 0's saved h_MTP to drafter
-        bool ctx_started = false;                                  // DMTP: context update already launched via df2_context_start
-        int n_tokens = df2::kDrafts;                               // output: number of scored draft tokens written to tokens[]
         bool sample = false;
         float temp = 1.0f, top_p = 1.0f, min_p = 0.0f;
         int top_k = 0;
@@ -151,8 +141,6 @@ public:
         int cand_tokens[df2::kDrafts * 16] = {};
         float cand_scores[df2::kDrafts * 16] = {};
     };
-    // start DFlash2's context update graph asynchronously before running MTP T1 (returns false if deferred rows or used > kRows)
-    bool df2_context_start(int lane, int row0, int used, int pos0, int anchor = -1);
     // one round for each lane in turn (launched together, finished together). Throws on a failure of the drafter
     void df2_draft(std::vector<Df2Req>& reqs);
     // the kept rows' taps (as df2_draft takes them) put by without a drafter round: they wait in the lane's host ring and the next round replays them
@@ -418,9 +406,6 @@ private:
     bool df2_tap_block_ = false;     // --draft-tap block-input: read next layer's pre-attention `mixed` instead of FFN completed output
     std::vector<int> df2_slot_;      // layer -> tap slot, -1 none
     float* df2_tapw_ = nullptr;      // the drafter's card: [MAXT][kTaps][N], the last window's taps
-    void* df2_tap_ev_ = nullptr;     // card 0 cudaEvent_t: set after df2_context_start finishes copying df2_tapw_ -> landing
-    bool df2_tap_ev_pending_ = false;
-    int df2_tap_ev_lane_ = -1;
     struct Df2Lane {
         float* ring = nullptr;       // pinned host (mapped): [kRing][kTaps][N], position % kRing
         long lo = 0, hi = 0;         // the positions the ring holds (a contiguous run)
@@ -478,9 +463,7 @@ private:
     void attention(int T, CardBuf& b, const CardW& w, const LayerW& L, uint16_t* kc, uint16_t* vc, const int* ctl,
                    uint16_t* qsa_ring, uint16_t* qsa_pooled, int call, bool cache_only = false, bool prof = false,
                    bool fuse_ring = false, int ring_call = -1, const KvPages* pg_override = nullptr);
-    int loop_passes_ = 1, loop_core_start_ = 12, loop_core_end_ = 28;
-    void ffn_half(int T, int call, CardBuf& b, const CardW& w, const LayerW& L, float* R, const int* ctl, int lyr, bool prof = false,
-                  bool allow_fuse_ring = false);
+    void ffn_half(int T, int call, CardBuf& b, const CardW& w, const LayerW& L, float* R, const int* ctl, int lyr, bool prof = false);
 #if FNX_27B
     // the 27B's window (s27_engine.cu): the layers and head over T rows, one sequence's or a batched window's (lanes),
     // with the recurrent core each kind runs
