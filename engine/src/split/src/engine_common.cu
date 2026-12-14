@@ -264,10 +264,20 @@ void swap_slot(CardBuf& b, int T, CardBuf::GraphEntry& e) {
     std::swap(s.exec, e.exec);
     std::swap(s.key, e.key);
     std::swap(b.lane_rows[(size_t) T], e.lane_rows);
+    std::swap(b.lane_qsa_rings[(size_t) T], e.lane_qsa_rings);
     std::swap(b.lane_gdn[(size_t) T], e.lane_gdn);
     std::swap(b.seg_ctl[(size_t) T], e.seg_ctl);
     std::swap(b.seg_row0[(size_t) T], e.seg_row0);
     std::swap(b.batch_slot_used[(size_t) T], e.used);
+}
+
+void swap_mtp_slot(CardBuf& b, int T, CardBuf::MtpGraphEntry& e) {
+    CardBuf::GraphSlot& s = b.mtp_lane_graphs[(size_t) T];
+    std::swap(s.exec, e.exec);
+    std::swap(s.key, e.key);
+    std::swap(b.mtp_lane_rows_slots[(size_t) T], e.mtp_lane_rows);
+    std::swap(b.mtp_lane_qsa_rings_slots[(size_t) T], e.mtp_lane_qsa_rings);
+    std::swap(b.mtp_lane_slot_used[(size_t) T], e.used);
 }
 }  // namespace
 
@@ -321,21 +331,77 @@ void Engine::batch_graph_stash(int T) {
         nu.exec = s.exec;
         nu.key = std::move(s.key);
         nu.lane_rows = b->lane_rows[(size_t) T];
+        nu.lane_qsa_rings = b->lane_qsa_rings[(size_t) T];
         nu.lane_gdn = b->lane_gdn[(size_t) T];
         nu.seg_ctl = b->seg_ctl[(size_t) T];
         nu.seg_row0 = b->seg_row0[(size_t) T];
         nu.used = b->batch_slot_used[(size_t) T];
         s.exec = nullptr;
         s.key.clear();
-        b->lane_rows[(size_t) T] = nullptr, b->lane_gdn[(size_t) T] = nullptr, b->seg_ctl[(size_t) T] = nullptr, b->seg_row0[(size_t) T] = nullptr;
+        b->lane_rows[(size_t) T] = nullptr, b->lane_qsa_rings[(size_t) T] = nullptr, b->lane_gdn[(size_t) T] = nullptr, b->seg_ctl[(size_t) T] = nullptr, b->seg_row0[(size_t) T] = nullptr;
         if (vt >= 0) {
             CardBuf::GraphEntry& v = b->batch_cache[(size_t) vt][vi];
             if (v.exec) cudaGraphExecDestroy(v.exec);
-            b->lane_rows[(size_t) T] = v.lane_rows, b->lane_gdn[(size_t) T] = v.lane_gdn;
+            b->lane_rows[(size_t) T] = v.lane_rows, b->lane_qsa_rings[(size_t) T] = v.lane_qsa_rings, b->lane_gdn[(size_t) T] = v.lane_gdn;
             b->seg_ctl[(size_t) T] = v.seg_ctl, b->seg_row0[(size_t) T] = v.seg_row0;
             b->batch_cache[(size_t) vt].erase(b->batch_cache[(size_t) vt].begin() + (long) vi);
         }
         b->batch_cache[(size_t) T].push_back(std::move(nu));
+    }
+}
+
+bool Engine::mtp_lane_graph_ready(int T, const std::vector<int>& key) {
+    CardBuf& b0 = *cb_[0];
+    if (b0.mtp_lane_graphs[(size_t) T].exec && b0.mtp_lane_graphs[(size_t) T].key == key) {
+        for (CardBuf* b : cb_) b->mtp_lane_slot_used[(size_t) T] = ++graph_tick_;
+        return true;
+    }
+    std::vector<CardBuf::MtpGraphEntry>& cache = b0.mtp_lane_cache[(size_t) T];
+    for (size_t i = 0; i < cache.size(); ++i)
+        if (cache[i].key == key) {
+            for (CardBuf* b : cb_) {
+                swap_mtp_slot(*b, T, b->mtp_lane_cache[(size_t) T][i]);
+                b->mtp_lane_slot_used[(size_t) T] = ++graph_tick_;
+            }
+            return true;
+        }
+    return false;
+}
+
+void Engine::mtp_lane_graph_stash(int T) {
+    if (!cb_[0]->mtp_lane_graphs[(size_t) T].exec) return;
+    static const size_t max_graphs = (size_t) std::max<long long>(1, env_int("FNX_PRECAP_GRAPHS", 64));
+    size_t total = 0;
+    for (const auto& v : cb_[0]->mtp_lane_cache) total += v.size();
+    int vt = -1;
+    size_t vi = 0;
+    if (total >= max_graphs) {
+        unsigned long best = ~0UL;
+        for (int t = 0; t <= MAXT; ++t)
+            for (size_t i = 0; i < cb_[0]->mtp_lane_cache[(size_t) t].size(); ++i)
+                if (cb_[0]->mtp_lane_cache[(size_t) t][i].used < best) best = cb_[0]->mtp_lane_cache[(size_t) t][i].used, vt = t, vi = i;
+    }
+    for (CardBuf* b : cb_) {
+        ck(cudaSetDevice(b->dev), "set");
+        CardBuf::MtpGraphEntry nu;
+        CardBuf::GraphSlot& s = b->mtp_lane_graphs[(size_t) T];
+        nu.exec = s.exec;
+        nu.key = std::move(s.key);
+        nu.mtp_lane_rows = b->mtp_lane_rows_slots[(size_t) T];
+        nu.mtp_lane_qsa_rings = b->mtp_lane_qsa_rings_slots[(size_t) T];
+        nu.used = b->mtp_lane_slot_used[(size_t) T];
+        s.exec = nullptr;
+        s.key.clear();
+        b->mtp_lane_rows_slots[(size_t) T] = nullptr;
+        b->mtp_lane_qsa_rings_slots[(size_t) T] = nullptr;
+        if (vt >= 0) {
+            CardBuf::MtpGraphEntry& v = b->mtp_lane_cache[(size_t) vt][vi];
+            if (v.exec) cudaGraphExecDestroy(v.exec);
+            b->mtp_lane_rows_slots[(size_t) T] = v.mtp_lane_rows;
+            b->mtp_lane_qsa_rings_slots[(size_t) T] = v.mtp_lane_qsa_rings;
+            b->mtp_lane_cache[(size_t) vt].erase(b->mtp_lane_cache[(size_t) vt].begin() + (long) vi);
+        }
+        b->mtp_lane_cache[(size_t) T].push_back(std::move(nu));
     }
 }
 
@@ -571,11 +637,14 @@ Engine::~Engine() {
     for (CardBuf* b : cb_) {
         cudaSetDevice(b->dev);
         cudaDeviceSynchronize();
-        for (auto* slots : {&b->win_graphs, &b->mtp_graphs, &b->batch_graphs, &b->win_external_graphs, &b->win_sample_nopen_graphs, &b->win_prefill_graphs, &b->mtp_fast_graphs, &b->mtp_sample_graphs, &b->mtp_sample_nopen_graphs, &b->mtp_catchup_graphs})
+        for (auto* slots : {&b->win_graphs, &b->mtp_graphs, &b->batch_graphs, &b->mtp_lane_graphs, &b->win_external_graphs, &b->win_sample_nopen_graphs, &b->win_prefill_graphs, &b->mtp_fast_graphs, &b->mtp_sample_graphs, &b->mtp_sample_nopen_graphs, &b->mtp_catchup_graphs})
             for (CardBuf::GraphSlot& s : *slots)
                 if (s.exec) cudaGraphExecDestroy(s.exec);
         for (auto& v : b->batch_cache)
             for (CardBuf::GraphEntry& e : v)
+                if (e.exec) cudaGraphExecDestroy(e.exec);
+        for (auto& v : b->mtp_lane_cache)
+            for (CardBuf::MtpGraphEntry& e : v)
                 if (e.exec) cudaGraphExecDestroy(e.exec);
     }
     std::vector<std::function<void()>> o = take_owned();
@@ -1283,6 +1352,13 @@ std::vector<int> Engine::step(const std::vector<int>& lanes, const std::vector<i
                 lane_row_extra(rows.data(), r, LD);
             }
             ck(cudaMemcpy(b.lane_rows[(size_t) T], rows.data(), rows.size() * sizeof(const int*), cudaMemcpyHostToDevice), "lane rows");
+            if (!b.lane_qsa_rings[(size_t) T]) b.lane_qsa_rings[(size_t) T] = dalloc<uint16_t*>((size_t) NL * MAXT);
+            std::vector<uint16_t*> qrings((size_t) NL * MAXT, nullptr);
+            for (int l = 0; l < NL; ++l)
+                if (is_attn(l))
+                    for (int r = 0; r < T; ++r)
+                        qrings[(size_t) l * MAXT + r] = b.lanes[(size_t) lanes[r]].ring[l];
+            ck(cudaMemcpy(b.lane_qsa_rings[(size_t) T], qrings.data(), qrings.size() * sizeof(uint16_t*), cudaMemcpyHostToDevice), "lane qsa rings");
             if (!b.lane_gdn[(size_t) T]) b.lane_gdn[(size_t) T] = dalloc<float*>((size_t) 2 * NL * MAXT);
             std::vector<float*> gdn((size_t) 2 * NL * MAXT, nullptr);
             for (int l = 0; l < NL; ++l)
@@ -1478,6 +1554,7 @@ std::vector<int> Engine::verify_rows(const std::vector<int>& lanes, const std::v
         auto swap_eager = [&] {   // an eager window reads its tables from the eager set, not the slot's (a held graph points at those)
             for (CardBuf* b : cb_) {
                 std::swap(b->lane_rows[(size_t) T], b->eager_tab.lane_rows);
+                std::swap(b->lane_qsa_rings[(size_t) T], b->eager_tab.lane_qsa_rings);
                 std::swap(b->lane_gdn[(size_t) T], b->eager_tab.lane_gdn);
                 std::swap(b->seg_ctl[(size_t) T], b->eager_tab.seg_ctl);
                 std::swap(b->seg_row0[(size_t) T], b->eager_tab.seg_row0);
@@ -1494,6 +1571,14 @@ std::vector<int> Engine::verify_rows(const std::vector<int>& lanes, const std::v
                 lane_row_extra(rows.data(), r, LD);
             }
             ck(cudaMemcpy(b.lane_rows[(size_t) T], rows.data(), rows.size() * sizeof(const int*), cudaMemcpyHostToDevice), "lane rows");
+            if (!b.lane_qsa_rings[(size_t) T]) b.lane_qsa_rings[(size_t) T] = dalloc<uint16_t*>((size_t) NL * MAXT);
+            std::vector<uint16_t*> qrings((size_t) NL * MAXT, nullptr);
+            for (int r = 0; r < T; ++r) {
+                const LaneDev& LD = b.lanes[(size_t) lanes[(size_t) sg.row_lane[(size_t) r]]];
+                for (int l = 0; l < NL; ++l)
+                    if (is_attn(l)) qrings[(size_t) l * MAXT + r] = LD.ring[l];
+            }
+            ck(cudaMemcpy(b.lane_qsa_rings[(size_t) T], qrings.data(), qrings.size() * sizeof(uint16_t*), cudaMemcpyHostToDevice), "lane qsa rings");
             if (!b.lane_gdn[(size_t) T]) b.lane_gdn[(size_t) T] = dalloc<float*>((size_t) 2 * NL * MAXT);
             if (!b.seg_ctl[(size_t) T]) b.seg_ctl[(size_t) T] = dalloc<const int*>(MAXT);
             if (!b.seg_row0[(size_t) T]) b.seg_row0[(size_t) T] = dalloc<int>(MAXT);
@@ -1977,19 +2062,61 @@ std::vector<int> Engine::draft_lanes(const std::vector<DraftReq>& reqs) {
         }
     }
     last_lane_cands.assign((size_t) nl, {});
-    for (int c = 0; c < NCARD; ++c) {
-        CardBuf& b = *cb_[c];
-        ck(cudaSetDevice(b.dev), "set");
+    const bool compact_head = mtp_lanes_compact_head(T, nl);
+    static const bool draft_graph_env = env_flag("FNX_BATCH_DRAFT_GRAPH");
+    bool any_cands = false, any_mrope = false;
+    for (int i = 0; i < nl; ++i) {
+        any_cands = any_cands || reqs[(size_t) i].cands;
+        any_mrope = any_mrope || cb_[0]->lanes[(size_t) reqs[(size_t) i].lane].mrope != nullptr;
+    }
+    const bool use_graph = draft_graph_env && !any_cands && !any_mrope;
+    std::vector<int> gkey;
+    bool graph_hit = false;
+    if (use_graph) {
+        std::vector<int> g_lanes;
+        g_lanes.reserve((size_t) nl);
+        for (const DraftReq& q : reqs) g_lanes.push_back(q.lane);
+        gkey = graph_key(g_lanes);
+        gkey.push_back(compact_head ? 1 : 0);
+        gkey.push_back(T);
+        for (const DraftReq& q : reqs) {
+            gkey.push_back(q.T);
+            gkey.push_back(q.pen ? 1 : 0);
+        }
+        graph_hit = mtp_lane_graph_ready(T, gkey);
+        if (!graph_hit) mtp_lane_graph_stash(T);
+    }
+    auto upload_mtp_tables = [&](CardBuf& b, const int** dst_rows, uint16_t** dst_rings) {
         std::vector<const int*> rows((size_t) LANE_ROW_COLS * MAXT, nullptr);
+        std::vector<uint16_t*> qrings(MAXT, nullptr);
         for (int i = 0; i < nl; ++i)
             for (int t = 0; t < reqs[(size_t) i].T; ++t) {
                 const int r = off[(size_t) i] + t;
                 const LaneDev& LD = b.lanes[(size_t) reqs[(size_t) i].lane];
                 rows[(size_t) r] = b.mtp_row_pos + r;
                 rows[(size_t) (MAXT + r)] = LD.pt;
+                qrings[(size_t) r] = LD.mtp_ring;
                 lane_row_extra(rows.data(), r, LD);
             }
-        ck(cudaMemcpy(b.mtp_lane_rows, rows.data(), rows.size() * sizeof(const int*), cudaMemcpyHostToDevice), "draft lane rows");
+        ck(cudaMemcpy(dst_rows, rows.data(), rows.size() * sizeof(const int*), cudaMemcpyHostToDevice), "draft lane rows");
+        ck(cudaMemcpy(dst_rings, qrings.data(), qrings.size() * sizeof(uint16_t*), cudaMemcpyHostToDevice), "draft lane qsa rings");
+    };
+    for (int c = 0; c < NCARD; ++c) {
+        CardBuf& b = *cb_[c];
+        ck(cudaSetDevice(b.dev), "set");
+        if (use_graph) {
+            if (!b.mtp_lane_rows_slots[(size_t) T]) b.mtp_lane_rows_slots[(size_t) T] = dalloc<const int*>((size_t) LANE_ROW_COLS * MAXT);
+            if (!b.mtp_lane_qsa_rings_slots[(size_t) T]) b.mtp_lane_qsa_rings_slots[(size_t) T] = dalloc<uint16_t*>(MAXT);
+            b.mtp_lane_rows = b.mtp_lane_rows_slots[(size_t) T];
+            b.mtp_lane_qsa_rings = b.mtp_lane_qsa_rings_slots[(size_t) T];
+            if (!graph_hit) upload_mtp_tables(b, b.mtp_lane_rows, b.mtp_lane_qsa_rings);
+        } else {
+            if (!b.mtp_lane_rows_slots[0]) b.mtp_lane_rows_slots[0] = dalloc<const int*>((size_t) LANE_ROW_COLS * MAXT);
+            if (!b.mtp_lane_qsa_rings_slots[0]) b.mtp_lane_qsa_rings_slots[0] = dalloc<uint16_t*>(MAXT);
+            b.mtp_lane_rows = b.mtp_lane_rows_slots[0];
+            b.mtp_lane_qsa_rings = b.mtp_lane_qsa_rings_slots[0];
+            upload_mtp_tables(b, b.mtp_lane_rows, b.mtp_lane_qsa_rings);
+        }
         for (int i = 0; i < nl; ++i) {
             const DraftReq& q = reqs[(size_t) i];
             ck(cudaMemcpyAsync(b.mtp_src + (size_t) off[(size_t) i] * ROW_W, draft_src(b, q.from_main) + (size_t) q.src_row * ROW_W, (size_t) q.T * ROW_W * 4,
@@ -2010,13 +2137,38 @@ std::vector<int> Engine::draft_lanes(const std::vector<DraftReq>& reqs) {
             }
         ck(cudaEventRecord(b.ev0, b.st), "event");
     }
-    mtp_enqueue_lanes(reqs, T);
+    const int out_rows = compact_head ? nl : T;
+    if (use_graph) {
+        if (!graph_hit) {
+            const auto tc = std::chrono::steady_clock::now();
+            for (int c = 0; c < NCARD; ++c) {
+                ck(cudaSetDevice(cb_[c]->dev), "set");
+                ck(cudaStreamBeginCapture(cb_[c]->st, cudaStreamCaptureModeRelaxed), "begin capture");
+            }
+            mtp_enqueue_lanes(reqs, T);
+            for (int c = 0; c < NCARD; ++c) {
+                ck(cudaSetDevice(cb_[c]->dev), "set");
+                cudaGraph_t g;
+                ck(cudaStreamEndCapture(cb_[c]->st, &g), "end capture");
+                install_graph(cb_[c]->mtp_lane_graphs[(size_t) T], g, gkey);
+                cb_[c]->mtp_lane_slot_used[(size_t) T] = ++graph_tick_;
+            }
+            ++cap_stat[1].n;
+            cap_stat[1].ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tc).count();
+        }
+        for (int c = 0; c < NCARD; ++c) {
+            ck(cudaSetDevice(cb_[c]->dev), "set");
+            ck(cudaGraphLaunch(cb_[c]->mtp_lane_graphs[(size_t) T].exec, cb_[c]->st), "draft graph launch");
+        }
+    } else {
+        mtp_enqueue_lanes(reqs, T);
+    }
     for (int c = 0; c < NCARD; ++c) {
         CardBuf& b = *cb_[c];
         ck(cudaSetDevice(b.dev), "set");
         ck(cudaEventRecord(b.ev1, b.st), "event");
-        ck(cudaMemcpyAsync(h_.bv + (size_t) c * MAXT, b.mtp_bv, (size_t) T * 4, cudaMemcpyDeviceToHost, b.st), "draft v");
-        ck(cudaMemcpyAsync(h_.bi + (size_t) c * MAXT, b.mtp_bi, (size_t) T * 4, cudaMemcpyDeviceToHost, b.st), "draft i");
+        ck(cudaMemcpyAsync(h_.bv + (size_t) c * MAXT, b.mtp_bv, (size_t) out_rows * 4, cudaMemcpyDeviceToHost, b.st), "draft v");
+        ck(cudaMemcpyAsync(h_.bi + (size_t) c * MAXT, b.mtp_bi, (size_t) out_rows * 4, cudaMemcpyDeviceToHost, b.st), "draft i");
         ck(cudaMemcpyAsync(&h_.err[c], err_word(b), 4, cudaMemcpyDeviceToHost, b.st), "window err");
         const MtpCard& mc = mtp_->cards[c];
         for (int i = 0; i < nl; ++i)
@@ -2055,7 +2207,7 @@ std::vector<int> Engine::draft_lanes(const std::vector<DraftReq>& reqs) {
     }
     std::vector<int> out((size_t) nl);
     for (int i = 0; i < nl; ++i) {
-        const int row = off[(size_t) i] + reqs[(size_t) i].T - 1;
+        const int row = compact_head ? i : (off[(size_t) i] + reqs[(size_t) i].T - 1);
         int best = 0;
         for (int c = 1; c < NCARD; ++c)
             if (mtp_->cards[c].dv1 > mtp_->cards[c].dv0 && h_.bv[(size_t) c * MAXT + row] > h_.bv[(size_t) best * MAXT + row]) best = c;

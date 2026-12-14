@@ -228,6 +228,8 @@ void set_prompt_rows(int rows);
 // the indexer's per-row steps alone, for rows already projected (y): the query, the raw keys, the completed blocks
 void qsa_index(const float* y, const float* qn, const float* kn, uint16_t* ring, uint16_t* pooled, const KvPages& g, float* q, const int* pos0, int T,
                float eps, Rope base, void* st);
+void qsa_index_lanes(const float* y, const float* qn, const float* kn, uint16_t* const* rings, uint16_t* pooled, const KvPages& g, float* q,
+                     const LaneRows& lr, int T, float eps, Rope base, void* st);
 // the scores and the selection of rows whose query is in q
 void qsa_select(const float* q, const uint16_t* pooled, const KvPages& g, float* scores, int* cells, int* n_cells, int max_pools, const int* pos0, int T,
                 int card, void* st, int selection_stride = 0);
@@ -261,7 +263,8 @@ void attn(const float* qg, const uint16_t* kc, const uint16_t* vc, const KvPages
 // position on its lane's pages (lr; cells / n_cells and qg indexed by the row), attn_finish the merge across the cards
 void attn_part_lanes(const float* qg, const uint16_t* kc, const uint16_t* vc, const KvPages& g, const LaneRows& lr, int T, float* scratch,
                      void* st, const int* cells, const int* n_cells, int card);
-void attn_finish(const float* qg, float* out, const AttRing& ar, const unsigned* tag, int call, int T, float* scratch, void* st);
+void attn_finish(const float* qg, float* out, const AttRing& ar, const unsigned* tag, int call, int T, float* scratch, void* st,
+                 void* q8_out = nullptr);
 // the indexer's projection alone (qsa with wq set does it first)
 void qsa_proj(const uint16_t* wq, const uint16_t* wk, const float* x, float* y, int T, void* st);
 // the same over a prompt chunk of C rows at positions *pos0 + t, in two parts around an exchange the caller makes:
@@ -280,6 +283,8 @@ void kv_append(const float* k, const float* v, uint16_t* kc, uint16_t* vc, const
 // attn_prep (NQH, NKVH) and kv_append in one launch, the same values
 void attn_prep_append(float* qg, float* k, const float* v, const float* q_norm, const float* k_norm, uint16_t* kc, uint16_t* vc,
                       const KvPages& g, int card, int T, const int* pos0, float eps, Rope base, void* st);
+void attn_prep_append_lanes(float* qg, float* k, const float* v, const float* q_norm, const float* k_norm, uint16_t* kc, uint16_t* vc,
+                            const KvPages& g, int card, const LaneRows& lr, int T, float eps, Rope base, void* st);
 // cnt[e] += how many of the n picks in topi are expert e (FNX_ROUTE_COUNT's tallies)
 void route_count(const int* topi, int n, unsigned* cnt, void* st);
 // FNX_PREFETCH_PROBE: guess = the top 10 of T rows of NEXP logits; score: cnt[0..6] += the window's distinct experts

@@ -111,23 +111,38 @@ struct CardBuf {
         cudaGraphExec_t exec = nullptr;
         std::vector<int> key;
         const int** lane_rows = nullptr;
+        uint16_t** lane_qsa_rings = nullptr;
         float** lane_gdn = nullptr;
         const int** seg_ctl = nullptr;
         int* seg_row0 = nullptr;
         unsigned long used = 0;   // the engine's tick of its last use
     };
+    struct MtpGraphEntry {
+        cudaGraphExec_t exec = nullptr;
+        std::vector<int> key;
+        const int** mtp_lane_rows = nullptr;
+        uint16_t** mtp_lane_qsa_rings = nullptr;
+        unsigned long used = 0;
+    };
     // FNX_CAPTURE_AFTER: the tables of a window run without a graph (verify_rows' eager windows); they stand in for the slot's while it runs
     struct EagerTab {
         const int** lane_rows = nullptr;
+        uint16_t** lane_qsa_rings = nullptr;
         float** lane_gdn = nullptr;
         const int** seg_ctl = nullptr;
         int* seg_row0 = nullptr;
     } eager_tab;
     std::vector<std::vector<GraphEntry>> batch_cache = std::vector<std::vector<GraphEntry>>(MAXT + 1);
     std::vector<unsigned long> batch_slot_used = std::vector<unsigned long>(MAXT + 1, 0);
+    std::vector<GraphSlot> mtp_lane_graphs = std::vector<GraphSlot>(MAXT + 1);
+    std::vector<std::vector<MtpGraphEntry>> mtp_lane_cache = std::vector<std::vector<MtpGraphEntry>>(MAXT + 1);
+    std::vector<unsigned long> mtp_lane_slot_used = std::vector<unsigned long>(MAXT + 1, 0);
+    std::vector<const int**> mtp_lane_rows_slots = std::vector<const int**>(MAXT + 1, nullptr);
+    std::vector<uint16_t**> mtp_lane_qsa_rings_slots = std::vector<uint16_t**>(MAXT + 1, nullptr);
     // batch_graphs[T]'s lane rows (LaneRows): [MAXT] each row's lane's ctl, then [MAXT] its page table; written when
     // the graph is captured, read by it
     std::vector<const int**> lane_rows = std::vector<const int**>(MAXT + 1, nullptr);
+    std::vector<uint16_t**> lane_qsa_rings = std::vector<uint16_t**>(MAXT + 1, nullptr);
     // and its rows' recurrent state then conv history per layer (GdnLanes): [NL][MAXT] S, then [NL][MAXT] hist
     std::vector<float**> lane_gdn = std::vector<float**>(MAXT + 1, nullptr);
     // a verify_rows() graph's (in batch_graphs[T], its key telling it from step()'s): lane_rows' positions point into
@@ -144,6 +159,7 @@ struct CardBuf {
     // the batched draft layer (Engine::draft_lanes): per lane [pos0, tag], per row its cell, and the rows' pointer table (the main window's lane_rows, for the draft rows)
     int *mtp_lctl = nullptr, *mtp_row_pos = nullptr;
     const int** mtp_lane_rows = nullptr;
+    uint16_t** mtp_lane_qsa_rings = nullptr;
     // per lane of a batched draft window: the last row's penalties and (cands) its TOPK_N candidates
     int *mtp_pen_l = nullptr, *mtp_tk_i_l = nullptr;
     float *mtp_pen_par_l = nullptr, *mtp_tk_v_l = nullptr;

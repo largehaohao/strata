@@ -2106,6 +2106,17 @@ void qsa_index(const float* y, const float* qn, const float* kn, uint16_t* ring,
     ck_launch("qsa_index");
 }
 
+void qsa_index_lanes(const float* y, const float* qn, const float* kn, uint16_t* const* rings, uint16_t* pooled, const KvPages& g, float* q,
+                     const LaneRows& lr, int T, float eps, Rope base, void* st) {
+    if (!lr.pos || !lr.pt || !rings) throw std::runtime_error("qsa_index_lanes: no lane rows");
+    cudaStream_t s = (cudaStream_t) st;
+    __half* const* r = reinterpret_cast<__half* const*>(rings);
+    __half* pl = reinterpret_cast<__half*>(pooled);
+    k_idx_prep_lanes<<<dim3(T, QSA_HEADS + 1), QSA_DIM, 0, s>>>(y, qn, r, qsa_ring, q, lr, eps, base);
+    k_idx_pool_lanes<<<T, QSA_DIM, 0, s>>>(r, qsa_ring, kn, pl, g, lr, eps, base);
+    ck_launch("qsa_index_lanes");
+}
+
 static void qsa_select_positions(const float* scores, int* cells, int* n_cells, int max_pools, const int* pos0,
                                  LaneRows lr, int T, int stride, int card, cudaStream_t s) {
     if (!attn_head_split()) {
@@ -2336,12 +2347,23 @@ void attn_part_lanes(const float* qg, const uint16_t* kc16, const uint16_t* vc16
     ck_launch("attn lanes");
 }
 
-void attn_finish(const float* qg, float* out, const AttRing& ar, const unsigned* tag, int call, int T, float* scratch, void* st) {
+void attn_finish(const float* qg, float* out, const AttRing& ar, const unsigned* tag, int call, int T, float* scratch, void* st,
+                 void* q8_out) {
     ring_call_check(call, "attn_finish");
     AttPart* mz = reinterpret_cast<AttPart*>(scratch + (size_t) ATT_ROWS * NQH * ATT_SPLITS * HD);
     float* part = scratch + (size_t) ATT_ROWS * NQH * ATT_SPLITS * (HD + 2);
     cudaStream_t s = (cudaStream_t) st;
     if (attn_head_split()) {
+        static const bool fuse_q8 = env_flag("FNX_ATTN_FUSE_Q8");
+        if (fuse_q8 && q8_out) {
+            int8_t* tq = nullptr;
+            float* td = nullptr;
+            twin_of(q8_out, ATT_OWN * HD, tq, td);
+            k_attn_local_merge_q8<<<dim3(ATT_OWN, T), HD, 0, s>>>(scratch, mz, qg, out, (block_q8_1*) q8_out, tq, td, T,
+                                                                   ar.onehop ? 0 : 1 - ar.card);
+            ck_launch("attn head finish fused q8");
+            return;
+        }
         k_attn_local_head<<<dim3(ATT_OWN, T, 2), HD, 0, s>>>(scratch, mz, part, T);
         k_attn_merge_head<<<dim3(ATT_OWN, T), HD, 0, s>>>(qg, part, out, T, ar.onehop ? 0 : 1 - ar.card);
         ck_launch("attn head finish");
@@ -3055,6 +3077,14 @@ void attn_prep_append(float* qg, float* k, const float* v, const float* q_norm, 
     k_attn_prep_append<<<dim3((qg ? NQH : 0) + 2 * NKVH, T), HD, 0, (cudaStream_t) st>>>(qg, k, v, q_norm, k_norm, reinterpret_cast<__half*>(kc),
                                                                           reinterpret_cast<__half*>(vc), g, card, pos0, eps, base);
     ck_launch("attn_prep_append");
+}
+void attn_prep_append_lanes(float* qg, float* k, const float* v, const float* q_norm, const float* k_norm, uint16_t* kc, uint16_t* vc,
+                            const KvPages& g, int card, const LaneRows& lr, int T, float eps, Rope base, void* st) {
+    if (!attn_head_split()) throw std::runtime_error("attn_prep_append_lanes requires FNX_ATTN_HEAD_SPLIT");
+    if (!lr.pos || !lr.pt) throw std::runtime_error("attn_prep_append_lanes: no lane rows");
+    k_attn_prep_append_head<<<dim3((qg ? ATT_OWN : 0) + 2, T), HD, 0, (cudaStream_t) st>>>(qg, k, v, q_norm, k_norm,
+        reinterpret_cast<__half*>(kc), reinterpret_cast<__half*>(vc), g, card, nullptr, eps, base, lr);
+    ck_launch("attn prep append heads lanes");
 }
 }  // namespace fnx
 #endif

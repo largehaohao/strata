@@ -8,6 +8,7 @@
 #include <vector>
 
 #include "batch_plan.hpp"
+#include "lookup.hpp"
 #include "session.hpp"
 
 namespace fnx {
@@ -28,6 +29,7 @@ struct BatchLane {
     Dist shadow_q;
     // per draft position, decayed: how often a draft got there and how often it stood, for chains and for lookups
     std::vector<double> tried, stood, lk_tried, lk_stood;
+    LookupIndex lk_idx;
     int idle = 0;              // DFlash2: windows since its drafter last ran (a lane with no drafts planned only banks its taps)
     long offered = 0, accepted = 0;   // drafts over its reply
     // a reply from its next window on: ctx the conversation so far, the next row's token last; no drafts yet
@@ -83,6 +85,7 @@ private:
     void draft_df2(const std::vector<BatchLane*>& lanes, const std::vector<int>& going, const std::vector<int>& r0, const std::vector<std::vector<int>>& got,
                    const std::vector<std::vector<int>>& look, const std::vector<int>& plan, const std::vector<int>& chain_room);
     bool batched_draft_ = false;
+    bool batched_cost_ = false;
 };
 
 }  // namespace fnx

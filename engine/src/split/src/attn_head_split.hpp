@@ -18,8 +18,16 @@ inline bool attn_head_split() {
 inline int attn_projected_q_heads() { return attn_head_split() ? NQH / NCARD : NQH; }
 inline int attn_projected_kv_heads() { return attn_head_split() ? 1 : NKVH; }
 inline int attn_position_partitions() { return attn_head_split() ? 2 : 1; }
+inline bool attn_head_split_batch() {
+    static const bool enabled = [] {
+        const long long v = env_int("FNX_ATTN_HEAD_SPLIT_BATCH", 0);
+        if (v != 0 && v != 1) throw std::runtime_error("FNX_ATTN_HEAD_SPLIT_BATCH: expected 0 or 1");
+        return v != 0;
+    }();
+    return enabled;
+}
 inline void attn_head_check_runtime(int lanes, bool batched_drafts) {
-    if (attn_head_split() && (lanes != 1 || batched_drafts))
+    if (attn_head_split() && !attn_head_split_batch() && (lanes != 1 || batched_drafts))
         throw std::runtime_error("FNX_ATTN_HEAD_SPLIT requires one lane and FNX_BATCH_DRAFTS=0");
 }
 }  // namespace fnx

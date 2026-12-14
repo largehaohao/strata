@@ -54,6 +54,7 @@ void BatchLane::start(int lane_, const Sampling& s_, const std::mt19937_64& rng_
     stood.assign(MAXT, CHAIN_PRIOR);
     lk_tried.assign(MAXT, 1.0);
     lk_stood.assign(MAXT, LOOKUP_PRIOR);
+    lk_idx = LookupIndex{};
     offered = accepted = 0;
 }
 
@@ -84,6 +85,14 @@ BatchDecoder::BatchDecoder(Engine& e, int K, int lookup_k, std::vector<int> eos,
     horizon_ = (double) horizon;
     if (e_.warm_capture_ms > 0.0) capture_ms_ = e_.warm_capture_ms;   // FNX_PRECAP: the capture's measured cost, not the default
     trace_ = env_int("FNX_BATCH_TRACE", 0) != 0;
+    batched_cost_ = env_flag("FNX_BATCH_COST_BATCHED");
+    cost_.round_ms = env_num("FNX_BATCH_ROUND_MS", cost_.round_ms);
+    cost_.row_lo = env_num("FNX_BATCH_ROW_LO", cost_.row_lo);
+    cost_.row_hi = env_num("FNX_BATCH_ROW_HI", cost_.row_hi);
+    cost_.call_ms = env_num("FNX_BATCH_CALL_MS", cost_.call_ms);
+    cost_.chain_ms = env_num("FNX_BATCH_CHAIN_MS", cost_.chain_ms);
+    cost_.group_ms = env_num("FNX_BATCH_GROUP_MS", cost_.group_ms);
+    cost_.knee = (int) env_int("FNX_BATCH_KNEE", cost_.knee);
 }
 
 bool BatchDecoder::is_eos(int t) const { return std::find(eos_.begin(), eos_.end(), t) != eos_.end(); }
@@ -264,12 +273,40 @@ void BatchDecoder::draft_next(const std::vector<BatchLane*>& lanes, const std::v
     if (going.empty()) return;
     const bool mtp = mode_ == BatchDrafts::mtp;
     const bool df2 = mtp && e_.df2_on();   // the draft source of the 'mtp' mode is DFlash2 when it is attached
+    static const bool indexed = env_flag("FNX_LOOKUP_INDEX");
+    static const int search = [] {
+        const auto n = env_int("FNX_LOOKUP_SEARCH", 0);
+        if (n < 0 || n > 64) throw std::runtime_error("FNX_LOOKUP_SEARCH: expected 0..64");
+        return (int) n;
+    }();
+    static const int lookup_cons = [] {
+        const int n = (int) env_int("FNX_LOOKUP_CONS", 0);
+        if (n < 0) throw std::runtime_error("FNX_LOOKUP_CONS: expected >= 0");
+        return n;
+    }();
+    static const bool lookup_shadow = env_flag("FNX_LOOKUP_SHADOW");
+    static const int num_draft = [] {
+        const int n = (int) env_int("FNX_NUM_DRAFT", -1);
+        if (n < -1) throw std::runtime_error("FNX_NUM_DRAFT: expected >= -1");
+        return n;
+    }();
+    const int max_host = LK_ > 0 ? LK_ : std::min(MAXT - 1, K_);
     std::vector<std::vector<int>> look(going.size());
     std::vector<int> chain_room(going.size());
     std::vector<RowOffer> offers(going.size());
     for (size_t g = 0; g < going.size(); ++g) {
         BatchLane& L = *lanes[(size_t) going[g]];
-        look[g] = lookup_drafts(L.ctx, LK_, -1);
+        std::vector<int> num_r;
+        if (num_draft >= 0 && max_host > 0)
+            num_r = numeric_progression_draft(L.ctx, num_draft, std::min(max_host, MAXT - 1), Engine::IMAGE_TOK);
+        std::vector<int> lk_r;
+        if (LK_ > 0 && L.ctx.size() > 3) {
+            lk_r = (lookup_cons > 0 || lookup_shadow)
+                ? lookup_drafts_cons(L.ctx, LK_, -1, search, Engine::IMAGE_TOK, lookup_cons, indexed ? &L.lk_idx : nullptr,
+                                     lookup_shadow)
+                : lookup_drafts(L.ctx, LK_, -1, search, Engine::IMAGE_TOK, indexed ? &L.lk_idx : nullptr);
+        }
+        look[g] = (!num_r.empty() && num_r.size() >= lk_r.size()) ? std::move(num_r) : std::move(lk_r);
         // a chain's draft j writes the draft layer's cell at the lane's position - 1 + j: within the pages the lane holds
         // (taking a page here could find the pool empty; the next window's own pages come before it runs). Either way
         // the window's rows take positions pos .. pos + drafts, inside the context (as Session::generate clamps them)
@@ -290,7 +327,8 @@ void BatchDecoder::draft_next(const std::vector<BatchLane*>& lanes, const std::v
     const int ng = (int) going.size();
     static const double df2_call_ms = env_num("FNX_DF2_CALL_MS", 2.5);   // one lane's drafter round (about 3 ms alone, overlapped between lanes)
     for (RowOffer& of : offers) of.first_ms = df2 ? df2_call_ms : 0.0;   // (a lane that drafts nothing banks its taps and pays no round)
-    const double base = cost_.round_ms + cost_.rows_ms(ng) + (mtp && !df2 ? cost_.call_ms * ng : 0.0);
+    const double base = cost_.round_ms + cost_.rows_ms(ng) +
+                        (mtp && !df2 ? cost_.call_ms * ((batched_draft_ && batched_cost_) ? 1 : ng) : 0.0);
     std::vector<int> plan;
     if (fixed_ >= 0) {
         for (const RowOffer& of : offers) plan.push_back(std::min(fixed_, of.avail));

@@ -96,6 +96,37 @@ __global__ void __launch_bounds__(QSA_DIM) k_idx_pool(const __half* ring, int ri
     pooled[kvp_block(g, j) + i] = __float2half_rn(idx_norm_rope(v, kn, p - (QSA_POOL - 1), eps, base, sh, buf));
 }
 
+__global__ void __launch_bounds__(QSA_DIM) k_idx_prep_lanes(const float* __restrict__ y, const float* __restrict__ qn,
+                                                            __half* const* rings, int ring_rows, float* __restrict__ q,
+                                                            LaneRows lr, float eps, Rope base) {
+    const int t = blockIdx.x, part = blockIdx.y, i = threadIdx.x, p = *lr.pos[t];
+    __shared__ float sh[32];
+    __shared__ float buf[QSA_DIM];
+    const float* yt = y + (size_t) t * QSA_ROWS;
+    if (part < QSA_HEADS) {
+        q[(size_t) t * QSA_HEADS * QSA_DIM + part * QSA_DIM + i] =
+            idx_norm_rope(yt[part * QSA_DIM + i], qn, p, eps, base, sh, buf);
+    } else {
+        rings[t][(size_t) (p % ring_rows) * QSA_DIM + i] = __float2half_rn(yt[QSA_HEADS * QSA_DIM + i]);
+    }
+}
+
+__global__ void __launch_bounds__(QSA_DIM) k_idx_pool_lanes(const __half* const* rings, int ring_rows, const float* __restrict__ kn,
+                                                            __half* pooled, KvPages g, LaneRows lr, float eps, Rope base) {
+    const int t = blockIdx.x, i = threadIdx.x, p = *lr.pos[t];
+    if ((p + 1) % QSA_POOL != 0) return;
+    g = row_pages(g, lr, t);
+    const __half* ring = rings[t];
+    __shared__ float sh[32];
+    __shared__ float buf[QSA_DIM];
+    float v = 0.f;
+#pragma unroll
+    for (int m = 0; m < QSA_POOL; ++m) v += __half2float(ring[(size_t) ((p - (QSA_POOL - 1) + m) % ring_rows) * QSA_DIM + i]);
+    v *= 1.0f / (float) QSA_POOL;
+    const int j = (p + 1) / QSA_POOL - 1;
+    pooled[kvp_block(g, j) + i] = __float2half_rn(idx_norm_rope(v, kn, p - (QSA_POOL - 1), eps, base, sh, buf));
+}
+
 // k_idx_prep and k_idx_pool in one launch: parts 0 .. QSA_HEADS as k_idx_prep's, part QSA_HEADS + 1 k_idx_pool's, which
 // takes the window's own raw keys from y (rounded to f16 as the ring holds them) and the earlier ones from the ring
 __global__ void __launch_bounds__(QSA_DIM) k_idx_prep_pool(const float* __restrict__ y, const float* __restrict__ qn,

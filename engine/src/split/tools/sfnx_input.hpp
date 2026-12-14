@@ -14,7 +14,7 @@
 
 namespace sfnx {
 
-constexpr int MAX_SLOTS = 8;
+constexpr int MAX_SLOTS = 16;
 
 // stdin: STOP, BSTOP <slot> and BYIELD <slot> act the moment they arrive; every other line is queued with its number
 // (request lines are counted in arrival order). A flag holds the number of the latest request it is for, so nothing ever

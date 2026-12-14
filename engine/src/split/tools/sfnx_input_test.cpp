@@ -127,7 +127,7 @@ int main() {
         expect(f.in.yielded(3, f.q[1].second), "BYIELD for a BGEN's slot acts on that BGEN");
     }
     {
-        Fed f("BSTOP 9\nBYIELD -1\nGEN 5 1\n");
+        Fed f("BSTOP 16\nBYIELD -1\nGEN 5 1\n");
         expect(f.q.size() == 1 && f.q[0].first == "GEN 5 1", "BSTOP / BYIELD outside the slots are dropped, not queued");
         expect(f.q[0].second == 1, "and take no request number");
     }

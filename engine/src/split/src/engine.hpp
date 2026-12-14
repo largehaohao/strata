@@ -372,6 +372,8 @@ private:
     // batch_graph_stash: before a capture, the slot's graph goes to the cache
     bool batch_graph_ready(int T, const std::vector<int>& key);
     void batch_graph_stash(int T);
+    bool mtp_lane_graph_ready(int T, const std::vector<int>& key);
+    void mtp_lane_graph_stash(int T);
     unsigned long graph_tick_ = 0;
     // FNX_CAPTURE_AFTER=N (N >= 2): a layout without a graph runs eagerly (its kernels launched one by one, no capture) until it has been
     // seen N times, and is captured then; 0 (default): captured at first sight. warm_graphs() always captures
@@ -419,6 +421,7 @@ private:
     void df2_forget(int lane);       // the lane's sequence changed: drafter ring and host ring empty
     void df2_prompt_tap(int slot, int pos_first, int row, int n, CardBuf& b, const float* R, const float* bo, const float* inj);
     int mtp_head_mode_ = 0;  // per-call draft head, including opt-in sampled proposals
+    bool mtp_lanes_compact_head(int T, int nl) const;
     void mtp_enqueue(int T, bool head, bool candidates, bool skip_pen = false, bool graph_topk = false, bool greedy_pkt = false);
     void mtp_enqueue_lanes(const std::vector<DraftReq>& reqs, int T);
     const Mtp* mtp_ = nullptr;
