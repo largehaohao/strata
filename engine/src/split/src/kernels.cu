@@ -3469,7 +3469,7 @@ void gu_sd_q4_0(int T, const DW& A, size_t sa, const Job* jobs, const int* njobs
                 cudaStream_t s, const Q8S& sh_down, int sh_ffs, const float* sh_gu, float* sh_out);
 void down_sh_q4_0_q2_0(bool packed_q2, const DW& A, size_t sa, const Job* jobs, const int* njobs, int njobs_max, const float* gu,
                        float* out, cudaStream_t s, int T, const Q8S& sh_down, int sh_ffs, const float* sh_gu, void* sh_hq,
-                       float* sh_out, bool fuse_sh_gu, bool hq_ready);
+                       float* sh_out, bool fuse_sh_gu, bool hq_ready, const MoeRingPush* ring_push = nullptr);
 void big_q4_0_q2_0(bool packed_q2, bool down, const DW& A, size_t sa, const BigJob* jobs, const int* njobs, int njobs_cap,
                    const void* in, float* out, cudaStream_t s);
 
@@ -3483,7 +3483,7 @@ void big_q4_0_q2_0(bool packed_q2, bool down, const DW& A, size_t sa, const BigJ
 #define FNX_DECL_STD_DOWN_SH(name) \
     void down_sh_##name(const DW& A, size_t sa, const Job* jobs, const int* njobs, int njobs_max, const float* gu, float* out, \
                         cudaStream_t s, int T, const Q8S& sh_down, int sh_ffs, const float* sh_gu, void* sh_hq, float* sh_out, \
-                        bool fuse_sh_gu, bool hq_ready);
+                        bool fuse_sh_gu, bool hq_ready, const MoeRingPush* ring_push = nullptr);
 #define FNX_DECL_STD_EXP8(name) \
     void exp8_##name(const DW& A, size_t sa, const Job* jobs, const int* njobs, int njobs_max, const block_q8_1* x, \
                      cudaStream_t s, int T, const CacheDownCopy* copy, const CacheGateUpCopy* gu_copy);
@@ -3738,8 +3738,22 @@ bool moe_down_can_fuse_sh(int T, uint32_t down_type, bool hq_ready) {
             return false;
     }
 }
+bool moe_down_ring_can(const Ring& r, int T, uint32_t down_type, int ffs, bool hq_ready) {
+#if FNX_HIP && FNX_NCARD == 2 && !FNX_27B
+    static const int max_t = [] {
+        const long long v = env_int("FNX_FUSE_MOE_RING_MAX_T", 8);
+        if (v < 1 || v > MAXT) throw std::runtime_error("FNX_FUSE_MOE_RING_MAX_T: expected 1.." + std::to_string(MAXT));
+        return (int) v;
+    }();
+    return moe_ring_mode() > 0 && r.peer && T >= 1 && T <= max_t && N == 2048 && ffs == 256 && moe_dn_warp_enabled() &&
+           moe_down_can_fuse_sh(T, down_type, hq_ready);
+#else
+    (void) r; (void) T; (void) down_type; (void) ffs; (void) hq_ready;
+    return false;
+#endif
+}
 void moe_down(const DW& A, size_t sa, const Job* jobs, const int* njobs, int njobs_max, const float* gu, float* part, void* st,
-              const Q8S* sh_down, int sh_ffs, const float* sh_gu, void* sh_hq, float* sh_out, bool hq_ready) {
+              const Q8S* sh_down, int sh_ffs, const float* sh_gu, void* sh_hq, float* sh_out, bool hq_ready, const MoeRingPush* ring_push) {
     if (!sh_down) {
         moe_mm(true, A, sa, jobs, njobs, njobs_max, gu, part, st, 0, nullptr, nullptr, hq_ready);
         return;
@@ -3762,15 +3776,15 @@ void moe_down(const DW& A, size_t sa, const Job* jobs, const int* njobs, int njo
     if (fuse_sh_gu) sd.gu = sh_gu;
     else if (hq_ready) swiglu_stacked_q8_1(sh_gu, sh_hq, sh_ffs, T, st);
     switch (A.type) {
-        case T_Q4_K: moe_down_sh_launch<T_Q4_K>(w, jobs, njobs, njobs_max, gu, part, s, T, sd, sh_gu, (block_q8_1*) sh_hq, hq_ready); break;
-        case T_Q5_K: moe_part::down_sh_q5_k(A, sa, jobs, njobs, njobs_max, gu, part, s, T, *sh_down, sh_ffs, sh_gu, sh_hq, sh_out, fuse_sh_gu, hq_ready); break;
-        case T_Q6_K: moe_part::down_sh_q6_k(A, sa, jobs, njobs, njobs_max, gu, part, s, T, *sh_down, sh_ffs, sh_gu, sh_hq, sh_out, fuse_sh_gu, hq_ready); break;
-        case T_Q5_1: moe_part::down_sh_q5_1(A, sa, jobs, njobs, njobs_max, gu, part, s, T, *sh_down, sh_ffs, sh_gu, sh_hq, sh_out, fuse_sh_gu, hq_ready); break;
-        case T_Q5_0: moe_part::down_sh_q5_0(A, sa, jobs, njobs, njobs_max, gu, part, s, T, *sh_down, sh_ffs, sh_gu, sh_hq, sh_out, fuse_sh_gu, hq_ready); break;
-        case T_Q4_0: moe_part::down_sh_q4_0_q2_0(false, A, sa, jobs, njobs, njobs_max, gu, part, s, T, *sh_down, sh_ffs, sh_gu, sh_hq, sh_out, fuse_sh_gu, hq_ready); break;
-        case T_Q2_0: moe_part::down_sh_q4_0_q2_0(true, A, sa, jobs, njobs, njobs_max, gu, part, s, T, *sh_down, sh_ffs, sh_gu, sh_hq, sh_out, fuse_sh_gu, hq_ready); break;
-        case T_Q8_0: moe_part::down_sh_q8_0(A, sa, jobs, njobs, njobs_max, gu, part, s, T, *sh_down, sh_ffs, sh_gu, sh_hq, sh_out, fuse_sh_gu, hq_ready); break;
-        case T_IQ4_NL: moe_part::down_sh_iq4_nl(A, sa, jobs, njobs, njobs_max, gu, part, s, T, *sh_down, sh_ffs, sh_gu, sh_hq, sh_out, fuse_sh_gu, hq_ready); break;
+        case T_Q4_K: moe_down_sh_launch<T_Q4_K>(w, jobs, njobs, njobs_max, gu, part, s, T, sd, sh_gu, (block_q8_1*) sh_hq, hq_ready, ring_push); break;
+        case T_Q5_K: moe_part::down_sh_q5_k(A, sa, jobs, njobs, njobs_max, gu, part, s, T, *sh_down, sh_ffs, sh_gu, sh_hq, sh_out, fuse_sh_gu, hq_ready, ring_push); break;
+        case T_Q6_K: moe_part::down_sh_q6_k(A, sa, jobs, njobs, njobs_max, gu, part, s, T, *sh_down, sh_ffs, sh_gu, sh_hq, sh_out, fuse_sh_gu, hq_ready, ring_push); break;
+        case T_Q5_1: moe_part::down_sh_q5_1(A, sa, jobs, njobs, njobs_max, gu, part, s, T, *sh_down, sh_ffs, sh_gu, sh_hq, sh_out, fuse_sh_gu, hq_ready, ring_push); break;
+        case T_Q5_0: moe_part::down_sh_q5_0(A, sa, jobs, njobs, njobs_max, gu, part, s, T, *sh_down, sh_ffs, sh_gu, sh_hq, sh_out, fuse_sh_gu, hq_ready, ring_push); break;
+        case T_Q4_0: moe_part::down_sh_q4_0_q2_0(false, A, sa, jobs, njobs, njobs_max, gu, part, s, T, *sh_down, sh_ffs, sh_gu, sh_hq, sh_out, fuse_sh_gu, hq_ready, ring_push); break;
+        case T_Q2_0: moe_part::down_sh_q4_0_q2_0(true, A, sa, jobs, njobs, njobs_max, gu, part, s, T, *sh_down, sh_ffs, sh_gu, sh_hq, sh_out, fuse_sh_gu, hq_ready, ring_push); break;
+        case T_Q8_0: moe_part::down_sh_q8_0(A, sa, jobs, njobs, njobs_max, gu, part, s, T, *sh_down, sh_ffs, sh_gu, sh_hq, sh_out, fuse_sh_gu, hq_ready, ring_push); break;
+        case T_IQ4_NL: moe_part::down_sh_iq4_nl(A, sa, jobs, njobs, njobs_max, gu, part, s, T, *sh_down, sh_ffs, sh_gu, sh_hq, sh_out, fuse_sh_gu, hq_ready, ring_push); break;
         default: throw std::runtime_error("moe_down (shared expert): expert type " + std::to_string(A.type) + " not handled");
     }
     ck_launch("moe_down (with the shared expert)");
@@ -3853,10 +3867,10 @@ namespace moe_part {
 #define FNX_DEF_STD_DOWN_SH(name, TA) \
     void down_sh_##name(const DW& A, size_t sa, const Job* jobs, const int* njobs, int njobs_max, const float* gu, float* out, \
                         cudaStream_t s, int T, const Q8S& sh_down, int sh_ffs, const float* sh_gu, void* sh_hq, float* sh_out, \
-                        bool fuse_sh_gu, bool hq_ready) { \
+                        bool fuse_sh_gu, bool hq_ready, const MoeRingPush* ring_push) { \
         moe_down_sh_launch<TA>(moe_make_w(A, sa), jobs, njobs, njobs_max, gu, out, s, T, \
                                moe_make_sd_hq(sh_down, sh_ffs, sh_gu, sh_hq, sh_out, fuse_sh_gu), \
-                               sh_gu, (block_q8_1*) sh_hq, hq_ready); \
+                               sh_gu, (block_q8_1*) sh_hq, hq_ready, ring_push); \
     }
 
 #define FNX_DEF_STD_EXP8(name, TA) \
@@ -3894,11 +3908,11 @@ void gu_sd_q4_0(int T, const DW& A, size_t sa, const Job* jobs, const int* njobs
 }
 void down_sh_q4_0_q2_0(bool packed_q2, const DW& A, size_t sa, const Job* jobs, const int* njobs, int njobs_max, const float* gu,
                        float* out, cudaStream_t s, int T, const Q8S& sh_down, int sh_ffs, const float* sh_gu, void* sh_hq,
-                       float* sh_out, bool fuse_sh_gu, bool hq_ready) {
+                       float* sh_out, bool fuse_sh_gu, bool hq_ready, const MoeRingPush* ring_push) {
     const MoeW w = moe_make_w(A, sa);
     const ShexpDownHq sd = moe_make_sd_hq(sh_down, sh_ffs, sh_gu, sh_hq, sh_out, fuse_sh_gu);
-    if (packed_q2) moe_down_sh_launch<T_Q4_0, true>(w, jobs, njobs, njobs_max, gu, out, s, T, sd, sh_gu, (block_q8_1*) sh_hq, hq_ready);
-    else moe_down_sh_launch<T_Q4_0, false>(w, jobs, njobs, njobs_max, gu, out, s, T, sd, sh_gu, (block_q8_1*) sh_hq, hq_ready);
+    if (packed_q2) moe_down_sh_launch<T_Q4_0, true>(w, jobs, njobs, njobs_max, gu, out, s, T, sd, sh_gu, (block_q8_1*) sh_hq, hq_ready, ring_push);
+    else moe_down_sh_launch<T_Q4_0, false>(w, jobs, njobs, njobs_max, gu, out, s, T, sd, sh_gu, (block_q8_1*) sh_hq, hq_ready, ring_push);
 }
 void big_q4_0_q2_0(bool packed_q2, bool down, const DW& A, size_t sa, const BigJob* jobs, const int* njobs, int njobs_cap,
                    const void* in, float* out, cudaStream_t s) {

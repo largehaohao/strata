@@ -358,6 +358,8 @@ Engine::Engine(Model& m, int max_ctx, int lanes) : m_(m), max_ctx_(max_ctx) {
         b->part = dalloc<float>((size_t) (P + MAXT) * N);
         b->sh_gu = dalloc<float>((size_t) MAXT * 2 * ffs);
         b->sh_hq = dalloc<uint8_t>((size_t) MAXT * q8_1_bytes(ffs));
+        b->moe_ring_cnt = dalloc<unsigned>(64);
+        ck(cudaMemset(b->moe_ring_cnt, 0, 64 * sizeof(unsigned)), "moe ring cnt zero");
         if (!std::getenv("FNX_NO_TWIN")) {
             // the split twins: xq's rows of n <= N columns sit at r q8_1_bytes(n), so r n < P N
             q8_twin(b->xq, (size_t) P * q8_1_bytes(N), dalloc<int8_t>((size_t) P * N), dalloc<float>((size_t) P * N / 32));
@@ -1296,19 +1298,34 @@ void Engine::ffn_half(int T, int call, CardBuf& b, const CardW& w, const LayerW&
     }
     if (prof) vp_stamp(14);
     const DW down = stage_moe(down_source, L.down_e_stride, b.jobs_dn, b.njobs, P, stage, b.moe_stage_ep, b.st, hot);
+    const bool fuse_moe_ring = sh_in_down && moe_down_ring_can(b.ring, T, L.down_e.type, ffs, exp8);
+    MoeRingPush rp{};
+    if (fuse_moe_ring) {
+        rp.r = b.ring;
+        rp.m.part = b.part;
+        rp.m.topw = b.topw;
+        rp.m.logits = b.logits;
+        rp.bo_f = b.bo_f;
+        rp.tag = (const unsigned*) (ctl + 1);
+        rp.tile_cnt = b.moe_ring_cnt;
+        rp.call = call;
+    }
     if (sh_in_down) {
-        moe_down(down, L.down_e_stride, b.jobs_dn, b.njobs, P, b.gu, b.part, b.st, &L.sh_down.s, ffs, b.sh_gu, b.sh_hq, b.part + (size_t) P * N, exp8);
+        moe_down(down, L.down_e_stride, b.jobs_dn, b.njobs, P, b.gu, b.part, b.st, &L.sh_down.s, ffs, b.sh_gu, b.sh_hq, b.part + (size_t) P * N, exp8,
+                 fuse_moe_ring ? &rp : nullptr);
     } else {
         moe_down(down, L.down_e_stride, b.jobs_dn, b.njobs, P, b.gu, b.part, b.st,
                  nullptr, 0, nullptr, nullptr, nullptr, exp8);
     }
     if (!sh_in && !sh_in_down) ck(cudaStreamWaitEvent(b.st, b.join, 0), "join wait");
     if (prof) vp_stamp(15);
-    RingMoe m;
-    m.part = b.part;
-    m.topw = b.topw;
-    m.logits = b.logits;
-    ring_sum(b.ring, b.bo_f, T, (const unsigned*) (ctl + 1), call, b.st, m);
+    if (!fuse_moe_ring) {
+        RingMoe m;
+        m.part = b.part;
+        m.topw = b.topw;
+        m.logits = b.logits;
+        ring_sum(b.ring, b.bo_f, T, (const unsigned*) (ctl + 1), call, b.st, m);
+    }
     if (prof) vp_stamp(16);
 }
 

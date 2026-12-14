@@ -68,6 +68,7 @@
     "FNX_MOE_EXP8": "1",
     "FNX_SH_FUSE_SWIGLU": "1",
     "FNX_MOE_DN_WARP": "1",
+    "FNX_FUSE_MOE_RING": "2",
     "FNX_LOOKUP_SEARCH": "32",
     "FNX_PF_MOE_WIDE": "1",
     "FNX_PF_MOE_FUSED": "1",

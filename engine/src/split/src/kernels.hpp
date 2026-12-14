@@ -364,13 +364,6 @@ void cache_copy(const ExpertCache& ec, int p, const int* list, void* st);
 // pointed back at RAM; from > to: slots [to, from) given back empty); the pool's lent count and hand follow
 void arena_slots(const ExpertCache& ec, int from, int to, void* st);
 // part rows of N from silu(gate) * up of the gu rows; optionally fuses the shared expert's swiglu and down rows
-bool moe_down_can_fuse_sh(int T, uint32_t down_type, bool hq_ready = false);
-void moe_down(const DW& A, size_t sa, const Job* jobs, const int* njobs, int njobs_max, const float* gu, float* part, void* st,
-              const Q8S* sh_down = nullptr, int sh_ffs = 0, const float* sh_gu = nullptr, void* sh_hq = nullptr,
-              float* sh_out = nullptr, bool hq_ready = false);
-// T rows of [gate (ffs) | up (ffs)] -> silu(gate) * up as q8_1 rows of ffs (the shared expert)
-void swiglu_stacked_q8_1(const float* gu, void* hq, int ffs, int T, void* st);
-// the weighted sum of the expert rows, read by the ring in place of x when part is not null
 struct RingMoe {
     const float* part = nullptr;
     const float* topw = nullptr;
@@ -402,6 +395,22 @@ struct Ring {
     unsigned* next_flags = nullptr;
     unsigned long long timeout_ticks = 4000000000ULL;
 };
+struct MoeRingPush {
+    Ring r;
+    RingMoe m;
+    float* bo_f = nullptr;
+    const unsigned* tag = nullptr;
+    unsigned* tile_cnt = nullptr;
+    int call = 0;
+};
+bool moe_down_can_fuse_sh(int T, uint32_t down_type, bool hq_ready = false);
+bool moe_down_ring_can(const Ring& r, int T, uint32_t down_type, int ffs, bool hq_ready = false);
+void moe_down(const DW& A, size_t sa, const Job* jobs, const int* njobs, int njobs_max, const float* gu, float* part, void* st,
+              const Q8S* sh_down = nullptr, int sh_ffs = 0, const float* sh_gu = nullptr, void* sh_hq = nullptr,
+              float* sh_out = nullptr, bool hq_ready = false, const MoeRingPush* ring_push = nullptr);
+// T rows of [gate (ffs) | up (ffs)] -> silu(gate) * up as q8_1 rows of ffs (the shared expert)
+void swiglu_stacked_q8_1(const float* gu, void* hq, int ffs, int T, void* st);
+// the weighted sum of the expert rows, read by the ring in place of x when part is not null
 size_t ring_flag_words();
 // the ring's buffers for a capacity of `rows` rows (fp32 words): words of in, of ag
 size_t ring_in_words(int rows);

@@ -420,6 +420,15 @@ inline bool moe_dn_warp_enabled() {
     return on;
 }
 
+inline int moe_ring_mode() {
+    static const int mode = [] {
+        const long long v = env_int("FNX_FUSE_MOE_RING", 0);
+        if (v < 0 || v > 2) throw std::runtime_error("FNX_FUSE_MOE_RING: expected 0, 1, or 2");
+        return (int) v;
+    }();
+    return mode;
+}
+
 template <GgmlType TA, typename GetY>
 __device__ __forceinline__ void moe_dn_warp_dot(const char* wr, bool live, int row, int u, int n, GetY&& get_y,
                                                 const int* outs, int out_stride, float* out) {
@@ -593,6 +602,106 @@ __global__ void __launch_bounds__(DN_THREADS) k_moe_down_sh(MoeW w, const Job* _
         }
     }
 }
+
+#if FNX_HIP && FNX_NCARD == 2 && !FNX_27B
+template <GgmlType TA, int TT, bool PIPELINE>
+__global__ void __launch_bounds__(DN_THREADS) k_moe_down_sh_ring(MoeW w, const Job* __restrict__ jobs, const int* __restrict__ njobs,
+                                                                float* __restrict__ out, const ShexpDownHq sd, int sd_rows,
+                                                                const block_q8_1* __restrict__ hq_buf, MoeRingPush rp) {
+    const int row_tile = PIPELINE ? (int) blockIdx.y : (int) blockIdx.x;
+    const int y_idx = PIPELINE ? (int) blockIdx.x : (int) blockIdx.y;
+    const int gx = PIPELINE ? (int) gridDim.y : (int) gridDim.x;
+    const int nj = *njobs;
+    if (y_idx >= sd_rows + nj) return;
+    if (y_idx < sd_rows) {
+        const int bx = row_tile * sd_rows + y_idx;
+        if (sd.gu) {
+            ShexpDown sh{sd.w, sd.rows, sd.ffs, sd.gu};
+            shexp_down_blocks<TT>(sh, bx, sd_rows * gx);
+        } else if (bx < sd.nqb) {
+            if (sd.tq) q8s_block<TT, 1, true, false>(sd.w, sd.rows, sd.ffs, sd.y, sd.tq, sd.td, bx);
+            else q8s_block<TT, 1, false, false>(sd.w, sd.rows, sd.ffs, sd.y, nullptr, nullptr, bx);
+        }
+    } else {
+        const int ji = y_idx - sd_rows;
+        __shared__ Job jb;
+        if (threadIdx.x == 0) jb = jobs[ji];
+        __syncthreads();
+        const int r = threadIdx.x >> 3, u = threadIdx.x & 7;
+        const int row = row_tile * 32 + r;
+        const bool live = row < w.nrows;
+        const block_q8_1* hq_src = moe_hq_resolve(hq_buf);
+        const char* wr = moe_expert(w, jb.w) + (size_t) (live ? row : 0) * w.row_a;
+        moe_dn_warp_dot<TA>(wr, live, row, u, jb.n, [&](int j) { return hq_src + (size_t) jb.y[j] * DN_MAXB; }, jb.out, w.nrows, out);
+    }
+    __syncthreads();
+    __shared__ bool is_last;
+    if (threadIdx.x == 0) {
+        __threadfence();
+        const unsigned expected = (unsigned) (sd_rows + nj);
+        const unsigned done = __hip_atomic_fetch_add(rp.tile_cnt + row_tile, 1u, __ATOMIC_ACQ_REL, __HIP_MEMORY_SCOPE_AGENT) + 1u;
+        is_last = (done == expected);
+        if (is_last) {
+            __hip_atomic_store(rp.tile_cnt + row_tile, 0u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+            __threadfence();
+        }
+    }
+    __syncthreads();
+    if (!is_last) return;
+
+    const unsigned tag = *rp.tag * 256u + (unsigned) rp.call + 1u;
+    const int g = rp.r.card, peer = 1 - g;
+    constexpr int NP_LOC = N / 2;
+    const size_t slot = (size_t) MAXT * NP_LOC, offset = (size_t) (tag & 1u) * NCARD * slot;
+    unsigned* peer_data = reinterpret_cast<unsigned*>((unsigned long long*) rp.r.peer_pk[peer] + offset + (size_t) g * slot);
+    unsigned* my_data = reinterpret_cast<unsigned*>((unsigned long long*) rp.r.pk + offset + (size_t) peer * slot);
+    unsigned long long* peer_flags = (unsigned long long*) rp.r.peer_pk[peer] + offset + (size_t) g * slot + (slot / 2);
+    const unsigned long long* my_flags = (const unsigned long long*) rp.r.pk + offset + (size_t) peer * slot + (slot / 2);
+    const int n_el = TT * 16;
+    unsigned local_h = 0u;
+    int e_idx = 0;
+    if (threadIdx.x < n_el) {
+        const int t = threadIdx.x >> 4, p = row_tile * 16 + (threadIdx.x & 15);
+        e_idx = t * NP_LOC + p;
+        float2 s = make_float2(0.f, 0.f);
+#pragma unroll
+        for (int k = 0; k < TOPK; ++k) {
+            const float tw = rp.m.topw[t * TOPK + k];
+            const float2 pv = reinterpret_cast<const float2*>(rp.m.part + ((size_t) t * TOPK + k) * N)[p];
+            s.x = fmaf(tw, pv.x, s.x);
+            s.y = fmaf(tw, pv.y, s.y);
+        }
+        const float sg = 1.0f / (1.0f + __expf(-rp.m.logits[(size_t) t * (NEXP + 1) + NEXP]));
+        const float2 shv = reinterpret_cast<const float2*>(rp.m.part + ((size_t) TT * TOPK + t) * N)[p];
+        const float2 v = make_float2(fmaf(sg, shv.x, s.x), fmaf(sg, shv.y, s.y));
+        if (!(fabsf(v.x) <= RING_MAX && fabsf(v.y) <= RING_MAX)) atomicOr(rp.r.err, 2u);
+        const __half2 h = __floats2half2_rn(v.x, v.y);
+        local_h = __builtin_bit_cast(unsigned, h);
+        *(volatile unsigned*) (peer_data + e_idx) = local_h;
+    }
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        __threadfence_system();
+        __hip_atomic_store(peer_flags + row_tile, (unsigned long long) tag, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
+        const auto t0 = ring_clock();
+        while (ring_load_sys(my_flags + row_tile) != (unsigned long long) tag) {
+            if (ring_expired(t0, rp.r.timeout_ticks)) {
+                atomicOr(rp.r.err, 1u);
+                break;
+            }
+        }
+    }
+    __syncthreads();
+    if (ring_load_agent(rp.r.err) & 1u) return;
+    if (threadIdx.x < n_el) {
+        const unsigned peer_bits = __hip_atomic_load(my_data + e_idx, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
+        const float2 vs = __half22float2(__builtin_bit_cast(__half2, local_h));
+        const float2 vp = __half22float2(__builtin_bit_cast(__half2, peer_bits));
+        const float2 sum = g == 0 ? make_float2(vs.x + vp.x, vs.y + vp.y) : make_float2(vp.x + vs.x, vp.y + vs.y);
+        reinterpret_cast<float2*>(rp.bo_f)[e_idx] = sum;
+    }
+}
+#endif
 
 template <GgmlType type> constexpr int per_block_of() { return qtraits<type>::qi / vdr_of<type>(); }
 template <GgmlType type> constexpr bool unit_ok(int U) {
@@ -949,10 +1058,40 @@ void moe_launch(bool down, const MoeW& w, const Job* jobs, const int* njobs, int
 // expert's swiglu in the same h launch and its down rows in the down launch
 template <GgmlType TA, bool PACKED_Q2>
 void moe_down_sh_dispatch(int gx, int njobs_max, int sd_rows, size_t smem, cudaStream_t s, int T,
-                          const MoeW& w, const Job* jobs, const int* njobs, float* out, const ShexpDownHq& sd) {
+                          const MoeW& w, const Job* jobs, const int* njobs, float* out, const ShexpDownHq& sd,
+                          const MoeRingPush* rp = nullptr) {
     const block_q8_1* hq_buf = moe_hq_ptr();
     const dim3 grid(gx, njobs_max + sd_rows);
     if constexpr (!PACKED_Q2) {
+#if FNX_HIP && FNX_NCARD == 2 && !FNX_27B
+        const int rmode = rp ? moe_ring_mode() : 0;
+        if (rmode > 0 && w.ncols / DN_U == 8 && moe_dn_warp_enabled() && gx == 64 && sd_rows * gx == sd.nqb && rp->r.peer && rp->tile_cnt) {
+            static bool occ_checked[64] = {};
+            int dev = 0;
+            if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64)
+                throw std::runtime_error("moe_down_sh_ring: invalid device");
+            if (!occ_checked[dev]) {
+                int sms = 0, per_sm = 0;
+                if (hipDeviceGetAttribute(&sms, hipDeviceAttributeMultiprocessorCount, dev) != hipSuccess ||
+                    hipOccupancyMaxActiveBlocksPerMultiprocessor(&per_sm, k_moe_down_sh_ring<TA, 1, false>, DN_THREADS, 0) != hipSuccess ||
+                    sms * per_sm <= gx)
+                    throw std::runtime_error("moe_down_sh_ring: insufficient SM residency for 64-tile ring sync");
+                occ_checked[dev] = true;
+            }
+            const dim3 pgrid(njobs_max + sd_rows, gx);
+#define FNX_DSHR(t) case t: \
+    if (rmode == 2) k_moe_down_sh_ring<TA, t, true><<<pgrid, DN_THREADS, 0, s>>>(w, jobs, njobs, out, sd, sd_rows, hq_buf, *rp); \
+    else k_moe_down_sh_ring<TA, t, false><<<grid, DN_THREADS, 0, s>>>(w, jobs, njobs, out, sd, sd_rows, hq_buf, *rp); \
+    break;
+            switch (T) {
+                FNX_DSHR(1) FNX_DSHR(2) FNX_DSHR(3) FNX_DSHR(4) FNX_DSHR(5) FNX_DSHR(6) FNX_DSHR(7) FNX_DSHR(8)
+                FNX_DSHR(9) FNX_DSHR(10) FNX_DSHR(11) FNX_DSHR(12) FNX_DSHR(13) FNX_DSHR(14) FNX_DSHR(15) FNX_DSHR(16)
+                default: throw std::runtime_error("moe_down_sh_ring: T out of range");
+            }
+#undef FNX_DSHR
+            return;
+        }
+#endif
         if (w.ncols / DN_U == 8 && moe_dn_warp_enabled()) {
 #define FNX_DSHW(t) case t: k_moe_down_sh<TA, PACKED_Q2, t, true><<<grid, DN_THREADS, 0, s>>>(w, jobs, njobs, out, sd, sd_rows, hq_buf); break;
             switch (T) {
@@ -976,7 +1115,7 @@ void moe_down_sh_dispatch(int gx, int njobs_max, int sd_rows, size_t smem, cudaS
 template <GgmlType TA, bool PACKED_Q2 = false>
 void moe_down_sh_launch(const MoeW& w, const Job* jobs, const int* njobs, int njobs_max, const float* gu, float* out,
                         cudaStream_t s, int T, const ShexpDownHq& sd, const float* sh_gu, block_q8_1* sh_hq,
-                        bool hq_ready = false) {
+                        bool hq_ready = false, const MoeRingPush* rp = nullptr) {
     if constexpr (!unit_ok<TA>(DN_U)) {
         throw std::runtime_error("moe_down (shared expert): shape or type does not fit the units");
     } else {
@@ -997,7 +1136,7 @@ void moe_down_sh_launch(const MoeW& w, const Job* jobs, const int* njobs, int nj
         }
         const int sd_rows = (sd.nqb + gx - 1) / gx;
         const size_t smem = sizeof(float) * T * DN_THREADS;
-        moe_down_sh_dispatch<TA, PACKED_Q2>(gx, njobs_max, sd_rows, smem, s, T, w, jobs, njobs, out, sd);
+        moe_down_sh_dispatch<TA, PACKED_Q2>(gx, njobs_max, sd_rows, smem, s, T, w, jobs, njobs, out, sd, rp);
     }
 }
 #endif

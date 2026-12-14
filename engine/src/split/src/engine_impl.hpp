@@ -50,6 +50,7 @@ struct CardBuf {
     float *gu, *part;
     float* sh_gu;                     // the shared expert: [T][gate | up]
     void* sh_hq;                      // its h as q8_1
+    unsigned* moe_ring_cnt = nullptr; // per-tile completion counters for fused moe_down+ring push
     float *ple_emb, *ple_key, *ple_val;
     float* head_logits;
     VerifyPenaltyInput* tk_penalties = nullptr;   // top_tokens()
