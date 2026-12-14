@@ -262,6 +262,7 @@
   "toast.keyAbout": "This server needs a key: add it under About > Settings.",
   "toast.keyAbout2": "API key needed: add it under About > Settings.",
   "toast.keyNeeded": "This server needs an API key: add it under About > Settings.",
+  "toast.pictureDraft": "Remove the unreadable picture from the message box, then send again.",
   "toast.requestFailed": "The request failed",
   "tool.arguments": "Arguments",
   "tool.beingWritten": "(being written)",

@@ -237,6 +237,7 @@
   "toast.keyAbout": "Este servidor necesita una clave: añádela en Acerca de > Ajustes.",
   "toast.keyAbout2": "Falta la clave de API: añádela en Acerca de > Ajustes.",
   "toast.keyNeeded": "Este servidor necesita una clave de API: añádela en Acerca de > Ajustes.",
+  "toast.pictureDraft": "Quite la imagen ilegible del cuadro de mensaje y vuelva a enviar.",
   "toast.requestFailed": "La solicitud falló",
   "tool.arguments": "Argumentos",
   "tool.beingWritten": "(se está escribiendo)",

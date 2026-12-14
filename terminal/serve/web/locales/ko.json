@@ -237,6 +237,7 @@
   "toast.keyAbout": "이 서버에는 키가 필요합니다. 정보 > 설정에 입력하세요.",
   "toast.keyAbout2": "API 키가 필요합니다. 정보 > 설정에 입력하세요.",
   "toast.keyNeeded": "이 서버에는 API 키가 필요합니다. 정보 > 설정에 입력하세요.",
+  "toast.pictureDraft": "읽을 수 없는 사진을 메시지 입력란에서 제거한 다음 다시 보내세요.",
   "toast.requestFailed": "요청이 실패했습니다",
   "tool.arguments": "인수",
   "tool.beingWritten": "(작성 중)",

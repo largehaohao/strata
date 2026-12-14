@@ -237,6 +237,7 @@
   "toast.keyAbout": "Este servidor precisa de uma chave: adicione-a em Sobre > Configurações.",
   "toast.keyAbout2": "Falta a chave de API: adicione-a em Sobre > Configurações.",
   "toast.keyNeeded": "Este servidor precisa de uma chave de API: adicione-a em Sobre > Configurações.",
+  "toast.pictureDraft": "Remova a imagem ilegível da caixa de mensagem e envie novamente.",
   "toast.requestFailed": "A solicitação falhou",
   "tool.arguments": "Argumentos",
   "tool.beingWritten": "(sendo escrito)",

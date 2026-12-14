@@ -237,6 +237,7 @@
   "toast.keyAbout": "此服务器需要密钥: 请在“关于”>“设置”中填写。",
   "toast.keyAbout2": "需要 API 密钥: 请在“关于”>“设置”中填写。",
   "toast.keyNeeded": "此服务器需要 API 密钥: 请在“关于”>“设置”中填写。",
+  "toast.pictureDraft": "请从消息框中移除无法读取的图片，然后重新发送。",
   "toast.requestFailed": "请求失败",
   "tool.arguments": "参数",
   "tool.beingWritten": "(正在写入)",

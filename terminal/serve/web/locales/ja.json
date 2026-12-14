@@ -237,6 +237,7 @@
   "toast.keyAbout": "このサーバーにはキーが必要です。「情報」>「設定」で入力してください。",
   "toast.keyAbout2": "API キーが必要です。「情報」>「設定」で入力してください。",
   "toast.keyNeeded": "このサーバーには API キーが必要です。「情報」>「設定」で入力してください。",
+  "toast.pictureDraft": "読み取れない画像をメッセージ欄から削除して、もう一度送信してください。",
   "toast.requestFailed": "リクエストに失敗しました",
   "tool.arguments": "引数",
   "tool.beingWritten": "(書き込み中)",

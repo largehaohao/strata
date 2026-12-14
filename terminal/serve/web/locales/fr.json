@@ -252,6 +252,7 @@
   "toast.keyAbout": "Ce serveur a besoin d’une clé : ajoutez-la dans À propos > Paramètres.",
   "toast.keyAbout2": "Clé API requise : ajoutez-la dans À propos > Paramètres.",
   "toast.keyNeeded": "Ce serveur a besoin d’une clé API : ajoutez-la dans À propos > Paramètres.",
+  "toast.pictureDraft": "Retirez l'image illisible du champ de message, puis envoyez à nouveau.",
   "toast.requestFailed": "La requête a échoué",
   "tool.arguments": "Arguments",
   "tool.beingWritten": "(en cours d’écriture)",
