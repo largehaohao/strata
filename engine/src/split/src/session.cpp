@@ -1,6 +1,7 @@
 #include "session.hpp"
 #include "env.hpp"
 #include "lookup.hpp"
+#include "lookup_v3.hpp"
 
 #include <algorithm>
 #include <array>
@@ -561,13 +562,27 @@ Finish Session::generate(int max_new, const Sampling& s, const std::function<voi
         return n;
     }();
     static const bool lookup_shadow = env_flag("FNX_LOOKUP_SHADOW");
+    static const bool lookup_v3_on = [] {
+        const auto v = env_int("FNX_LOOKUP_V3", 0);
+        if (v != 0 && v != 1) throw std::runtime_error("FNX_LOOKUP_V3: expected 0 or 1");
+        return v == 1;
+    }();
     static const int num_draft = [] {
         const int n = (int) env_int("FNX_NUM_DRAFT", -1);
         if (n < -1) throw std::runtime_error("FNX_NUM_DRAFT: expected >= -1");
         return n;
     }();
+    std::optional<LookupV3> v3;
+    if (lookup_v3_on && LK_ > 0) {
+        v3.emplace((size_t) e_.max_ctx() + 4096, lookup_cons, num_draft, lookup_v3_shadow_codec());
+        v3->sync_prompt(ctx, Engine::IMAGE_TOK);
+    }
+    bool v3_lookup_round = false;
+    int v3_lookup_offered = 0;
+    int v3_lookup_skip = 0;
     const int max_host = LK_ > 0 ? LK_ : std::min(MAXT - 1, K_);
     auto lookup = [&](int first) {
+        if (v3) return v3->propose(LK_, first, Engine::IMAGE_TOK);
         std::vector<int> num_r;
         if (num_draft >= 0 && max_host > 0) {
             num_r = numeric_progression_draft(ctx, num_draft, std::min(max_host, MAXT - 1), Engine::IMAGE_TOK);
@@ -734,6 +749,13 @@ Finish Session::generate(int max_new, const Sampling& s, const std::function<voi
             if (df2) e_.df2_defer(Engine::Df2Req{lane_, 0, used, p, x});
             break;
         }
+        if (v3) {
+            if (v3_lookup_round) {
+                v3->observe(v3_lookup_offered, std::max(0, used - 1 - v3_lookup_skip));
+                v3_lookup_round = false;
+            }
+            v3->append_committed(o.data(), used, Engine::IMAGE_TOK);
+        }
         if (window)
             for (int j = 0; j < used; ++j) window->append(o[j]);
         // the draft layer reads the kept rows either way (its cells stay current for later turns)
@@ -743,6 +765,7 @@ Finish Session::generate(int max_new, const Sampling& s, const std::function<voi
         if (df2) {
             if (!speculate) {
                 drafts.clear(), qs.clear();
+                v3_lookup_round = false;
                 continue;
             }
             if (lookup_before_min > 0 && (!penalize || lookup_pen)) {
@@ -751,6 +774,9 @@ Finish Session::generate(int max_new, const Sampling& s, const std::function<voi
                     e_.df2_defer(Engine::Df2Req{lane_, 0, used, p, x});
                     drafts = std::move(lk);
                     qs.assign(drafts.size(), Dist{});
+                    v3_lookup_round = (bool) v3;
+                    v3_lookup_offered = (int) drafts.size();
+                    v3_lookup_skip = 0;
                     ++st.lookup_rounds;
                     continue;
                 }
@@ -783,9 +809,13 @@ Finish Session::generate(int max_new, const Sampling& s, const std::function<voi
             if (!drafts.empty()) {
                 ++st.lookup_rounds;
                 qs.assign(drafts.size(), Dist{});
+                v3_lookup_round = (bool) v3;
+                v3_lookup_offered = std::max(0, (int) drafts.size() - 1);
+                v3_lookup_skip = 1;
                 if (df2_samp) qs[0] = df2_cand_dist(0);
                 continue;
             }
+            v3_lookup_round = false;
             int kmax = 0;
             double cum = 1.0;
             for (; kmax < std::min(K_, df2::kDrafts); ++kmax) {
@@ -820,6 +850,9 @@ Finish Session::generate(int max_new, const Sampling& s, const std::function<voi
                 st.draft_ms += e_.last_draft_ms, st.draft_gpu_ms += e_.last_draft_gpu_ms, ++st.draft_calls;
                 qs.assign(drafts.size(), Dist{});
                 mtp_round = false;
+                v3_lookup_round = (bool) v3;
+                v3_lookup_offered = (int) drafts.size();
+                v3_lookup_skip = 0;
                 ++st.lookup_rounds;
                 continue;
             }
@@ -830,6 +863,7 @@ Finish Session::generate(int max_new, const Sampling& s, const std::function<voi
         if (!speculate) {
             drafts.clear(), qs.clear();
             mtp_round = false;
+            v3_lookup_round = false;
             continue;
         }
         drafts = lookup(d1);
@@ -838,8 +872,12 @@ Finish Session::generate(int max_new, const Sampling& s, const std::function<voi
             ++st.lookup_rounds;
             qs[0] = std::move(q1);
             mtp_round = false;
+            v3_lookup_round = (bool) v3;
+            v3_lookup_offered = std::max(0, (int) drafts.size() - 1);
+            v3_lookup_skip = 1;
             continue;
         }
+        v3_lookup_round = false;
         // the MTP chain: each draft from the draft layer's own row for the one before
         // every 4th chain one draft longer, so the position past the chosen length stays measured (the full K every 4th
         // chain cost prose ~0.9 ms a round)
@@ -849,6 +887,17 @@ Finish Session::generate(int max_new, const Sampling& s, const std::function<voi
             const int max_drafts = std::min({MAXT - 1, next_room, max_new - produced - 1});
             const int room_left = std::min(max_host, max_drafts - (int) drafts.size());
             if (room_left <= 0) return false;
+            if (v3) {
+                std::vector<int> lk = v3->propose_after_chain(drafts, room_left, Engine::IMAGE_TOK);
+                if (lk.empty()) return false;
+                v3_lookup_round = true;
+                v3_lookup_offered = (int) lk.size();
+                v3_lookup_skip = (int) drafts.size();
+                drafts.insert(drafts.end(), lk.begin(), lk.end());
+                qs.resize(drafts.size());
+                mtp_round = false;
+                return true;
+            }
             std::vector<int> tmp = ctx;
             tmp.insert(tmp.end(), drafts.begin(), drafts.end());
             std::vector<int> num_r;

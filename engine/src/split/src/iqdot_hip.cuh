@@ -9,9 +9,27 @@
 namespace fnx {
 namespace {
 
+#ifndef FNX_IQ_W32
+#if defined(STRATA_HIP_WAVE32_KERNELS) && STRATA_HIP_WAVE32_KERNELS
+#define FNX_IQ_W32 1
+#else
+#define FNX_IQ_W32 0
+#endif
+#endif
+
+#if FNX_IQ_W32
+__device__ __forceinline__ uint32_t iq_sign_bytes(uint32_t s4) { return __umul24(s4 & 0xFu, 0x00204081u) & 0x01010101u; }
+__device__ __forceinline__ int iq_negate(uint32_t grid, uint32_t t) {
+    const uint32_t m = __builtin_amdgcn_perm(0u, 0x0000FF00u, t);
+    return (int) ((grid ^ m) + t);
+}
+__device__ __forceinline__ int fnx_iq_mul24(int a, int b) { return __mul24(a, b); }
+#else
 __device__ __forceinline__ uint32_t iq_sign_bytes(uint32_t s4) { return ((s4 & 0xFu) * 0x00204081u) & 0x01010101u; }   // 0 / 1 in byte i for bit i of s4
 // grid bytes negated where the sign byte of the same index is set (t: 0 / 1 per byte)
 __device__ __forceinline__ int iq_negate(uint32_t grid, uint32_t t) { return (int) ((grid ^ (t * 0xFFu)) + t); }
+__device__ __forceinline__ int fnx_iq_mul24(int a, int b) { return a * b; }
+#endif
 
 static __device__ __forceinline__ float fnx_vec_dot_iq3_s_q8_1(const void* __restrict__ vbq, const block_q8_1* __restrict__ bq8_1, const int& kbx, const int& iqs) {
     const block_iq3_s* bq3 = (const block_iq3_s*) vbq + kbx;
@@ -33,7 +51,7 @@ static __device__ __forceinline__ float fnx_vec_dot_iq3_s_q8_1(const void* __res
         sumi = qd_dp4a(grid_l, u0, sumi);
         sumi = qd_dp4a(grid_h, u1, sumi);
     }
-    sumi *= 1 + 2 * ((bq3->scales[iqs / 4] >> ((iqs << 1) & 0x04)) & 0x0F);
+    sumi = fnx_iq_mul24(sumi, 1 + 2 * ((bq3->scales[iqs / 4] >> ((iqs << 1) & 0x04)) & 0x0F));
     const float d = __half2float(bq3->d) * __low2float(bq8_1[iqs / 2].ds);
     return d * sumi;
 }
@@ -56,7 +74,7 @@ static __device__ __forceinline__ float fnx_vec_dot_iq3_xxs_q8_1(const void* __r
         sumi = qd_dp4a(grid_h, u1, sumi);
     }
     const int ls = aux32 >> 28;
-    sumi = (ls * sumi + sumi / 2) / 2;
+    sumi = (fnx_iq_mul24(ls, sumi) + sumi / 2) / 2;
     const float d = __half2float(bq3->d) * __low2float(bq8_1[iqs / 2].ds);
     return d * sumi;
 }
@@ -88,7 +106,7 @@ static __device__ __forceinline__ float fnx_vec_dot_iq2_s_q8_1(const void* __res
             sumi1 = qd_dp4a(grid_h, u1, sumi1);
         }
     }
-    const int sumi = (sumi0 * ls0 + sumi1 * ls1 + (sumi0 + sumi1) / 2) / 4;
+    const int sumi = (fnx_iq_mul24(sumi0, ls0) + fnx_iq_mul24(sumi1, ls1) + (sumi0 + sumi1) / 2) / 4;
     const float d = __half2float(bq2->d) * __low2float(bq8_1[iqs / 2].ds);
     return d * sumi;
 }
@@ -111,7 +129,7 @@ static __device__ __forceinline__ float fnx_vec_dot_iq2_xxs_q8_1(const void* __r
         sumi = qd_dp4a(grid1, u1, sumi);
     }
     const int ls = (aux32 >> 27) | 1;
-    sumi = sumi * ls / 8;
+    sumi = fnx_iq_mul24(sumi, ls) / 8;
     const float d = __half2float(bq2->d) * __low2float(bq8_1[iqs / 2].ds);
     return d * sumi;
 }

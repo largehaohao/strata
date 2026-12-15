@@ -71,6 +71,7 @@ struct Args {
     std::string gguf, mtp_dir, draft_vocab;
     std::string draft = "mtp", draft_model;   // --draft mtp|dflash2 (FNX_DRAFT), --draft-model PACK: DFlash2's runtime pack (tools/dflash2_pack.py)
     bool draft_tap_block = false;             // --draft-tap output|block-input (core/tap_plan.hpp)
+    bool draft_tap_explicit = false;
     int max_ctx = 262144, K = 6, lookup = 15, batch = 1;
     long cache_mib = 0;   // checkpoints and parked conversations in host memory (0: none)
     bool vision = false;  // GENI / BGENI: prompts with images (embeddings from sfnx-vision)
@@ -95,6 +96,7 @@ Args parse_args(int argc, char** argv) {
             const std::string v = val();
             if (v == "block-input" || v == "block_input" || v == "block") a.draft_tap_block = true;
             else if (v != "output") throw std::runtime_error("--draft-tap takes output or block-input");
+            a.draft_tap_explicit = true;
         }
         else if (k == "--max-context") a.max_ctx = std::stoi(val());
         else if (k == "--spec") a.K = std::stoi(val());
@@ -1137,6 +1139,16 @@ int main(int argc, char** argv) {
         if (a.draft == "dflash2") {
             df2.emplace();
             load_dflash2(*df2, *m, a);   // before the Engine: it sizes its K/V pool from what is left on the cards
+            if (!a.draft_tap_explicit) {
+                const auto auto_tap = strata::core::tap_plan::resolve_default(
+                    df2->pack_tap(), df2->pack_source(), fnx::N, fnx::NL);
+                if (auto_tap == strata::core::tap_plan::Style::BlockInput &&
+                    strata::core::tap_plan::total(df2->tap_layers(), fnx::NL) == (int) df2->tap_layers().size()) {
+                    a.draft_tap_block = true;
+                    std::fprintf(stderr, "sfnx: --draft-tap auto: block-input (%s; pass --draft-tap output to override)\n",
+                                 !df2->pack_tap().empty() ? "pack cfg tap" : (!df2->pack_source().empty() ? df2->pack_source().c_str() : "Qwen4 geometry"));
+                }
+            }
         } else {
             mtp.emplace(*m, a.mtp_dir, a.draft_vocab);
         }

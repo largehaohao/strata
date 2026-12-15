@@ -288,6 +288,107 @@ __global__ void __launch_bounds__(256) k_q6k_head(const char* __restrict__ wbase
     }
 }
 
+// Opt-in Wave32-friendly interleaved Q8_1 LDS staging for Q6_K LM head (FNX_LM_HEAD_Q6K_IL=1, T=2..8).
+// Pre-decodes fp16 scales and packs activation ints across T into padded power-of-2 column lanes for int2/int4/float4 reads,
+// preserving the exact per-column summation order of k_q6k_head<T>.
+template <int T>
+__global__ void __launch_bounds__(256) k_q6k_head_il(const char* __restrict__ wbase, size_t row_bytes, int nrows,
+                                                     const block_q8_1* __restrict__ y, float* __restrict__ out) {
+    static_assert(T >= 2 && T <= 8, "k_q6k_head_il requires T in 2..8");
+    static_assert(N % QK_K == 0, "k_q6k_head_il requires N % 256 == 0");
+    constexpr int NB8 = N / QK8_1, BPR = N / QK_K;
+    constexpr int CP = T <= 2 ? 2 : (T <= 4 ? 4 : 8);
+    __shared__ __align__(16) int sq[NB8][8][CP];
+    __shared__ __align__(16) float sd[NB8][CP];
+    const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
+    for (int idx = tid; idx < T * NB8 * 8; idx += 256) {
+        const int t = idx / (NB8 * 8), rem = idx - t * (NB8 * 8), b = rem >> 3, w = rem & 7;
+        sq[b][w][t] = reinterpret_cast<const int*>(y[(size_t) t * NB8 + b].qs)[w];
+    }
+    for (int idx = tid; idx < T * NB8; idx += 256) {
+        const int t = idx / NB8, b = idx - t * NB8;
+        sd[b][t] = __low2float(y[(size_t) t * NB8 + b].ds);
+    }
+    __syncthreads();
+    const int iqs = lane;
+    const int scale_offset = (QI6_K / 4) * (iqs / (QI6_K / 2)) + (iqs % (QI6_K / 2)) / (QI6_K / 8);
+    const int vh_shift = 2 * ((iqs % (QI6_K / 2)) / (QI6_K / 4));
+    const int bq8_offset = 2 * QR6_K * (iqs / (QI6_K / 2)) + (iqs % (QI6_K / 2)) / (QI6_K / 4);
+    const int q8_word = iqs % QI8_1;
+    for (int r = 0; r < 2; ++r) {
+        const int row = blockIdx.x * 16 + warp * 2 + r;
+        if (row >= nrows) break;
+        const char* wr = wbase + (size_t) row * row_bytes;
+        float acc[T] = {};
+#pragma unroll 1
+        for (int kbx = 0; kbx < BPR; ++kbx) {
+            const block_q6_K* bq6_K = reinterpret_cast<const block_q6_K*>(wr) + kbx;
+            const int vl = get_int_b2(bq6_K->ql, iqs);
+            const int vh = get_int_b2(bq6_K->qh, (QI6_K / 4) * (iqs / (QI6_K / 2)) + iqs % (QI6_K / 4)) >> vh_shift;
+            const int8_t* scales = bq6_K->scales + scale_offset;
+            int vi[2], sc[2];
+#pragma unroll
+            for (int i = 0; i < QR6_K; ++i) {
+                sc[i] = scales[4 * i];
+                const int vil = (vl >> (4 * i)) & 0x0F0F0F0F;
+                const int vih = ((vh >> (4 * i)) << 4) & 0x30303030;
+#if FNX_HIP
+                vi[i] = (int) (((uint32_t) (vil | vih) + 0x60606060u) ^ 0x80808080u);
+#else
+                vi[i] = qd_vsubss4((vil | vih), 0x20202020);
+#endif
+            }
+            const float d = __half2float(bq6_K->d);
+            const int b0 = kbx * (QK_K / QK8_1) + bq8_offset;
+            float sumf[T] = {};
+#pragma unroll
+            for (int i = 0; i < QR6_K; ++i) {
+                const int b = b0 + 2 * i;
+                int u[T];
+                float d8[T];
+                if constexpr (CP == 2) {
+                    const int2 u2 = *reinterpret_cast<const int2*>(&sq[b][q8_word][0]);
+                    const float2 d2 = *reinterpret_cast<const float2*>(&sd[b][0]);
+                    u[0] = u2.x; if constexpr (T > 1) u[1] = u2.y;
+                    d8[0] = d2.x; if constexpr (T > 1) d8[1] = d2.y;
+                } else {
+                    const int4 u4 = *reinterpret_cast<const int4*>(&sq[b][q8_word][0]);
+                    const float4 d4 = *reinterpret_cast<const float4*>(&sd[b][0]);
+                    u[0] = u4.x; u[1] = u4.y;
+                    if constexpr (T > 2) u[2] = u4.z;
+                    if constexpr (T > 3) u[3] = u4.w;
+                    d8[0] = d4.x; d8[1] = d4.y;
+                    if constexpr (T > 2) d8[2] = d4.z;
+                    if constexpr (T > 3) d8[3] = d4.w;
+                    if constexpr (T > 4) {
+                        const int4 u4b = *reinterpret_cast<const int4*>(&sq[b][q8_word][4]);
+                        const float4 d4b = *reinterpret_cast<const float4*>(&sd[b][4]);
+                        u[4] = u4b.x;
+                        if constexpr (T > 5) u[5] = u4b.y;
+                        if constexpr (T > 6) u[6] = u4b.z;
+                        if constexpr (T > 7) u[7] = u4b.w;
+                        d8[4] = d4b.x;
+                        if constexpr (T > 5) d8[5] = d4b.y;
+                        if constexpr (T > 6) d8[6] = d4b.z;
+                        if constexpr (T > 7) d8[7] = d4b.w;
+                    }
+                }
+#pragma unroll
+                for (int t = 0; t < T; ++t) {
+                    sumf[t] += d8[t] * (qd_dp4a(vi[i], u[t], 0) * sc[i]);
+                }
+            }
+#pragma unroll
+            for (int t = 0; t < T; ++t) acc[t] += d * sumf[t];
+        }
+#pragma unroll
+        for (int t = 0; t < T; ++t) {
+            const float v = wsum(acc[t]);
+            if (lane == 0) out[(size_t) t * nrows + row] = v;
+        }
+    }
+}
+
 #include "mtp_head_gemv.cuh"
 #endif
 #include "bf16_weight_load.cuh"
@@ -1688,6 +1789,11 @@ void mmvq(const DW& W, size_t w_stride, const Job* jobs, const int* njobs, int n
 void q6k_head_gemv(const DW& W, const void* y, float* out, int T, void* st) {
     if (W.type != T_Q6_K || W.n_in != N) throw std::runtime_error("q6k_head_gemv: expected Q6_K of N columns");
     if (T < 1 || T > MAXT) throw std::runtime_error("q6k_head_gemv: T out of range");
+    static const bool use_il = [] {
+        const long long v = env_int("FNX_LM_HEAD_Q6K_IL", 0);
+        if (v != 0 && v != 1) throw std::runtime_error("FNX_LM_HEAD_Q6K_IL: expected 0 or 1");
+        return v == 1;
+    }();
     const dim3 grid((W.n_out + 15) / 16);
     cudaStream_t s = (cudaStream_t) st;
     const char* wb = (const char*) W.p;
@@ -1697,6 +1803,19 @@ void q6k_head_gemv(const DW& W, const void* y, float* out, int T, void* st) {
         const int tc = std::min(8, T - t0);
         const block_q8_1* yt = yq + (size_t) t0 * NB8;
         float* ot = out + (size_t) t0 * W.n_out;
+        if (use_il && tc >= 2) {
+            switch (tc) {
+                case 2: k_q6k_head_il<2><<<grid, 256, 0, s>>>(wb, W.row_bytes, W.n_out, yt, ot); break;
+                case 3: k_q6k_head_il<3><<<grid, 256, 0, s>>>(wb, W.row_bytes, W.n_out, yt, ot); break;
+                case 4: k_q6k_head_il<4><<<grid, 256, 0, s>>>(wb, W.row_bytes, W.n_out, yt, ot); break;
+                case 5: k_q6k_head_il<5><<<grid, 256, 0, s>>>(wb, W.row_bytes, W.n_out, yt, ot); break;
+                case 6: k_q6k_head_il<6><<<grid, 256, 0, s>>>(wb, W.row_bytes, W.n_out, yt, ot); break;
+                case 7: k_q6k_head_il<7><<<grid, 256, 0, s>>>(wb, W.row_bytes, W.n_out, yt, ot); break;
+                case 8: k_q6k_head_il<8><<<grid, 256, 0, s>>>(wb, W.row_bytes, W.n_out, yt, ot); break;
+                default: throw std::runtime_error("q6k_head_gemv: T out of range");
+            }
+            continue;
+        }
         switch (tc) {
             case 1: k_q6k_head<1><<<grid, 256, 0, s>>>(wb, W.row_bytes, W.n_out, yt, ot); break;
             case 2: k_q6k_head<2><<<grid, 256, 0, s>>>(wb, W.row_bytes, W.n_out, yt, ot); break;

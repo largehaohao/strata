@@ -39,6 +39,8 @@ public:
     int device() const;
     int lanes() const;
     const std::vector<int>& tap_layers() const;   // {5, 15, 25, 35, 45}
+    const std::string& pack_tap() const;
+    const std::string& pack_source() const;
     uint64_t vram_bytes() const;                  // everything it holds on its card
 
     // window taps: R (stride D = 4 N), bo (stride N) and inj (stride 4) of the card the drafter sits on, `rows` rows -> out rows (stride out_stride)

@@ -1,5 +1,6 @@
 // Legacy compatibility and context-only proposal contracts; no engine or GPU.
 #include "lookup.hpp"
+#include "lookup_v3.hpp"
 #include <iostream>
 #include <random>
 #include <string>
@@ -126,6 +127,56 @@ int main() {
             require(fnx::lookup_drafts_cons(ctx8, 15, -1, 16, image_token, 4) ==
                     fnx::lookup_drafts_cons(ctx8, 15, -1, 16, image_token, 4, nullptr, false),
                     "default shadow=false diverges");
+            checks += 5;
+        }
+        // LookupV3 (SuffixDrafter V3 + PackBpeCodec) adapter tests
+        {
+            // 1) 6-gram disambiguation over 12 > WAYS(8) colliding trigrams, plus d1 contract
+            std::vector<int> ctx = {100, 101, 102, 10, 11, 12, 200, 201, 202, 203};
+            for (int r = 0; r < 12; ++r) {
+                ctx.insert(ctx.end(), {300 + r, 10, 11, 12, 900 + r, 901, 902});
+            }
+            ctx.insert(ctx.end(), {100, 101, 102, 10, 11, 12});
+            fnx::LookupV3 v3(4096);
+            v3.sync_prompt(ctx, image_token);
+            const auto p_neg = v3.propose(4, -1, image_token);
+            require(p_neg == std::vector<int>({200, 201, 202, 203}), "LookupV3 6-gram disambiguation failed");
+            const auto p_d1 = v3.propose(5, 200, image_token);
+            require(p_d1 == std::vector<int>({200, 201, 202, 203, 300}), "LookupV3 d1 prefix failed");
+            const auto p_short = v3.propose(2, 200, image_token);
+            require(p_short.empty(), "LookupV3 lk<3 with d1 must return empty");
+
+            // 2) Image token safety & incremental commit + observe
+            std::vector<int> img_ctx = {10, 11, 12, 13, 14, 15, image_token, 16, 17, 10, 11, 12};
+            v3.sync_prompt(img_ctx, image_token);
+            const auto p_img = v3.propose(15, 13, image_token);
+            require(p_img == std::vector<int>({13, 14, 15}), "LookupV3 image boundary failed");
+            const int commit_toks[3] = {13, 14, 15};
+            v3.append_committed(commit_toks, 3, image_token);
+            v3.observe(2, 2);
+
+            // 3) Optional real Qwen4 BPE ShadowCodec JSON-escape recovery when tokenizer dir is present
+            const char* tok_dir = "/home/john/Strata/configs/qwen4-35b-rx7900xtx/tokenizer";
+            const auto codec = fnx::lookup_v3_shadow_codec(tok_dir);
+            if (codec.encode != nullptr) {
+                const std::string raw = "def hello_world_v3():\n    return \"alpha_beta_gamma\"\n";
+                const std::string cue_and_prefix = "```json\n{\"code\": \"def hello_world_v3():\\n    return \\\"";
+                std::vector<int32_t> p_ids, r_ids, exp_ids;
+                require(codec.encode(codec.ctx, raw.data(), raw.size(), p_ids), "codec encode prompt failed");
+                require(codec.encode(codec.ctx, cue_and_prefix.data(), cue_and_prefix.size(), r_ids), "codec encode reply failed");
+                const std::string exp = "alpha_beta_gamma\\\"\\n";
+                require(codec.encode(codec.ctx, exp.data(), exp.size(), exp_ids), "codec encode expected failed");
+
+                std::vector<int> jctx(p_ids.begin(), p_ids.end());
+                const size_t prompt_len = jctx.size();
+                fnx::LookupV3 jv3(8192, 0, -1, codec);
+                jv3.sync_prompt(jctx, image_token);
+                (void) prompt_len;
+                std::vector<int> r_ints(r_ids.begin(), r_ids.end());
+                jv3.append_committed(r_ints.data(), (int) r_ints.size(), image_token);
+                const auto sp = jv3.propose(15, -1, image_token);
+                require(sp.size() >= 3 && sp[0] == exp_ids[0], "LookupV3 JSON shadow match failed");
+            }
             checks += 5;
         }
         std::cout << "PASS " << checks << " lookup compatibility/proposal checks\n";

@@ -94,6 +94,14 @@ bool Bridge::load(const std::string& pack, int device, int lanes, const std::vec
 int Bridge::device() const { return p_->device; }
 int Bridge::lanes() const { return (int) p_->d.size(); }
 const std::vector<int>& Bridge::tap_layers() const { return p_->taps; }
+const std::string& Bridge::pack_tap() const {
+    static const std::string kEmpty;
+    return p_->d.empty() ? kEmpty : p_->d[0]->pack_tap();
+}
+const std::string& Bridge::pack_source() const {
+    static const std::string kEmpty;
+    return p_->d.empty() ? kEmpty : p_->d[0]->pack_source();
+}
 
 uint64_t Bridge::vram_bytes() const {
     uint64_t v = p_->extra;
