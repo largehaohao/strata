@@ -3,6 +3,11 @@
 
 #include "strata/core/dflash2.hpp"
 #include "strata/kernels/dflash2.hpp"
+#if defined(STRATA_OWN_CPU_QUANT)
+#include "strata/quant/act.hpp"
+#include "strata/quant/dequant.hpp"
+#define FNX_DF2_HAS_Q4_HEAD 1
+#endif
 
 #include <cuda_runtime.h>
 
@@ -60,9 +65,45 @@ bool Bridge::load(const std::string& pack, int device, int lanes, const std::vec
         I.d.emplace_back(new Dflash2Drafter);
         if (!I.d.back()->clone_alloc(parent, err)) return false;
     }
-    const size_t bytes = vocab.size() * row_bytes;
+    const void* up_rows = head_rows;
+    size_t up_rb = row_bytes;
+    int eff_head_type = head_type;
+    std::vector<uint8_t> q4_host;
+#ifdef FNX_DF2_HAS_Q4_HEAD
+    auto df2_q4_env = [] {
+        const char* a = std::getenv("FNX_DF2_Q4_HEAD");
+        if (a && a[0] == '1' && a[1] == '\0') return true;
+        const char* b = std::getenv("STRATA_DF2_Q4_HEAD");
+        return b && b[0] == '1' && b[1] == '\0';
+    };
+    if (eff_head_type != 2 && (parent.n_embd() % 32) == 0 && df2_q4_env()) {
+        const size_t out_rb = (size_t) (parent.n_embd() / 32) * 18;
+        if (out_rb < row_bytes) {
+            q4_host.resize(vocab.size() * out_rb);
+            std::vector<float> frow((size_t) parent.n_embd());
+            bool qok = true;
+            for (size_t r = 0; r < vocab.size(); ++r) {
+                const void* src = static_cast<const uint8_t*>(head_rows) + r * row_bytes;
+                if (!strata::quant::dequant_row((strata::quant::Type) eff_head_type, src, frow.data(), parent.n_embd())) {
+                    qok = false;
+                    break;
+                }
+                strata::quant::quantize_q4_0_ref(frow.data(), q4_host.data() + r * out_rb, parent.n_embd());
+            }
+            if (qok) {
+                up_rows = q4_host.data();
+                up_rb = out_rb;
+                eff_head_type = 2;   // GGML_TYPE_Q4_0
+                std::fprintf(stderr, "strata dflash2: Q4_0 draft head over %zu tokens (%.1f MiB, was %.1f MiB type %d)\n",
+                             vocab.size(), (double) (vocab.size() * out_rb) / 1048576.0,
+                             (double) (vocab.size() * row_bytes) / 1048576.0, head_type);
+            }
+        }
+    }
+#endif
+    const size_t bytes = vocab.size() * up_rb;
     if (cudaMalloc((void**) &I.head, bytes) != cudaSuccess) { err = "dflash2: the draft head's rows do not fit"; return false; }
-    if (cudaMemcpy(I.head, head_rows, bytes, cudaMemcpyHostToDevice) != cudaSuccess) { err = "dflash2: the draft head's upload"; return false; }
+    if (cudaMemcpy(I.head, up_rows, bytes, cudaMemcpyHostToDevice) != cudaSuccess) { err = "dflash2: the draft head's upload"; return false; }
     I.extra += bytes;
     const int N = parent.n_embd();
     I.mask.assign((size_t) N, 0.f);
@@ -83,7 +124,7 @@ bool Bridge::load(const std::string& pack, int device, int lanes, const std::vec
         I.stage.push_back(s);
         I.anchor.emplace_back((size_t) N, 0.f);
     }
-    if (!parent.bind_raw(fn, I.head, head_type, (int64_t) vocab.size(), vocab, err)) return false;
+    if (!parent.bind_raw(fn, I.head, eff_head_type, (int64_t) vocab.size(), vocab, err)) return false;
     for (int i = 1; i < lanes; ++i)
         if (!I.d[(size_t) i]->clone_bind(parent, err)) return false;
     for (auto& dr : I.d) dr->set_max_drafts(kDrafts);
@@ -147,6 +188,31 @@ bool Bridge::launch(int lane, int n_new, int64_t pos0, int anchor, std::string& 
 
 bool Bridge::finish(int lane, int32_t* drafts, float* probs, std::string& err, int32_t* cand_toks, float* cand_scores) {
     return p_->d[(size_t) lane]->draft_finish(drafts, probs, err, cand_toks, cand_scores);
+}
+bool Bridge::draft_block_only(int lane, int64_t s, int anchor, int32_t* drafts, float* probs, std::string& err) {
+    Impl& I = *p_;
+    cudaSetDevice(I.device);
+    std::vector<float>& a = I.anchor[(size_t) lane];
+    I.embed(anchor, a.data());
+    Dflash2Drafter& d = *I.d[(size_t) lane];
+    if (cudaMemcpyAsync(I.stage[(size_t) lane], a.data(), a.size() * 4, cudaMemcpyHostToDevice, d.stream()) != cudaSuccess) {
+        err = "dflash2: the chain2 anchor embedding upload";
+        return false;
+    }
+    return d.draft_block_only(s, anchor, drafts, probs, err);
+}
+bool Bridge::sparse_kv_enabled() const {
+    return !p_->d.empty() && p_->d[0]->sparse_kv_enabled();
+}
+void Bridge::reset_long_pool(int lane, int prompt_stride) {
+    p_->d[(size_t) lane]->reset_long_pool(prompt_stride);
+}
+bool Bridge::context_long(int lane, const float* taps_dev, int64_t n, int64_t pos0, int stride, std::string& err) {
+    return p_->d[(size_t) lane]->context_long(taps_dev, n, pos0, stride, err);
+}
+void Bridge::set_qsa_sel(int lane, const int32_t* sel_row_dev, const int32_t* sel_count_dev, int sel_cap,
+                         int cell_ncard, int cell_card, int cell_pool) {
+    p_->d[(size_t) lane]->set_qsa_sel(sel_row_dev, sel_count_dev, sel_cap, cell_ncard, cell_card, cell_pool);
 }
 void Bridge::reset(int lane) { p_->d[(size_t) lane]->reset(); }
 int64_t Bridge::ring_hi(int lane) const { return p_->d[(size_t) lane]->ring_hi(); }

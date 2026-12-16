@@ -72,7 +72,7 @@ struct Args {
     std::string draft = "mtp", draft_model;   // --draft mtp|dflash2 (FNX_DRAFT), --draft-model PACK: DFlash2's runtime pack (tools/dflash2_pack.py)
     bool draft_tap_block = false;             // --draft-tap output|block-input (core/tap_plan.hpp)
     bool draft_tap_explicit = false;
-    int max_ctx = 262144, K = 6, lookup = 15, batch = 1;
+    int max_ctx = 262144, K = 6, lookup = 15, batch = 1, spec_long_ctx = 0;
     long cache_mib = 0;   // checkpoints and parked conversations in host memory (0: none)
     bool vision = false;  // GENI / BGENI: prompts with images (embeddings from sfnx-vision)
 };
@@ -100,6 +100,7 @@ Args parse_args(int argc, char** argv) {
         }
         else if (k == "--max-context") a.max_ctx = std::stoi(val());
         else if (k == "--spec") a.K = std::stoi(val());
+        else if (k == "--spec-long-ctx") a.spec_long_ctx = std::max(0, std::stoi(val()));
         else if (k == "--lookup") a.lookup = std::stoi(val());
         else if (k == "--conversation-cache-mib") a.cache_mib = std::stol(val());
         else if (k == "--batch") a.batch = std::stoi(val());
@@ -464,6 +465,7 @@ struct Server {
         slots.resize((size_t) a.batch);
         slots[0].lane = 0;
         slots[0].sess = std::make_unique<fnx::Session>(e, a.K, a.lookup, EOS, 248045, cache, 0);
+        if (a.spec_long_ctx > 0) slots[0].sess->set_spec_long_ctx(a.spec_long_ctx);
         // every lane and every window graph now: what they take, taken before the first request
         for (int i = 1; i < a.batch; ++i) lane_for(i);
         if (a.batch > 1 && a.K > 0 && fnx::batch_drafts() != fnx::BatchDrafts::off)
@@ -478,6 +480,7 @@ struct Server {
         if (sl.lane < 0) {
             sl.lane = e.add_lane();
             sl.sess = std::make_unique<fnx::Session>(e, a.K, a.lookup, EOS, 248045, cache, sl.lane);
+            if (a.spec_long_ctx > 0) sl.sess->set_spec_long_ctx(a.spec_long_ctx);
         }
         return *sl.sess;
     }
@@ -1072,7 +1075,26 @@ void load_dflash2(fnx::df2::Bridge& br, const fnx::Model& m, const Args& a) {
             if (t < 0 || t >= m.vocab) throw std::runtime_error("dflash2: " + a.draft_vocab + " holds a token outside the vocabulary");
     }
     const fnx::Tensor* out = m.g.find("output.weight");
-    if (!out || out->type != fnx::T_Q8_0) throw std::runtime_error("dflash2: output.weight is not Q8_0");
+    auto df2_head_supported = [](uint32_t t) {
+        switch (t) {
+            case fnx::T_F16:
+            case fnx::T_BF16:
+            case fnx::T_Q4_0:
+            case fnx::T_Q4_K:
+            case fnx::T_Q5_K:
+            case fnx::T_Q6_K:
+            case fnx::T_Q8_0:
+            case fnx::T_Q2_K:
+            case fnx::T_Q3_K:
+            case fnx::T_IQ4_NL:
+            case fnx::T_IQ4_XS:
+                return true;
+            default:
+                return false;
+        }
+    };
+    if (!out || !df2_head_supported(out->type))
+        throw std::runtime_error("dflash2: output.weight type is not supported");
     const size_t rb = out->row_bytes();
     std::vector<uint8_t> rows(vocab.size() * rb);
     for (size_t i = 0; i < vocab.size(); ++i) std::memcpy(rows.data() + i * rb, out->data + (size_t) vocab[i] * rb, rb);
@@ -1083,7 +1105,7 @@ void load_dflash2(fnx::df2::Bridge& br, const fnx::Model& m, const Args& a) {
         fnx::conv::dequantize(te->type, row, (size_t) fnx::N, o);
     };
     std::string err;
-    if (!br.load(a.draft_model, m.cards[0].dev, a.batch, vocab, rows.data(), rb, 8, embed, err)) throw std::runtime_error(err);
+    if (!br.load(a.draft_model, m.cards[0].dev, a.batch, vocab, rows.data(), rb, (int) out->type, embed, err)) throw std::runtime_error(err);
     std::fprintf(stderr, "sfnx: DFlash2 on card 0: %zu draft tokens, %d drafter(s), %.0f MiB of VRAM\n", vocab.size(), br.lanes(), (double) br.vram_bytes() / 1048576.0);
 }
 

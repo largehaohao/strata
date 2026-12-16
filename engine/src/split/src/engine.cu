@@ -62,7 +62,43 @@ bool moe_exp8_env() {
     }();
     return on;
 }
+
+int mtp_qsa_sparse_max() {
+    static const int v = [] {
+        const long long n = env_int("FNX_MTP_QSA_SPARSE_MAX", 512);
+        if (n < 32 || n > QSA_TOP_K) throw std::runtime_error("FNX_MTP_QSA_SPARSE_MAX: expected 32..QSA_TOP_K");
+        return (int) n;
+    }();
+    return v;
+}
+
+int mtp_qsa_sparse_win() {
+    static const int v = [] {
+        const long long n = env_int("FNX_MTP_QSA_SPARSE_WIN", 128);
+        if (n < 16 || n > 512) throw std::runtime_error("FNX_MTP_QSA_SPARSE_WIN: expected 16..512");
+        return (int) n;
+    }();
+    return v;
+}
 } // namespace
+
+bool mtp_qsa_sparse_enabled() {
+    static const bool on = [] {
+        const long long v = env_int("FNX_MTP_QSA_SPARSE", 0);
+        if (v != 0 && v != 1) throw std::runtime_error("FNX_MTP_QSA_SPARSE: expected 0 or 1");
+        return v == 1;
+    }();
+    return on;
+}
+
+bool df2_sparse_kv_enabled() {
+    static const bool on = [] {
+        const long long v = env_int("FNX_DF2_SPARSE_KV", 0);
+        if (v != 0 && v != 1) throw std::runtime_error("FNX_DF2_SPARSE_KV: expected 0 or 1");
+        return v == 1;
+    }();
+    return on;
+}
 
 
 Engine::Engine(Model& m, int max_ctx, int lanes) : m_(m), max_ctx_(max_ctx) {
@@ -405,6 +441,11 @@ Engine::Engine(Model& m, int max_ctx, int lanes) : m_(m), max_ctx_(max_ctx) {
         b->qsa_scores = dalloc<float>((size_t) MAXT * (max_ctx / 4));
         b->qsa_cells = dalloc<int>((size_t) attn_position_partitions() * MAXT * qsa_maxsel());
         b->qsa_ncells = dalloc<int>(attn_position_partitions() * MAXT);
+        if (mtp_qsa_sparse_enabled() || df2_sparse_kv_enabled()) {
+            b->l39_qsa_cells = dalloc<int>((size_t) attn_position_partitions() * MAXT * qsa_maxsel());
+            b->l39_qsa_ncells = dalloc<int>(attn_position_partitions() * MAXT);
+            b->l39_src_row = dalloc<int>(1);
+        }
         const size_t snap_floats = (size_t) (gdn_replay_ ? 1 : MAXT - 1) * w.nv() * HS * HS;
         const size_t update_floats = gdn_replay_ ? (size_t) (MAXT - 2) * w.nv() * GDN_REPLAY_STRIDE : 0;
         int n_rec = 0;
@@ -1168,11 +1209,12 @@ void Engine::dense(const DW& W, const void* y, float* out, CardBuf& b, int T) {
 // attention, the output projection into b.bo_a
 void Engine::attention(int T, CardBuf& b, const CardW& w, const LayerW& L, uint16_t* kc, uint16_t* vc, const int* ctl,
                        uint16_t* qsa_ring, uint16_t* qsa_pooled, int call, bool cache_only, bool prof,
-                       bool fuse_ring, int ring_call, const KvPages* pg_override) {
+                       bool fuse_ring, int ring_call, const KvPages* pg_override, bool reuse_l39_qsa) {
     const KvPages& pg = pg_override ? *pg_override : b.pg;
+    const bool qsa_key_only = cache_only || reuse_l39_qsa;
     // the indexer first (it reads mixed / its q8 copy, which the projections below leave as they are)
     if (!L.idx_wq) {
-        if (cache_only && L.idx_qk.s.q) {
+        if (qsa_key_only && L.idx_qk.s.q) {
             constexpr int first = QSA_HEADS * QSA_KEY;
             const size_t offset = (size_t)first * N;
             Q8S wk{L.idx_qk.s.q + offset, L.idx_qk.s.d + offset / 32};
@@ -1181,7 +1223,12 @@ void Engine::attention(int T, CardBuf& b, const CardW& w, const LayerW& L, uint1
     }
     if (prof) vp_stamp(5);
     qsa(L.idx_wq, L.idx_wk, b.mixed, b.qsa_y, L.idx_qn, L.idx_kn, qsa_ring, qsa_pooled, pg, b.qsa_q, b.qsa_scores, b.qsa_cells,
-        b.qsa_ncells, max_ctx_ / 4, ctl, T, m_.eps, rope_of(b.mrope), b.att_ring.card, b.st, !cache_only);
+        b.qsa_ncells, max_ctx_ / 4, ctl, T, m_.eps, rope_of(b.mrope), b.att_ring.card, b.st, !qsa_key_only);
+    if (reuse_l39_qsa && !cache_only) {
+        mtp_qsa_sparse_cells(b.l39_qsa_cells, b.l39_qsa_ncells, b.l39_src_row, ctl, T,
+                             mtp_qsa_sparse_max(), mtp_qsa_sparse_win(),
+                             b.qsa_cells, b.qsa_ncells, b.att_ring.card, b.st);
+    }
     if (prof) vp_stamp(6);
     if (cache_only) {
         dense(L.wk, b.xq, b.k, b, T);
@@ -1393,6 +1440,17 @@ void Engine::enqueue(int T, bool dumps, bool greedy, bool compute_head) {
             } else {
                 const bool fr = !dumps && q8s_gemv_ring_can(b.ring, L.wo.s, L.wo.n_out, L.wo.n_in, T);
                 attention(T, b, w, L, b.kc[l], b.vc[l], b.ctl, b.qsa_ring[l], b.qsa_pooled[l], 128 + l, false, p0, fr, call);
+                if (l == NL - 1 && (mtp_qsa_sparse_enabled() || df2_sparse_kv_enabled())) {
+                    const int nparts = attn_position_partitions();
+                    for (int pt = 0; pt < nparts; ++pt) {
+                        ck(cudaMemcpyAsync(b.l39_qsa_cells + (size_t) pt * MAXT * qsa_maxsel(),
+                                           b.qsa_cells + (size_t) pt * T * qsa_maxsel(),
+                                           (size_t) T * qsa_maxsel() * sizeof(int), cudaMemcpyDeviceToDevice, b.st), "l39 qsa cells");
+                        ck(cudaMemcpyAsync(b.l39_qsa_ncells + (size_t) pt * MAXT,
+                                           b.qsa_ncells + (size_t) pt * T,
+                                           (size_t) T * sizeof(int), cudaMemcpyDeviceToDevice, b.st), "l39 qsa ncells");
+                    }
+                }
                 did_ring = fr;
             }
             if (!did_ring) ring_sum(b.ring, b.bo_a, T, (const unsigned*) (b.ctl + 1), call, b.st);
@@ -1820,6 +1878,7 @@ void Engine::mtp_attach(const Mtp& mtp) {
         h_.mtp_tk_i = halloc<int>((size_t) NCARD * TOPK_N);
         h_.mtp_tk_err = halloc<unsigned>(NCARD);
     }
+    if (!h_.l39_src_row) h_.l39_src_row = halloc<int>(1);
     draft_index_.assign((size_t) m_.vocab, -1);
     for (size_t i = 0; i < mtp.vocab.size(); ++i) draft_index_[(size_t) mtp.vocab[i]] = (int) i;
     if (!h_.bv) {
@@ -1832,7 +1891,8 @@ void Engine::mtp_attach(const Mtp& mtp) {
 // one draft-layer window of T rows from b.mtp_src (rows of D) and b.mtp_emb (the tokens' embeddings), cells at
 // mtp_ctl[0]: R = fc_hidden(rms(src) w) per stream + fc_embedding(rms(emb) w), then the layer as a main attention
 // layer, then the final mixer and optionally this card's draft head rows
-void Engine::mtp_enqueue(int T, bool head, bool candidates, bool skip_pen, bool graph_topk, bool greedy_pkt) {
+void Engine::mtp_enqueue(int T, bool head, bool candidates, bool skip_pen, bool graph_topk, bool greedy_pkt,
+                         bool reuse_l39_qsa) {
     const float eps = m_.eps;
     for (int c = 0; c < NCARD; ++c) {
         CardBuf& b = *cb_[c];
@@ -1859,7 +1919,8 @@ void Engine::mtp_enqueue(int T, bool head, bool candidates, bool skip_pen, bool 
         hc_read(b.mtp_R, nullptr, nullptr, L.hc_norm[0], L.hc_down[0], L.hc_up[0], L.hc_inj[0], eps, b.mixed, b.inj_a, b.hcs, b.ring.err, T,
                 b.st, b.xq);
         const bool fr = head && q8s_gemv_ring_can(b.ring, L.wo.s, L.wo.n_out, L.wo.n_in, T);
-        attention(T, b, w, L, b.mtp_kc, b.mtp_vc, b.mtp_ctl, b.mtp_qsa_ring, b.mtp_qsa_pooled, 128, !head, false, fr, 0);
+        attention(T, b, w, L, b.mtp_kc, b.mtp_vc, b.mtp_ctl, b.mtp_qsa_ring, b.mtp_qsa_pooled, 128, !head, false, fr, 0, nullptr,
+                  reuse_l39_qsa);
         if (!head) continue;
         if (!fr) ring_sum(b.ring, b.bo_a, T, (const unsigned*) (b.mtp_ctl + 1), 0, b.st);
     }

@@ -41,6 +41,8 @@ namespace fnx {
 
 void ck(cudaError_t e, const char* what);
 int mtp_head_mode();   // validated FNX_MTP_HEAD_MODE, default 0
+bool mtp_qsa_sparse_enabled();
+bool df2_sparse_kv_enabled();
 float h2f(uint16_t h);   // an fp16 bit pattern's value
 // a graph just captured into its slot: the slot's executable updated in place when it has one (the same kernels with
 // other pointers: no new memory), else instantiated; key: what it was captured for

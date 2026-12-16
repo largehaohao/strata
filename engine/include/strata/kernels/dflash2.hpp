@@ -44,7 +44,11 @@ void df2_copy_rows(const float* in, float* out, const int32_t* pos, int slot_mod
 /// s + i - j < window (j in [max(0, s - window + 1), s - 1], slot j % ring_slots) and every block key.  `s` is read from *anchor_pos
 /// on the device.  Partials in `part` ([kDf2MaxChunks][8][32][130] floats) are combined and the 8 output rows (4096 wide) written planar-quantized to xq / xd.
 void df2_attention(const float* q, const float* kring, const float* vring, const float* kblk, const float* vblk, const int32_t* anchor_pos,
-                   int ring_slots, int window, float* part, void* xq, float* xd, void* stream, const int64_t* tag = nullptr, const int32_t* epoch = nullptr);
+                   int ring_slots, int window, int q_heads, int kv_heads, float* part, void* xq, float* xd, void* stream,
+                   const int64_t* tag = nullptr, const int32_t* epoch = nullptr, bool causal = false);
+void df2_attention(const float* q, const float* kring, const float* vring, const float* kblk, const float* vblk, const int32_t* anchor_pos,
+                   int ring_slots, int window, float* part, void* xq, float* xd, void* stream, const int64_t* tag = nullptr,
+                   const int32_t* epoch = nullptr, bool causal = false);
 
 /// The Q8 GEMM the drafter's matrices run on.  A weight matrix is TILED (see the layout note in dflash2.cu; df2_q8_tile makes it from GGUF Q8_0 blocks):
 /// the int8 plane at `w` (n_out * n_in bytes) then the fp16 scale plane.  Activations are planar (df2_quant_rows and the fused quantizers below):
@@ -112,5 +116,44 @@ void df2_tap_gr(const float* R, int64_t R_stride, const float* bo, int64_t bo_st
 
 /// out[r][:n_embd] = the mean of the hc streams of row r of R ([rows][hc][n_embd]) written to out + r * out_stride (a tap slot).
 void df2_tap_rows(const float* R, float* out, int64_t out_stride, int64_t n_embd, int hc, int rows, void* stream);
+
+/// Strided prompt landmark tap: out[r][:n_embd] = mean over hc of R[r * stride], r = 0..rows-1.
+void df2_tap_rows_strided(const float* R, float* out, int64_t out_stride, int64_t n_embd, int hc, int rows, int stride, void* stream);
+
+/// Fill pos[i] = pos0 + i * stride and (optionally) slot_ids[i] = (slot0 + i) % pool_cap on device.
+void df2_iota_pos_strided(int32_t* pos, int32_t* slot_ids, int32_t pos0, int stride, int32_t slot0, int pool_cap, int rows, void* stream);
+
+/// Write pre-RoPE RMSNorm'd BF16 K and BF16 V into linear long-range KV pool [heads][pool_cap][128] at slot_ids[r] and record pos_to_slot[pos[r]].
+void df2_kv_pool_write_bf16(const float* kin, const float* vin, const float* gk, const int32_t* pos, const int32_t* slot_ids,
+                            uint16_t* kpool, uint16_t* vpool, int pool_cap, int rows, int heads, float eps,
+                            int32_t* pos_to_slot, int pos_map_cap, void* stream);
+
+/// Dual KV write: writes roped FP32 K and V to local ring AND (when kpool != null && *long_slot0 >= 0) mirrors pre-RoPE BF16 K and V into long pool.
+void df2_kv_ring_dual(const float* kin, const float* vin, const float* gk, const int32_t* pos, const float* table,
+                      float* kring, float* vring, int ring_slots,
+                      uint16_t* kpool, uint16_t* vpool, int pool_cap, const int32_t* long_slot0,
+                      int32_t* pos_to_slot, int pos_map_cap,
+                      int rows, int heads, float eps, void* stream, int64_t* tag = nullptr, const int32_t* epoch = nullptr);
+
+/// Build sparse long-range slot list (<= max_long) from Layer 39 QSA selection + sink/landmark fallback.
+/// When cell_ncard > 1, decodes card-local cell index `raw` as `((raw / cell_pool) * cell_ncard + cell_card) * cell_pool + (raw % cell_pool)`.
+void df2_build_sparse_slots(const int32_t* qsa_sel_row, const int32_t* qsa_sel_count, int sel_cap,
+                            int cell_ncard, int cell_card, int cell_pool,
+                            const int32_t* pos_to_slot, int pos_map_cap,
+                            const int32_t* anchor_pos, int local_keep, int max_long, int stride,
+                            int32_t* out_slots, int32_t* out_nlong, void* stream);
+
+/// Gather sparse long-range BF16 K/V, re-rotate pre-RoPE K at virtual SelfExtend positions, and materialize FP32 ksparse_all/vsparse_all [n_layers][kv_heads][max_long][128].
+void df2_gather_rope_sparse_kv(uint16_t* const* kpool_layers, uint16_t* const* vpool_layers, int pool_cap,
+                               const int32_t* sparse_slots, const int32_t* n_long_ptr, const int32_t* anchor_pos,
+                               int local_keep, int max_long, const double* rope_inv,
+                               float* ksparse_all, float* vsparse_all, int n_layers, int kv_heads, void* stream);
+
+/// Sparse + local FP32 ring + block attention (uses gfx1100 WMMA when enabled, else portable scalar kernel).
+void df2_attention_sparse(const float* q, const float* kring, const float* vring,
+                          const float* ksparse, const float* vsparse, int max_long, const int32_t* n_long_ptr, int local_keep,
+                          const float* kblk, const float* vblk, const int32_t* anchor_pos,
+                          int ring_slots, int window, int q_heads, int kv_heads, float* part, void* xq, float* xd, void* stream,
+                          const int64_t* tag = nullptr, const int32_t* epoch = nullptr, bool causal = false);
 
 }  // namespace strata::kernels

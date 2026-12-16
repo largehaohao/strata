@@ -2,6 +2,10 @@
 #include "env.hpp"
 #include "lookup.hpp"
 #include "lookup_v3.hpp"
+#if defined(FNX_GPU_SAM) && FNX_GPU_SAM
+#include "gpu_sam_bridge.hpp"
+#endif
+#include "dinkelbach.hpp"
 
 #include <algorithm>
 #include <array>
@@ -518,6 +522,7 @@ Finish Session::generate(int max_new, const Sampling& s, const std::function<voi
     // FNX_DRAFT_ROUND_MS / FNX_DRAFT_ROW_MS / FNX_DRAFT_CALL_MS / FNX_DRAFT_PRIOR replace that curve and the 70% prior.
     // Unset, the numbers below stay, so a process that does not set them keeps the same chain lengths.
     const bool adapt = env_int("FNX_DRAFT_ADAPT", 1) != 0;
+    const bool dink_on = env_flag("FNX_DRAFT_DINKELBACH");
     const double round_ms = env_num("FNX_DRAFT_ROUND_MS", 11.2);
     const double row_ms = env_num("FNX_DRAFT_ROW_MS", 1.3);
     const double call_ms = env_num("FNX_DRAFT_CALL_MS", 0.65);
@@ -536,13 +541,21 @@ Finish Session::generate(int max_new, const Sampling& s, const std::function<voi
     std::vector<double> step_probs;
     double conf_alpha = 0.90;
     double est_rate = 0.30;
+    static const int env_long_ctx = std::max(0, (int) env_int("FNX_SPEC_LONG_CTX", 0));
+    static const int env_long_k = std::max(1, (int) env_int("FNX_SPEC_LONG_K", 1));
+    const int long_ctx = spec_long_ctx_ > 0 ? spec_long_ctx_ : env_long_ctx;
+    const int long_k = spec_long_ctx_ > 0 ? spec_long_k_ : env_long_k;
+    const int eff_K = (long_ctx > 0 && (int) prompt_.size() >= long_ctx && K_ > long_k) ? long_k : K_;
+    LinearDinkelbach dink(round_ms, row_ms, call_ms);
+    double prev_mtp_draft_ms = 0.0;
     std::vector<double> tried(MAXT, 1.0), stood(MAXT, prior);
-    auto chain_len = [&](double call_ms) {
-        int best = K_;
+    auto chain_len = [&](double cm, int cap) {
+        if (dink_on && cm > 0.0) return std::min(cap, dink.choose_k(cap, tried.data(), stood.data()));
+        int best = cap;
         double best_rate = -1.0, expect = 1.0, reach = 1.0;
-        for (int k = 1; k <= K_; ++k) {   // at least d1: its acceptance stays measured (it pays above ~8% anyway)
+        for (int k = 1; k <= cap; ++k) {   // at least d1: its acceptance stays measured (it pays above ~8% anyway)
             reach *= stood[(size_t) k - 1] / tried[(size_t) k - 1], expect += reach;
-            const double rate = expect / (round_ms + k * row_ms + std::max(0, k - 1) * call_ms);
+            const double rate = expect / (round_ms + k * row_ms + std::max(0, k - 1) * cm);
             if (rate > best_rate) best_rate = rate, best = k;
         }
         return best;
@@ -567,21 +580,48 @@ Finish Session::generate(int max_new, const Sampling& s, const std::function<voi
         if (v != 0 && v != 1) throw std::runtime_error("FNX_LOOKUP_V3: expected 0 or 1");
         return v == 1;
     }();
+    static const bool lookup_sam_on = [] {
+        const auto v = env_int("FNX_LOOKUP_SAM", 0);
+        if (v != 0 && v != 1) throw std::runtime_error("FNX_LOOKUP_SAM: expected 0 or 1");
+        return v == 1;
+    }();
+    static const bool lookup_gpu_sam_on = [] {
+        const auto v = env_int("FNX_LOOKUP_GPU_SAM", 0);
+        if (v != 0 && v != 1) throw std::runtime_error("FNX_LOOKUP_GPU_SAM: expected 0 or 1");
+        return v == 1;
+    }();
     static const int num_draft = [] {
         const int n = (int) env_int("FNX_NUM_DRAFT", -1);
         if (n < -1) throw std::runtime_error("FNX_NUM_DRAFT: expected >= -1");
         return n;
     }();
     std::optional<LookupV3> v3;
-    if (lookup_v3_on && LK_ > 0) {
-        v3.emplace((size_t) e_.max_ctx() + 4096, lookup_cons, num_draft, lookup_v3_shadow_codec());
+    if ((lookup_v3_on || lookup_sam_on) && !lookup_gpu_sam_on && LK_ > 0) {
+        v3.emplace((size_t) e_.max_ctx() + 4096, lookup_cons, num_draft, lookup_v3_shadow_codec(), lookup_sam_on);
         v3->sync_prompt(ctx, Engine::IMAGE_TOK);
     }
+#if defined(FNX_GPU_SAM) && FNX_GPU_SAM
+    std::optional<GpuSamBridge> gpu_sam;
+    if (lookup_gpu_sam_on && LK_ > 0) {
+        gpu_sam.emplace();
+        if (gpu_sam->init(e_.card_device(0), e_.max_ctx())) {
+            gpu_sam->sync_prompt(ctx, Engine::IMAGE_TOK);
+        } else {
+            gpu_sam.reset();
+        }
+    }
+#endif
     bool v3_lookup_round = false;
     int v3_lookup_offered = 0;
     int v3_lookup_skip = 0;
     const int max_host = LK_ > 0 ? LK_ : std::min(MAXT - 1, K_);
     auto lookup = [&](int first) {
+#if defined(FNX_GPU_SAM) && FNX_GPU_SAM
+        if (gpu_sam) {
+            std::vector<int> gr = gpu_sam->propose(LK_, first, Engine::IMAGE_TOK);
+            if (!gr.empty()) return gr;
+        }
+#endif
         if (v3) return v3->propose(LK_, first, Engine::IMAGE_TOK);
         std::vector<int> num_r;
         if (num_draft >= 0 && max_host > 0) {
@@ -661,9 +701,12 @@ Finish Session::generate(int max_new, const Sampling& s, const std::function<voi
                 if (f) std::fclose(f);
             }
         }
-        st.verify_ms += ms_since(tv);
+        const double ver_ms = ms_since(tv);
+        st.verify_ms += ver_ms;
         st.verify_gpu_ms += e_.last_gpu_ms;
         st.launch_ms += e_.last_launch_ms;
+        if (dink_on && mtp_round && !df2 && !drafts.empty())
+            dink.observe_round((int) drafts.size(), prev_mtp_draft_ms + ver_ms);
         int n = 1;
         if (!sample) {
             while (n < (int) rows.size() && rows[n] == o[n - 1]) ++n;
@@ -756,6 +799,9 @@ Finish Session::generate(int max_new, const Sampling& s, const std::function<voi
             }
             v3->append_committed(o.data(), used, Engine::IMAGE_TOK);
         }
+#if defined(FNX_GPU_SAM) && FNX_GPU_SAM
+        if (gpu_sam) gpu_sam->append_committed(o.data(), used, Engine::IMAGE_TOK);
+#endif
         if (window)
             for (int j = 0; j < used; ++j) window->append(o[j]);
         // the draft layer reads the kept rows either way (its cells stay current for later turns)
@@ -816,17 +862,43 @@ Finish Session::generate(int max_new, const Sampling& s, const std::function<voi
                 continue;
             }
             v3_lookup_round = false;
+            static const bool df2_chain2_on = env_flag("FNX_DF2_CHAIN2");
+            const int df2_cap = (df2_chain2_on && !sample && K_ > df2::kDrafts)
+                ? std::min({K_, MAXT - 1, 2 * df2::kDrafts})
+                : std::min(K_, df2::kDrafts);
+            std::vector<int> cand_t(rq[0].tokens, rq[0].tokens + df2::kDrafts);
+            std::vector<float> cand_p(rq[0].probs, rq[0].probs + df2::kDrafts);
+            if (df2_chain2_on && !sample && K_ > df2::kDrafts) {
+                bool full_b1 = true;
+                double b1_cum = 1.0;
+                for (int j = 0; j < df2::kDrafts; ++j) {
+                    b1_cum *= (double) cand_p[(size_t) j];
+                    if (b1_cum < df2_conf) { full_b1 = false; break; }
+                }
+                if (full_b1) {
+                    int tok2[df2::kDrafts] = {};
+                    float prob2[df2::kDrafts] = {};
+                    const auto tc2 = std::chrono::steady_clock::now();
+                    e_.df2_chain2(lane_, (long) p + used + df2::kDrafts, cand_t[df2::kDrafts - 1], tok2, prob2);
+                    st.draft_ms += ms_since(tc2), ++st.draft_calls;
+                    const int extra = df2_cap - df2::kDrafts;
+                    for (int j = 0; j < extra; ++j) {
+                        cand_t.push_back(tok2[j]);
+                        cand_p.push_back(prob2[j]);
+                    }
+                }
+            }
             int kmax = 0;
             double cum = 1.0;
-            for (; kmax < std::min(K_, df2::kDrafts); ++kmax) {
-                cum *= (double) rq[0].probs[kmax];
+            for (; kmax < (int) cand_t.size(); ++kmax) {
+                cum *= (double) cand_p[(size_t) kmax];
                 if (cum < df2_conf) break;
             }
             // as the draft layer's chain: the length follows how often each position stood (a draft after the first costs a verify row, no call),
             // every 4th round one draft longer so the position past the chosen length stays measured
-            const int k = !adapt ? kmax : std::min(kmax, chain_len(0.0) + (++mtp_chains % 4 ? 0 : 1));
+            const int k = !adapt ? kmax : std::min(kmax, chain_len(0.0, df2_cap) + (++mtp_chains % 4 ? 0 : 1));
             mtp_round = k > 0;
-            drafts.assign(rq[0].tokens, rq[0].tokens + k);
+            drafts.assign(cand_t.begin(), cand_t.begin() + k);
             qs.assign(drafts.size(), Dist{});
             if (df2_samp)
                 for (int j = 0; j < k; ++j) qs[(size_t) j] = df2_cand_dist(j);
@@ -857,6 +929,7 @@ Finish Session::generate(int max_new, const Sampling& s, const std::function<voi
                 continue;
             }
         }
+        const auto td0 = std::chrono::steady_clock::now();
         const auto* draft_pen = pen_drafts ? &window->row : nullptr;
         Dist q1;
         const int d1 = draft_one(dt, true, 0, std::vector<int>(o.begin(), o.begin() + used), p, draft_pen, q1);
@@ -926,7 +999,7 @@ Finish Session::generate(int max_new, const Sampling& s, const std::function<voi
             drafts = {d1}, qs = {std::move(q1)};
             step_probs.assign(1, p1);
             double last_p = p1, cum_p = p1;
-            const int k = !adapt ? K_ : std::min(K_, chain_len(call_ms) + (++mtp_chains % 4 ? 0 : 1));
+            const int k = !adapt ? eff_K : std::min(eff_K, chain_len(call_ms, eff_K) + (++mtp_chains % 4 ? 0 : 1));
             const int chain = k > next_room ? std::min(next_room, max_new - produced - 1) : k;
             for (int j = 1; j < chain; ++j) {
                 if ((draft_conf > 0.0 && cum_p < draft_conf) || (draft_step_conf > 0.0 && last_p < draft_step_conf) ||
@@ -943,7 +1016,7 @@ Finish Session::generate(int max_new, const Sampling& s, const std::function<voi
                 if (try_lookup_mid(j, chain)) break;
             }
         } else {
-            const int k = !adapt ? K_ : std::min(K_, chain_len(call_ms) + (++mtp_chains % 4 ? 0 : 1));   // every 16th: code stuck at ~3
+            const int k = !adapt ? eff_K : std::min(eff_K, chain_len(call_ms, eff_K) + (++mtp_chains % 4 ? 0 : 1));   // every 16th: code stuck at ~3
             mtp_round = true;
             drafts = {d1}, qs = {std::move(q1)};
             // d1 also catches up committed MTP cells. Additional drafts need positions in the next verify window.
@@ -960,6 +1033,7 @@ Finish Session::generate(int max_new, const Sampling& s, const std::function<voi
             }
         }
         if (pen_drafts) window->discard_drafts();
+        prev_mtp_draft_ms = ms_since(td0);
     }
     prompt_.clear();
     timing_ = nullptr;

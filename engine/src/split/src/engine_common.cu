@@ -201,6 +201,8 @@ void Engine::use_lane(int i) {
     history_ = std::move(now.history);
     now.history.clear();
     for (CardBuf* b : cb_) card_lane(*b, b->lanes[(size_t) i]);
+    l39_qsa_valid_ = false;
+    l39_last_row_ = 0;
 }
 
 void Engine::set_images(const std::vector<Image>& images) {
@@ -480,6 +482,11 @@ std::vector<long> Engine::free_vram_mib() const {
         v.push_back((long) (f >> 20));
     }
     return v;
+}
+
+int Engine::card_device(int c) const {
+    if (c < 0 || c >= (int) cb_.size()) throw std::out_of_range("card_device: card index out of range");
+    return cb_[(size_t) c]->dev;
 }
 
 namespace {
@@ -842,6 +849,8 @@ void Engine::load_state(const SeqState& s) {
     });
     history_ = s.tokens;
     pos_ = pos;
+    l39_qsa_valid_ = false;
+    l39_last_row_ = 0;
     if (df2_) df2_forget(cur_);
     set_images(s.images);
     // pages past the state's length go back to the pool
@@ -871,6 +880,8 @@ void Engine::reset() {
     release_pages();
     history_.clear();
     pos_ = 0;
+    l39_qsa_valid_ = false;
+    l39_last_row_ = 0;
     if (df2_) df2_forget(cur_);
     set_images({});
 }
@@ -918,6 +929,8 @@ void Engine::commit(int n) {
     }
     history_.insert(history_.end(), pending_.begin(), pending_.begin() + n);
     pos_ += n;
+    l39_last_row_ = n - 1;
+    l39_qsa_valid_ = true;
     pending_.clear();
 }
 
@@ -1074,7 +1087,18 @@ void Engine::prefill_via_decode(const std::vector<int>& tokens, int after) {
         h_.bi = halloc<int>(NCARD * MAXT);
         h_.err = halloc<unsigned>(NCARD);
     }
-    if (df2_) df2_seg_end_ = (int) history_.size() + (int) tokens.size();
+    if (df2_) {
+        Df2Lane& L = df2_lane_[(size_t) cur_];
+        df2_seg_end_ = (int) history_.size() + (int) tokens.size();
+        if (df2_->sparse_kv_enabled() && df2_seg_end_ > df2::kRing) {
+            if (!L.long_buf) {
+                ck(cudaHostAlloc((void**) &L.long_buf, (size_t) df2::kRing * df2::kTaps * df2::kNEmbd * sizeof(float), cudaHostAllocPortable | cudaHostAllocMapped), "df2 long tap ring");
+                own_pinned(L.long_buf);
+            }
+            const int need_s = std::max(1, (df2_seg_end_ - df2::kRing + 16383) / 16384);
+            if (L.long_hi == 0) L.long_stride = need_s;
+        }
+    }
 
     // FNX_PF_DECODE_CHUNK_MAX=8|12|16: widest window per chunk (default 8)
     const long long chunk_max = env_int("FNX_PF_DECODE_CHUNK_MAX", 8);
@@ -1867,10 +1891,13 @@ int Engine::draft_rows(const std::vector<const float*>& src, int T, const std::v
     const bool graph_sample_topk = sample_graph_topk && head && cands && !any_pen;
     const bool greedy_fast_io = greedy_io_env && head && !cands && !any_pen && sample_io_mode == 2;
     const bool greedy_prob_io = greedy_fast_io && draft_conf_prob_env && (T == 1 || mtp_last_head_env);
+    const bool reuse_l39_qsa = head && mtp_qsa_sparse_enabled() && l39_qsa_valid_;
+    if (reuse_l39_qsa && h_.l39_src_row) *h_.l39_src_row = l39_last_row_;
     mtp_head_mode_ = head && (cands ? sample_head : !pen) ? mtp_head_mode() : 0;
     auto key = graph_key({cur_});
     key.push_back(mtp_head_mode_);  // captures with a different head implementation cannot share an executable
     key.push_back(greedy_fast_io ? 1 : 0);
+    key.push_back(reuse_l39_qsa ? 1 : 0);
     auto slot = [&](CardBuf& b) -> CardBuf::GraphSlot& {
         if (!head) return b.mtp_catchup_graphs[T];
         if (graph_sample_topk) return b.mtp_sample_nopen_graphs[T];
@@ -1885,7 +1912,7 @@ int Engine::draft_rows(const std::vector<const float*>& src, int T, const std::v
             if (graph_sample_topk) fnx::prepare_top_tokens(b->st);
             ck(cudaStreamBeginCapture(b->st, cudaStreamCaptureModeRelaxed), "begin capture");
         }
-        mtp_enqueue(T, head, cands, graph_sample_topk || greedy_fast_io, graph_sample_topk, greedy_fast_io);
+        mtp_enqueue(T, head, cands, graph_sample_topk || greedy_fast_io, graph_sample_topk, greedy_fast_io, reuse_l39_qsa);
         for (CardBuf* b : cb_) {
             ck(cudaSetDevice(b->dev), "set");
             cudaGraph_t g;
@@ -1898,6 +1925,8 @@ int Engine::draft_rows(const std::vector<const float*>& src, int T, const std::v
     on_cards([&](int c) {
         CardBuf& b = *cb_[c];
         ck(cudaMemcpyAsync(b.mtp_src, src[c], (size_t) T * ROW_W * 4, cudaMemcpyDeviceToDevice, b.st), "draft source rows");
+        if (reuse_l39_qsa && b.l39_src_row && h_.l39_src_row)
+            ck(cudaMemcpyAsync(b.l39_src_row, h_.l39_src_row, sizeof(int), cudaMemcpyHostToDevice, b.st), "l39 src row");
         if ((sample_io && sample_io_mode == 2) || greedy_fast_io) {
             ck(cudaMemcpyAsync(b.mtp_sample_input, h_.mtp_sample_input, draft_sample_input_bytes(T), cudaMemcpyHostToDevice, b.st), "draft input packet");
         } else {
@@ -2223,7 +2252,11 @@ void Engine::df2_forget(int lane) {
     static const bool trace = env_flag("FNX_DF2_TRACE");
     if (trace) std::fprintf(stderr, "df2: lane %d forgotten (drafter ring_hi %ld, host ring [%ld, %ld))\n", lane, (long) df2_->ring_hi(lane), df2_lane_[(size_t) lane].lo, df2_lane_[(size_t) lane].hi);
     df2_->reset(lane);
-    df2_lane_[(size_t) lane].lo = df2_lane_[(size_t) lane].hi = 0;
+    df2_->reset_long_pool(lane, 1);
+    Df2Lane& L = df2_lane_[(size_t) lane];
+    L.lo = L.hi = 0;
+    L.long_stride = 1;
+    L.long_hi = L.long_sent = 0;
 }
 
 Engine::Df2Info Engine::df2_info(int lane) const {
@@ -2260,6 +2293,22 @@ void Engine::df2_catch_up(int lane, int pos0) {
     }
 }
 
+void Engine::df2_flush_long_landmarks(int lane) {
+    if (!df2_ || !df2_->sparse_kv_enabled()) return;
+    Df2Lane& L = df2_lane_[(size_t) lane];
+    if (!L.long_buf || L.long_sent >= L.long_hi) return;
+    constexpr size_t rowf = (size_t) df2::kTaps * df2::kNEmbd;
+    std::string err;
+    while (L.long_sent < L.long_hi) {
+        const long slot = L.long_sent % df2::kRing;
+        const long n = std::min<long>(L.long_hi - L.long_sent, df2::kRing - slot);
+        const int64_t pos0 = (int64_t) L.long_sent * (int64_t) L.long_stride;
+        if (!df2_->context_long(lane, L.long_buf + (size_t) slot * rowf, n, pos0, L.long_stride, err))
+            throw std::runtime_error("dflash2 context_long: " + err);
+        L.long_sent += n;
+    }
+}
+
 void Engine::df2_defer(const Df2Req& r) {
     if (!df2_) throw std::runtime_error("df2_defer: no DFlash2 attached");
     if (r.used < 1 || r.row0 < 0 || r.row0 + r.used > MAXT) throw std::runtime_error("df2_defer: rows outside the window");
@@ -2271,6 +2320,19 @@ void Engine::df2_defer(const Df2Req& r) {
     }
     constexpr size_t rowf = (size_t) df2::kTaps * df2::kNEmbd;
     ck(cudaSetDevice(cb_[0]->dev), "set");
+    if (df2_->sparse_kv_enabled() && df2_seg_end_ > df2::kRing && L.long_buf != nullptr) {
+        const int s = std::max(1, L.long_stride);
+        for (int i = 0; i < r.used; ++i) {
+            const long p = (long) r.pos0 + i;
+            if (p < (long) (df2_seg_end_ - df2::kRing) && (p % s) == 0) {
+                const long idx = p / s;
+                const int at = (int) (idx % df2::kRing);
+                ck(cudaMemcpy(L.long_buf + (size_t) at * rowf, df2_tapw_ + (size_t) (r.row0 + i) * rowf, rowf * 4, cudaMemcpyDeviceToHost), "df2 long defer");
+                if (idx >= L.long_hi) L.long_hi = idx + 1;
+            }
+        }
+        df2_flush_long_landmarks(r.lane);
+    }
     long pos = r.pos0;
     for (int done = 0; done < r.used;) {
         const int at = (int) (pos % df2::kRing), k = std::min(r.used - done, df2::kRing - at);
@@ -2281,6 +2343,13 @@ void Engine::df2_defer(const Df2Req& r) {
     const long e = (long) r.pos0 + r.used;
     if (L.hi == r.pos0 && L.hi > L.lo) L.hi = e, L.lo = std::max<long>(L.lo, e - df2::kRing);
     else L.lo = r.pos0, L.hi = e;
+}
+
+void Engine::df2_chain2(int lane, long s, int anchor, int* tokens, float* probs) {
+    if (!df2_) throw std::runtime_error("df2_chain2: no DFlash2 attached");
+    std::string err;
+    if (!df2_->draft_block_only(lane, (int64_t) s, anchor, tokens, probs, err))
+        throw std::runtime_error("dflash2 chain2: " + err);
 }
 
 void Engine::df2_draft(std::vector<Df2Req>& reqs) {
@@ -2294,6 +2363,15 @@ void Engine::df2_draft(std::vector<Df2Req>& reqs) {
         if (r.used < 1 || r.row0 < 0 || r.row0 + r.used > MAXT) throw std::runtime_error("df2_draft: rows outside the window");
         if (r.lane < 0 || r.lane >= B.lanes()) throw std::runtime_error("df2_draft: no drafter for this lane");
         df2_catch_up(r.lane, r.pos0);
+        if (B.sparse_kv_enabled()) {
+            const CardBuf& b0 = *cb_[0];
+            if (l39_qsa_valid_ && b0.l39_qsa_cells != nullptr && b0.l39_qsa_ncells != nullptr) {
+                B.set_qsa_sel(r.lane, b0.l39_qsa_cells + (size_t) l39_last_row_ * qsa_maxsel(),
+                              b0.l39_qsa_ncells + l39_last_row_, qsa_maxsel(), NCARD, 0, 4);
+            } else {
+                B.set_qsa_sel(r.lane, nullptr, nullptr, 0, 1, 0, 4);
+            }
+        }
         const float* src = df2_tapw_ + (size_t) r.row0 * rowf;
         int n = r.used;
         long p0 = r.pos0;
@@ -2338,7 +2416,9 @@ void Engine::df2_forget(int) {}
 Engine::Df2Info Engine::df2_info(int) const { return {}; }
 void Engine::df2_catch_up(int, int) {}
 void Engine::df2_draft(std::vector<Df2Req>&) { throw std::runtime_error("this engine was built without DFlash2"); }
+void Engine::df2_chain2(int, long, int, int*, float*) { throw std::runtime_error("this engine was built without DFlash2"); }
 void Engine::df2_defer(const Df2Req&) {}
+void Engine::df2_flush_long_landmarks(int) {}
 #endif
 
 }  // namespace fnx

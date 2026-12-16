@@ -1002,6 +1002,72 @@ __global__ void __launch_bounds__(HD) k_attn_combine(const float* qg, const floa
 #if FNX_HIP && FNX_NCARD == 2 && !FNX_27B
 #include "attn_heads_packed.cuh"
 #endif
+
+__global__ void __launch_bounds__(256) k_mtp_qsa_sparse_cells(
+    const int* __restrict__ l39_cells, const int* __restrict__ l39_ncells,
+    const int* __restrict__ src_row_ptr, const int* __restrict__ ctl,
+    int T, int max_sparse_total, int local_win_total,
+    int* __restrict__ out_cells, int* __restrict__ out_ncells,
+    int card, int n_parts) {
+    const int t = blockIdx.y;
+    const int part_idx = blockIdx.z;
+    const int tid = threadIdx.x;
+    const int part_card = (n_parts == 2) ? part_idx : card;
+    const int p = ctl[0] + t;
+    const int owned = kv_owned(p, part_card);
+    const int src_row = *src_row_ptr;
+    const int src_n = l39_ncells[part_idx * MAXT + src_row];
+    int* dst_ncells = out_ncells + part_idx * T + t;
+    if (src_n < 0) {
+        if (tid == 0) *dst_ncells = -1;
+        return;
+    }
+    const int max_sp = max(1, (max_sparse_total + NCARD - 1) / NCARD);
+    const int loc_win = max(1, (local_win_total + NCARD - 1) / NCARD);
+    if (owned <= max_sp + loc_win) {
+        if (tid == 0) *dst_ncells = -1;
+        return;
+    }
+    const int local_lo = owned - loc_win;
+    const int* src_row_cells = l39_cells + ((size_t) part_idx * MAXT + src_row) * QSA_MAXSEL;
+    int* dst_row_cells = out_cells + ((size_t) part_idx * T + t) * QSA_MAXSEL;
+    const int cap_c = min(src_n, QSA_MAXSEL);
+    __shared__ int cand[QSA_MAXSEL];
+    __shared__ int s_n_sp;
+    for (int i = tid; i < cap_c; i += 256) cand[i] = src_row_cells[i];
+    __syncthreads();
+    if (tid == 0) {
+        int cnt = 0;
+        const int sink_end = min(16, local_lo);
+        for (int c = 0; c < sink_end && cnt < max_sp; ++c) dst_row_cells[cnt++] = c;
+        int n_u = 0;
+        int prev = sink_end - 1;
+        for (int i = 0; i < cap_c; ++i) {
+            const int c = cand[i];
+            if (c < sink_end || c >= local_lo) continue;
+            if (c != prev) { cand[n_u++] = c; prev = c; }
+        }
+        const int rem = max_sp - cnt;
+        if (n_u <= rem) {
+            for (int k = 0; k < n_u; ++k) dst_row_cells[cnt++] = cand[k];
+        } else if (rem > 0) {
+            const int n_tail = rem / 2;
+            const int n_head = rem - n_tail;
+            const int head_avail = n_u - n_tail;
+            for (int k = 0; k < n_head; ++k) {
+                const int idx = (int) (((long long) k * head_avail) / n_head);
+                dst_row_cells[cnt++] = cand[idx];
+            }
+            for (int k = head_avail; k < n_u && cnt < max_sp; ++k) dst_row_cells[cnt++] = cand[k];
+        }
+        s_n_sp = cnt;
+    }
+    __syncthreads();
+    const int n_sp = s_n_sp;
+    for (int j = tid; j < loc_win; j += 256) dst_row_cells[n_sp + j] = local_lo + j;
+    __syncthreads();
+    if (tid == 0) *dst_ncells = n_sp + loc_win;
+}
 #endif
 #if FNX_KPART == 0 || FNX_KPART == 99
 #include "topk.cuh"
@@ -2392,6 +2458,19 @@ void qsa(const uint16_t* wq, const uint16_t* wk, const float* x, float* y, const
     qsa_select_positions(scores, cells, n_cells, max_pools, pos0, {}, T, T, card, s);
     ck_launch("qsa");
 }
+#endif
+#if FNX_KPART == 5 || FNX_KPART == 99
+void mtp_qsa_sparse_cells(const int* l39_cells, const int* l39_ncells, const int* src_row_ptr, const int* ctl,
+                          int T, int max_sparse_total, int local_win_total,
+                          int* out_cells, int* out_ncells, int card, void* st) {
+    const int n_parts = attn_position_partitions();
+    k_mtp_qsa_sparse_cells<<<dim3(1u, (unsigned) T, (unsigned) n_parts), 256, 0, (cudaStream_t) st>>>(
+        l39_cells, l39_ncells, src_row_ptr, ctl, T, max_sparse_total, local_win_total,
+        out_cells, out_ncells, card, n_parts);
+    ck_launch("mtp_qsa_sparse_cells");
+}
+#endif
+#if FNX_KPART == 5
 
 size_t attn_scratch_floats(int) { return (size_t) ATT_ROWS * NQH * ATT_SPLITS * (HD + 2) + (size_t) ATT_ROWS * NQH * (HD + 2); }
 size_t att_ring_words() { return (size_t) 2 * (NCARD - 1) * ATT_ROWS * ATT_OWN * (HD + 2); }

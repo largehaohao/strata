@@ -116,6 +116,10 @@ public:
     std::shared_ptr<Engine::SeqState> unload();
     void reload(const Engine::SeqState& s);
     bool speculate = true;   // false: one row a window, no drafts (the reference the speculative sampler must match)
+    void set_spec_long_ctx(int n, int long_k = 1) {
+        spec_long_ctx_ = std::max(0, n);
+        spec_long_k_ = std::max(1, long_k);
+    }
     // up to max_new tokens after the prompt; emit(token) for each, in order (the stopping token included); stop: checked
     // between windows. The engine keeps every emitted token but the last
     Finish generate(int max_new, const Sampling& s, const std::function<void(int)>& emit, const std::atomic<bool>* stop,
@@ -124,6 +128,8 @@ public:
 private:
     Engine& e_;
     int K_, LK_;
+    int spec_long_ctx_ = 0;
+    int spec_long_k_ = 1;
     std::vector<int> eos_;
     int turn_;
     int lane_;   // the engine lane this conversation runs on (made current at each call)

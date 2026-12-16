@@ -239,6 +239,10 @@ void qsa_select_lanes(const float* q, const uint16_t* pooled, const KvPages& g, 
 void qsa(const uint16_t* wq, const uint16_t* wk, const float* x, float* y, const float* qn, const float* kn, uint16_t* ring,
          uint16_t* pooled, const KvPages& g, float* q, float* scores, int* cells, int* n_cells, int max_pools, const int* pos0, int T, float eps,
          Rope base, int card, void* st, bool select = true);
+// Reuse main-model Layer-(NL-1) QSA selected cells for MTP attention (FNX_MTP_QSA_SPARSE=1).
+void mtp_qsa_sparse_cells(const int* l39_cells, const int* l39_ncells, const int* src_row_ptr, const int* ctl,
+                          int T, int max_sparse_total, int local_win_total,
+                          int* out_cells, int* out_ncells, int card, void* st);
 // the merge of the cards' attention partials: this card's receive slots ([2 sets][NCARD - 1 steps][ATT_ROWS][ATT_OWN heads][HD + 2] fp32
 // words) and the next card's
 struct AttRing {

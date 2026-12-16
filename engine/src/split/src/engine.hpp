@@ -143,6 +143,8 @@ public:
     };
     // one round for each lane in turn (launched together, finished together). Throws on a failure of the drafter
     void df2_draft(std::vector<Df2Req>& reqs);
+    // Opt-in zero-rollback 2nd-block draft (FNX_DF2_CHAIN2=1): runs block-only pass at anchor position s without modifying KV ring.
+    void df2_chain2(int lane, long s, int anchor, int* tokens, float* probs);
     // the kept rows' taps (as df2_draft takes them) put by without a drafter round: they wait in the lane's host ring and the next round replays them
     void df2_defer(const Df2Req& r);
     double last_df2_ms = 0.0;   // the wall time of the last df2_draft
@@ -162,6 +164,7 @@ public:
     bool precap() const;   // FNX_PRECAP=1: layouts kept (see batch_graph_ready); warm_graphs() captures the uniform ones at the start
     double warm_capture_ms = 0.0;   // warm_graphs()'s mean capture of a batched window (host ms), 0 before it ran
     std::vector<long> free_vram_mib() const;   // per card
+    int card_device(int c = 0) const;          // device id of card c
     // with FNX_ROUTE_COUNT=1: how often each expert was picked, [decode | prompt][NL][NEXP] (empty when off)
     std::vector<unsigned> route_counts() const;
     // FNX_PREFETCH_PROBE: distinct experts picked, guessed by the layer before's router, both, and layer-windows
@@ -345,6 +348,7 @@ private:
         unsigned* mtp_tk_err;
         void* commit_jobs;     // per card: commit()'s CopyJobs
         void* rows_commit_jobs;   // per card: commit_rows()'s, room for MAXT lanes
+        int* l39_src_row;
     } h_{};
     struct TopHost {             // top_tokens()'s page-locked copies
         VerifyPenaltyInput* penalties = nullptr;
@@ -411,18 +415,30 @@ private:
     struct Df2Lane {
         float* ring = nullptr;       // pinned host (mapped): [kRing][kTaps][N], position % kRing
         long lo = 0, hi = 0;         // the positions the ring holds (a contiguous run)
+        float* long_buf = nullptr;   // pinned host (sparse KV only): strided landmark taps [kRing][kTaps][N]
+        int long_stride = 1;
+        long long_hi = 0;            // next landmark index expected (pos = idx * long_stride)
+        long long_sent = 0;          // first landmark index not yet flushed to drafter long pool
     };
     std::vector<Df2Lane> df2_lane_;
     int df2_seg_end_ = 0;            // the position one past the current prefill() call's last row
     void df2_tap_window(int l, int T);
     void df2_tap_block(int l, int T);
     void df2_prompt_tap_rows(int slot, int pos_first, int row, int n, CardBuf& b, const float* mixed);
+    void df2_prompt_tap_rows_buf(int slot, int pos_first, int row, int n, CardBuf& b, const float* mixed,
+                                 float* dst, int dst_pos);
+    void df2_flush_long_landmarks(int lane);
     void df2_catch_up(int lane, int pos0);
     void df2_forget(int lane);       // the lane's sequence changed: drafter ring and host ring empty
     void df2_prompt_tap(int slot, int pos_first, int row, int n, CardBuf& b, const float* R, const float* bo, const float* inj);
+    void df2_prompt_tap_buf(int slot, int pos_first, int row, int n, CardBuf& b, const float* R, const float* bo, const float* inj,
+                            float* dst, int dst_pos);
     int mtp_head_mode_ = 0;  // per-call draft head, including opt-in sampled proposals
+    bool l39_qsa_valid_ = false;
+    int l39_last_row_ = 0;
     bool mtp_lanes_compact_head(int T, int nl) const;
-    void mtp_enqueue(int T, bool head, bool candidates, bool skip_pen = false, bool graph_topk = false, bool greedy_pkt = false);
+    void mtp_enqueue(int T, bool head, bool candidates, bool skip_pen = false, bool graph_topk = false, bool greedy_pkt = false,
+                     bool reuse_l39_qsa = false);
     void mtp_enqueue_lanes(const std::vector<DraftReq>& reqs, int T);
     const Mtp* mtp_ = nullptr;
     std::vector<Pf*> pf_;
@@ -465,7 +481,8 @@ private:
     void dense(const DW& W, const void* y, float* out, CardBuf& b, int T);
     void attention(int T, CardBuf& b, const CardW& w, const LayerW& L, uint16_t* kc, uint16_t* vc, const int* ctl,
                    uint16_t* qsa_ring, uint16_t* qsa_pooled, int call, bool cache_only = false, bool prof = false,
-                   bool fuse_ring = false, int ring_call = -1, const KvPages* pg_override = nullptr);
+                   bool fuse_ring = false, int ring_call = -1, const KvPages* pg_override = nullptr,
+                   bool reuse_l39_qsa = false);
     void ffn_half(int T, int call, CardBuf& b, const CardW& w, const LayerW& L, float* R, const int* ctl, int lyr, bool prof = false);
 #if FNX_27B
     // the 27B's window (s27_engine.cu): the layers and head over T rows, one sequence's or a batched window's (lanes),

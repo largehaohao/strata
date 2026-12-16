@@ -65,6 +65,12 @@ public:
         return launch(lane, n_new, pos0, anchor, err, SampleSpec{});
     }
     bool finish(int lane, int32_t* drafts, float* probs, std::string& err, int32_t* cand_toks = nullptr, float* cand_scores = nullptr);   // kDrafts of each
+    bool draft_block_only(int lane, int64_t s, int anchor, int32_t* drafts, float* probs, std::string& err);
+    bool sparse_kv_enabled() const;
+    void reset_long_pool(int lane, int prompt_stride = 1);
+    bool context_long(int lane, const float* taps_dev, int64_t n, int64_t pos0, int stride, std::string& err);
+    void set_qsa_sel(int lane, const int32_t* sel_row_dev, const int32_t* sel_count_dev, int sel_cap,
+                     int cell_ncard = 1, int cell_card = 0, int cell_pool = 4);
     void reset(int lane);                      // the lane's ring is empty (a new sequence)
     int64_t ring_hi(int lane) const;           // one past the highest position its ring holds in this epoch
     void set_max_drafts(int n);

@@ -1767,6 +1767,14 @@ void Engine::prefill(const std::vector<int>& tokens, int after) {
                 own_pinned(L.ring);
             }
             df2_seg_end_ = h0 + (int) nt;
+            if (df2_->sparse_kv_enabled() && df2_seg_end_ > df2::kRing) {
+                if (!L.long_buf) {
+                    ckc(cudaHostAlloc((void**) &L.long_buf, (size_t) df2::kRing * df2::kTaps * df2::kNEmbd * sizeof(float), cudaHostAllocPortable | cudaHostAllocMapped), "df2 long tap ring");
+                    own_pinned(L.long_buf);
+                }
+                const int need_s = std::max(1, (df2_seg_end_ - df2::kRing + 16383) / 16384);
+                if (L.long_hi == 0) L.long_stride = need_s;
+            }
         }
 #endif
         const bool lone_tail = pf_[0]->hcs;
@@ -1898,6 +1906,11 @@ void Engine::df2_prompt_tap(int slot, int pos_first, int row, int n, CardBuf& b,
         done += k;
     }
 }
+void Engine::df2_prompt_tap_buf(int slot, int pos_first, int row, int n, CardBuf& b, const float* R, const float* bo, const float* inj,
+                                float* dst, int dst_pos) {
+    constexpr int64_t rowf = (int64_t) df2::kTaps * df2::kNEmbd;
+    df2::Bridge::tap(R + (size_t) row * D, bo + (size_t) row * N, inj + (size_t) row * HC, n, slot, dst + (size_t) dst_pos * rowf, rowf, b.st);
+}
 void Engine::df2_prompt_tap_rows(int slot, int pos_first, int row, int n, CardBuf& b, const float* mixed) {
     Df2Lane& L = df2_lane_[(size_t) cur_];
     constexpr int64_t rowf = (int64_t) df2::kTaps * df2::kNEmbd;
@@ -1907,9 +1920,16 @@ void Engine::df2_prompt_tap_rows(int slot, int pos_first, int row, int n, CardBu
         done += k;
     }
 }
+void Engine::df2_prompt_tap_rows_buf(int slot, int pos_first, int row, int n, CardBuf& b, const float* mixed, float* dst, int dst_pos) {
+    (void) pos_first;
+    constexpr int64_t rowf = (int64_t) df2::kTaps * df2::kNEmbd;
+    df2::Bridge::tap_rows(mixed + (size_t) row * df2::kNEmbd, n, slot, dst + (size_t) dst_pos * rowf, rowf, b.st);
+}
 #else
 void Engine::df2_prompt_tap(int, int, int, int, CardBuf&, const float*, const float*, const float*) {}
+void Engine::df2_prompt_tap_buf(int, int, int, int, CardBuf&, const float*, const float*, const float*, float*, int) {}
 void Engine::df2_prompt_tap_rows(int, int, int, int, CardBuf&, const float*) {}
+void Engine::df2_prompt_tap_rows_buf(int, int, int, int, CardBuf&, const float*, float*, int) {}
 #endif
 
 void Engine::prefill_pass(const std::vector<PfChunk>& chunks, bool staging, bool& pass_in_flight, const std::function<void()>& between) {
@@ -2194,22 +2214,41 @@ void Engine::prefill_pass(const std::vector<PfChunk>& chunks, bool staging, bool
         if (df2_ && !df2_tap_block_ && l > 0 && df2_slot_[(size_t) l - 1] >= 0) {
             const int prev_l = l - 1;
             const int slot = df2_slot_[(size_t) prev_l];
+            const bool sparse_on = df2_->sparse_kv_enabled() && df2_seg_end_ > df2::kRing && df2_lane_[(size_t) cur_].long_buf != nullptr;
+            Df2Lane& L_df2 = df2_lane_[(size_t) cur_];
             for (int j2 = 0; j2 < nk; ++j2) {
                 use(j2);
                 const int lo = std::max(0, df2_seg_end_ - df2::kRing - pos0[(size_t) j2]);
-                if (lo >= C) continue;
+                if (lo >= C && !sparse_on) continue;
                 const bool own_rows = hs && prev_l >= PLE_LAYER;
                 each([&](int c, CardBuf& b, const CardW&, Pf& p) {
-                    int a = lo, z = C;
+                    int ra = 0, rz = C;
                     if (own_rows) {
                         const int own = (c + 1) % NCARD, r0 = hs_full ? 0 : own * C / NCARD, nr = hs_full ? C : (own + 1) * C / NCARD - r0;
-                        a = std::max(a, r0), z = std::min(z, r0 + nr);
+                        ra = std::max(ra, r0), rz = std::min(rz, r0 + nr);
                     } else if (c != 0) {
-                        return;   // every card holds all the sums: the first taps
+                        return;
                     }
-                    if (a >= z) return;
-                    if (p.overlap) ckc(cudaStreamWaitEvent(b.st, p.ev_rf[j2], 0), "ffn sum");
-                    df2_prompt_tap(slot, pos0[(size_t) j2] + a, a, z - a, b, p.R, p.bo_f, p.inj_f);
+                    if (ra >= rz) return;
+                    bool waited = false;
+                    if (sparse_on) {
+                        const int cut = std::min(rz, std::max(ra, df2_seg_end_ - df2::kRing - pos0[(size_t) j2]));
+                        const int stride = std::max(1, L_df2.long_stride);
+                        for (int r = ra; r < cut; ++r) {
+                            const int abs_p = pos0[(size_t) j2] + r;
+                            if (abs_p % stride == 0) {
+                                if (!waited && p.overlap) { ckc(cudaStreamWaitEvent(b.st, p.ev_rf[j2], 0), "ffn sum"); waited = true; }
+                                const long idx = (long) abs_p / stride;
+                                df2_prompt_tap_buf(slot, abs_p, r, 1, b, p.R, p.bo_f, p.inj_f, L_df2.long_buf, (int) (idx % df2::kRing));
+                                if (idx >= L_df2.long_hi) L_df2.long_hi = idx + 1;
+                            }
+                        }
+                    }
+                    const int a = std::max(ra, lo), z = rz;
+                    if (a < z) {
+                        if (!waited && p.overlap) ckc(cudaStreamWaitEvent(b.st, p.ev_rf[j2], 0), "ffn sum");
+                        df2_prompt_tap(slot, pos0[(size_t) j2] + a, a, z - a, b, p.R, p.bo_f, p.inj_f);
+                    }
                 });
             }
         }
@@ -2246,6 +2285,19 @@ void Engine::prefill_pass(const std::vector<PfChunk>& chunks, bool staging, bool
                                p.inj_a, C, s);
 #if FNX_DF2
                 if (df2_ && df2_tap_block_ && c == 0 && df2_slot_[(size_t) l] >= 0) {
+                    Df2Lane& L_df2 = df2_lane_[(size_t) cur_];
+                    if (df2_->sparse_kv_enabled() && df2_seg_end_ > df2::kRing && L_df2.long_buf != nullptr) {
+                        const int cut = std::min(C, std::max(0, df2_seg_end_ - df2::kRing - pos0[(size_t) j]));
+                        const int stride = std::max(1, L_df2.long_stride);
+                        for (int r = 0; r < cut; ++r) {
+                            const int abs_p = pos0[(size_t) j] + r;
+                            if (abs_p % stride == 0) {
+                                const long idx = (long) abs_p / stride;
+                                df2_prompt_tap_rows_buf(df2_slot_[(size_t) l], abs_p, r, 1, b, p.mixed, L_df2.long_buf, (int) (idx % df2::kRing));
+                                if (idx >= L_df2.long_hi) L_df2.long_hi = idx + 1;
+                            }
+                        }
+                    }
                     const int lo = std::max(0, df2_seg_end_ - df2::kRing - pos0[(size_t) j]);
                     if (lo < C) df2_prompt_tap_rows(df2_slot_[(size_t) l], pos0[(size_t) j] + lo, lo, C - lo, b, p.mixed);
                 }
@@ -2531,6 +2583,7 @@ void Engine::prefill_pass(const std::vector<PfChunk>& chunks, bool staging, bool
             if (L.hi == a && L.hi > L.lo) L.hi = e, L.lo = std::max<long>(L.lo, e - df2::kRing);
             else L.lo = a, L.hi = e;
         }
+        df2_flush_long_landmarks(cur_);
     }
 #endif
     if (embed_error) std::rethrow_exception(embed_error);

@@ -70,6 +70,7 @@ struct CardBuf {
     uint16_t *mtp_qsa_ring = nullptr, *mtp_qsa_pooled = nullptr;
     float *qsa_y, *qsa_q, *qsa_scores;
     int *qsa_cells, *qsa_ncells;
+    int *l39_qsa_cells = nullptr, *l39_qsa_ncells = nullptr, *l39_src_row = nullptr;
     float* ple_hist;
     // what commit() cuts a window back to: the state after each row, each kept count's histories
     std::vector<float*> snap, hsnap;

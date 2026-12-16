@@ -179,6 +179,39 @@ int main() {
             }
             checks += 5;
         }
+        // LookupV3 SAM mode (FNX_LOOKUP_SAM=1 -> 128K Incremental Suffix Automaton)
+        {
+            std::vector<int> sctx = {100, 101, 102, 10, 11, 12, 200, 201, 202, 203};
+            for (int r = 0; r < 12; ++r) {
+                sctx.insert(sctx.end(), {300 + r, 10, 11, 12, 900 + r, 901, 902});
+            }
+            sctx.insert(sctx.end(), {100, 101, 102, 10, 11, 12});
+            fnx::LookupV3 sam(4096, 0, -1, {}, true);
+            require(sam.sam_mode(), "LookupV3 sam_mode should be true");
+            sam.sync_prompt(sctx, image_token);
+            require(sam.propose(4, -1, image_token) == std::vector<int>({200, 201, 202, 203}), "LookupV3 SAM root failed");
+            require(sam.propose(5, 200, image_token) == std::vector<int>({200, 201, 202, 203, 300}), "LookupV3 SAM d1 failed");
+            require(sam.propose_after_chain({200, 201}, 3, image_token) == std::vector<int>({202, 203, 300}),
+                    "LookupV3 SAM propose_after_chain failed");
+            require(sam.propose(2, 200, image_token).empty(), "LookupV3 SAM lk<3 with d1 must return empty");
+
+            // >8K prompt test for 128K incremental SAM
+            std::vector<int> long_ctx(9000);
+            for (size_t i = 0; i < long_ctx.size(); ++i) long_ctx[i] = (int) (i % 17);
+            long_ctx[100] = 7001; long_ctx[101] = 7002; long_ctx[102] = 7003; long_ctx[103] = 7004;
+            long_ctx[104] = 8001; long_ctx[105] = 8002; long_ctx[106] = 8003; long_ctx[107] = 8004;
+            long_ctx.insert(long_ctx.end(), {7001, 7002, 7003, 7004});
+            fnx::LookupV3 long_sam(16384, 0, -1, {}, true);
+            long_sam.sync_prompt(long_ctx, image_token);
+            require(long_sam.propose(4, -1, image_token) == std::vector<int>({8001, 8002, 8003, 8004}),
+                    "LookupV3 SAM >8K match failed");
+            // Parity check: default sam_mode=false unchanged
+            fnx::LookupV3 def_v3(4096);
+            require(!def_v3.sam_mode(), "default LookupV3 sam_mode must be false");
+            def_v3.sync_prompt(sctx, image_token);
+            require(def_v3.propose(4, -1, image_token) == std::vector<int>({200, 201, 202, 203}), "LookupV3 default parity failed");
+            checks += 7;
+        }
         std::cout << "PASS " << checks << " lookup compatibility/proposal checks\n";
         return 0;
     } catch (const std::exception& error) {

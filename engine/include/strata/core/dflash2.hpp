@@ -40,6 +40,7 @@ public:
     static constexpr int kDrafts = kRows - 1;
     static constexpr int kRing2048 = 2048;    ///< positions the deferred-rows buffer holds
     static constexpr int kRing = 2064;        ///< K/V slots per layer: the 2048 window + slack for rows written ahead of a rejection
+    static constexpr int kMaxLayers = 8;      ///< maximum supported drafter transformer layers
 
     Dflash2Drafter() = default;
     ~Dflash2Drafter();
@@ -136,6 +137,24 @@ public:
     /// then the block for `anchor` (the last committed token, at pos0 + n_new).  `drafts` / `probs` get kDrafts entries (the
     /// selector's pick and its probability).  The taps pointer must be the same device buffer on every call (graphs are captured on it).
     bool draft(const float* taps_dev, int n_new, int64_t pos0, int32_t anchor, int32_t* drafts, float* probs, std::string& err);
+    /// Block-only 2nd-block chained draft at anchor position `s` using existing KV ring (0 KV mutation, 0 rollback).
+    bool draft_block_only(int64_t s, int32_t anchor, int32_t* drafts, float* probs, std::string& err);
+    /// Overlap 2nd-block chained draft seeding `n_prefix` tokens (`1..5`) at `s_start..s_start+n_prefix-1` + MASK in remainder.
+    bool draft_block_overlap(int64_t s_start, const int32_t* prefix_toks, int n_prefix,
+                             int32_t* drafts, float* probs, int& n_out, std::string& err);
+    /// Opt-in 128K QSA-sparse SelfExtend KV pool (`STRATA_DF2_SPARSE_KV=1` / `FNX_DF2_SPARSE_KV=1`).
+    bool sparse_kv_enabled() const { return sparse_kv_on_; }
+    void reset_long_pool(int prompt_stride = 1);
+    bool context_long(const float* taps_dev, int64_t n, int64_t pos0, int stride, std::string& err);
+    void set_qsa_sel(const int32_t* sel_row_dev, const int32_t* sel_count_dev, int sel_cap,
+                     int cell_ncard = 1, int cell_card = 0, int cell_pool = 4) {
+        qsa_sel_row_ = sel_row_dev;
+        qsa_sel_count_ = sel_count_dev;
+        qsa_sel_cap_ = sel_cap;
+        qsa_cell_ncard_ = cell_ncard;
+        qsa_cell_card_ = cell_card;
+        qsa_cell_pool_ = cell_pool > 0 ? cell_pool : 4;
+    }
 
     struct SampleParams {
         bool enabled = false;
@@ -206,6 +225,8 @@ private:
     uint64_t vram_ = 0;
     bool q4_ = false;   // the pack's matrices are Q4_0 (tools/dflash2_pack.py --q4_0)
     int N_ = 2560, L_ = 5, NH_ = 32, NKV_ = 8, HD_ = 128, I_ = 7680, window_ = 2048, group_ = 16, rank_ = 256, mask_token_ = 0;
+    int conv_stride() const { return 4 * (N_ / group_); }
+    bool causal_ = false;
     float theta_ = 10000.0f, eps_ = 1e-6f;
     std::vector<int> taps_;
     std::string pack_tap_, pack_source_;
@@ -259,8 +280,8 @@ private:
         std::vector<std::shared_ptr<LogChunk>> chunks;    ///< the activation rows by position / 256 (copy on write: a stashed copy shares them)
         bool logged(int64_t pos) const;
         uint64_t bytes() const;
-        void truncate(int64_t keep);                      ///< forget the rows of positions >= keep
-        LogChunk& writable(size_t chunk);                 ///< the chunk, allocated or un-shared first
+        void truncate(int64_t keep, int n_embd = 2560);    ///< forget the rows of positions >= keep
+        LogChunk& writable(size_t chunk, int n_embd = 2560); ///< the chunk, allocated or un-shared first
     };
     Lineage cur_;                                         ///< the lineage the ring belongs to
     std::deque<Lineage> stash_;                           ///< parked lineages, newest last
@@ -297,6 +318,28 @@ private:
     CtxBatch* ctx_batch_ = nullptr;
     bool ensure_ctx_batch(std::string& err);
     void free_ctx_batch();
+    // Opt-in 128K QSA-sparse SelfExtend KV pool
+    static constexpr int kPosMapCap = 135168;
+    bool sparse_kv_on_ = false;
+    int long_cap_ = 0;
+    int long_cursor_ = 0;
+    int long_stride_ = 1;
+    int local_keep_ = 1912;
+    int max_long_keys_ = 128;
+    uint16_t* kpool_[kMaxLayers] = {};
+    uint16_t* vpool_[kMaxLayers] = {};
+    float* ksparse_all_ = nullptr;
+    float* vsparse_all_ = nullptr;
+    int32_t* pos_to_slot_ = nullptr;
+    int32_t* d_sparse_slots_ = nullptr;
+    int32_t* d_nlong_ = nullptr;
+    int32_t* d_long_slots_tmp_ = nullptr;
+    const int32_t* qsa_sel_row_ = nullptr;
+    const int32_t* qsa_sel_count_ = nullptr;
+    int qsa_sel_cap_ = 0;
+    int qsa_cell_ncard_ = 1;
+    int qsa_cell_card_ = 0;
+    int qsa_cell_pool_ = 4;
 };
 
 }  // namespace strata::core
