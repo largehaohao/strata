@@ -158,6 +158,10 @@ void Bridge::tap_rows(const float* mixed, int rows, int slot, float* out, int64_
     strata::kernels::df2_tap_rows(mixed, out + (size_t) slot * kNEmbd, out_stride, kNEmbd, 1, rows, stream);
 }
 
+void Bridge::tap_rows_strided(const float* mixed, int rows, int stride, int slot, float* out, int64_t out_stride, void* stream) {
+    strata::kernels::df2_tap_rows_strided(mixed, out + (size_t) slot * kNEmbd, out_stride, kNEmbd, 1, rows, stride, stream);
+}
+
 float* Bridge::landing(int lane) const { return p_->d[(size_t) lane]->landing(); }
 void* Bridge::stream(int lane) const { return p_->d[(size_t) lane]->stream(); }
 
@@ -200,6 +204,50 @@ bool Bridge::draft_block_only(int lane, int64_t s, int anchor, int32_t* drafts, 
         return false;
     }
     return d.draft_block_only(s, anchor, drafts, probs, err);
+}
+
+namespace {
+void copy_tree16(const strata::spec::TreePlan16& src, Bridge::Tree16Result& dst) {
+    dst.n_nodes = std::min(src.T, 16);
+    for (int i = 0; i < dst.n_nodes; ++i) {
+        dst.tok[i] = src.tok[i];
+        dst.parent[i] = src.parent[i];
+        dst.depth[i] = src.depth[i];
+        dst.anc_mask[i] = src.anc_mask[i];
+        dst.reach[i] = src.reach[i];
+        dst.draft_p[i] = src.draft_p[i];
+    }
+}
+}  // namespace
+
+void Bridge::set_tree16_mode(bool on, bool tail_sink) {
+    for (auto& d : p_->d) d->set_tree16_mode(on, tail_sink);
+}
+bool Bridge::last_tree16(int lane, Tree16Result& out) const {
+    if (lane < 0 || (size_t) lane >= p_->d.size()) return false;
+    strata::spec::TreePlan16 plan;
+    p_->d[(size_t) lane]->last_tree16(plan);
+    copy_tree16(plan, out);
+    return out.n_nodes > 0;
+}
+bool Bridge::has_eagle_proj() const {
+    return !p_->d.empty() && p_->d[0]->has_eagle_proj();
+}
+bool Bridge::draft_block_eagle(int lane, int64_t s_start, const int32_t* prefix_toks, int src_row0, int n_prefix,
+                               int n_draft_kv, int32_t* drafts, float* probs, int& n_out, std::string& err) {
+    return p_->d[(size_t) lane]->draft_block_eagle(s_start, prefix_toks, src_row0, n_prefix, n_draft_kv, drafts, probs, n_out, err);
+}
+bool Bridge::draft_block_2branch(int lane, int64_t s0, const int32_t* pfx0, int64_t s1, const int32_t* pfx1, int n_prefix,
+                                 Tree16Result& out0, Tree16Result& out1, std::string& err,
+                                 bool refresh_sparse_kv, bool use_eagle, int src_row0, int n_draft_kv) {
+    strata::spec::TreePlan16 p0, p1;
+    if (!p_->d[(size_t) lane]->draft_block_2branch(s0, pfx0, s1, pfx1, n_prefix, p0, p1, err,
+                                                   refresh_sparse_kv, use_eagle, src_row0, n_draft_kv)) {
+        return false;
+    }
+    copy_tree16(p0, out0);
+    copy_tree16(p1, out1);
+    return true;
 }
 bool Bridge::sparse_kv_enabled() const {
     return !p_->d.empty() && p_->d[0]->sparse_kv_enabled();

@@ -194,4 +194,61 @@ inline std::vector<int> choose_rows(const std::vector<RowOffer>& lanes, int max_
     return !best_held || is_held(x) ? x : best;
 }
 
+// Per-decoder cursor for opt-in round-robin fairness (FNX_BATCH_FAIR=1).
+struct FairPlanState {
+    size_t cursor = 0;
+};
+
+// Fair draft allocation within max_rows (MAXT=16, zero C4-C64 expansion): starts from choose_rows()
+// and ensures offering lanes (avail > 0) are not starved at 0 drafts while other lanes take >= 2.
+// Under tight row budgets (spare < n_offering), prioritizes a rotating window starting at state.cursor % n.
+inline std::vector<int> plan_fair_rows(const std::vector<RowOffer>& lanes, int max_rows, double base_ms,
+                                       const RowCost& c, const std::vector<std::vector<int>>& held,
+                                       double capture_ms, FairPlanState& state) {
+    std::vector<int> d = choose_rows(lanes, max_rows, base_ms, c, held, capture_ms);
+    const size_t n = lanes.size();
+    const int spare = max_rows - (int) n;
+    if (n <= 1 || spare <= 0) return d;
+
+    const size_t start = state.cursor % n;
+    std::vector<size_t> offering;
+    offering.reserve(n);
+    for (size_t off = 0; off < n; ++off) {
+        const size_t idx = (start + off) % n;
+        if (lanes[idx].avail > 0) offering.push_back(idx);
+    }
+    if (offering.size() <= 1) return d;
+
+    const size_t want_min = std::min<size_t>((size_t) spare, offering.size());
+    std::vector<bool> guaranteed(n, false);
+    for (size_t k = 0; k < want_min; ++k) guaranteed[offering[k]] = true;
+
+    int total_d = 0;
+    for (int v : d) total_d += v;
+
+    // Grant 1 draft to every guaranteed offering lane currently at 0, trimming from >1 donors first.
+    for (size_t idx : offering) {
+        if (!guaranteed[idx] || d[idx] > 0) continue;
+        if (total_d >= spare) {
+            size_t donor = n;
+            int donor_d = 0;
+            for (size_t r = n; r > 0; --r) {
+                const size_t cand = (start + r - 1) % n;
+                const int floor_v = guaranteed[cand] ? 1 : 0;
+                if (d[cand] > floor_v && d[cand] > donor_d) {
+                    donor_d = d[cand];
+                    donor = cand;
+                }
+            }
+            if (donor >= n) break;
+            --d[donor];
+            --total_d;
+        }
+        ++d[idx];
+        ++total_d;
+    }
+    state.cursor = (start + 1) % n;
+    return d;
+}
+
 }  // namespace fnx

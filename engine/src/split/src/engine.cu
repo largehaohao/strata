@@ -31,6 +31,9 @@
 #include <thread>
 #include "moe_stage.cuh"
 #include "static_decode_cache.cuh"
+#if !FNX_HIP
+#include "cuda_sm86_opt.hpp"
+#endif
 #if FNX_HIP
 #include "hip/peer.h"
 #include "hip/rccl.h"
@@ -102,6 +105,9 @@ bool df2_sparse_kv_enabled() {
 
 
 Engine::Engine(Model& m, int max_ctx, int lanes) : m_(m), max_ctx_(max_ctx) {
+#if !FNX_HIP
+    (void) sm86_apply_lazy_module_loading();
+#endif
     struct Construction {
         std::vector<CardBuf*>& cards;
         size_t mark;
@@ -312,6 +318,9 @@ Engine::Engine(Model& m, int max_ctx, int lanes) : m_(m), max_ctx_(max_ctx) {
         cb_.push_back(b);
         b->dev = w.dev;
         ck(cudaSetDevice(w.dev), "cudaSetDevice");
+#if !FNX_HIP
+        (void) sm86_sync_cublas_warmup(w.dev);
+#endif
         // Streams are also used by the probed peer-push exchange when enabled.
         ck(cudaStreamCreateWithFlags(&b->st, cudaStreamNonBlocking), "stream");
         own_stream(b->st);
@@ -409,6 +418,10 @@ Engine::Engine(Model& m, int max_ctx, int lanes) : m_(m), max_ctx_(max_ctx) {
         b->best_v = dalloc<float>(MAXT);
         b->best_i = dalloc<int>(MAXT);
         b->am_keys = dalloc<unsigned long long>(MAXT);
+        if (env_flag("FNX_LM_HEAD_BITPLANE") && vhead_bp_supported(w.out.type, w.out.n_in, w.out.n_out)) {
+            b->vhead_bp = vhead_bp_build(w.out);
+            if (b->vhead_bp) own([dev = b->dev, p = b->vhead_bp] { cudaSetDevice(dev); vhead_bp_free(p); });
+        }
         if (c == 0 && env_flag("FNX_PREFETCH_PROBE")) {
             b->probe_logits = dalloc<float>((size_t) MAXT * NEXP);
             b->probe_guess = dalloc<int>((size_t) NL * MAXT * TOPK);
@@ -1118,6 +1131,56 @@ void Engine::embed_into(int r, int k, int p0, const std::function<int(int)>& tok
         for (int c = 0; c < HC; ++c) std::memcpy(h_.R0 + (size_t) (r + j) * D + c * N, emb.data() + (size_t) j * N, N * sizeof(float));
 }
 
+void Engine::embed_tree(const std::vector<int>& tokens, const TreeSpec& ts) {
+    if (!h_.ple) h_.ple = halloc<float>((size_t) MAXT * N);
+    std::vector<float> emb((size_t) ts.n_nodes * N);
+    for (int t = 0; t < ts.n_nodes; ++t) {
+        const int p_depth = pos_ + ts.depth[t];
+        const auto tok_at = [&](int q) -> int {
+            int rem = p_depth - q;
+            int cur = t;
+            while (rem > 0 && cur >= 0) {
+                cur = ts.parent[cur];
+                --rem;
+            }
+            if (cur >= 0) return tokens[(size_t) cur];
+            const int hq = pos_ - 1 - rem;
+            return hq >= 0 && hq < (int) history_.size() ? history_[(size_t) hq] : -1;
+        };
+        embed_rows(p_depth, 1, tok_at, emb.data() + (size_t) t * N, h_.ple + (size_t) t * N);
+    }
+    for (int j = 0; j < ts.n_nodes; ++j)
+        for (int c = 0; c < HC; ++c) std::memcpy(h_.R0 + (size_t) j * D + c * N, emb.data() + (size_t) j * N, N * sizeof(float));
+}
+
+void Engine::ensure_tree_scratch() {
+    if (cb_[0]->tree_ctl) return;
+    for (int c = 0; c < NCARD; ++c) {
+        CardBuf& b = *cb_[c];
+        const CardW& w = m_.cards[c];
+        ck(cudaSetDevice(b.dev), "set");
+        b.tree_ctl = dalloc<int>(3);
+        b.tree_pos_ptrs = dalloc<const int*>(MAXT);
+        b.tree_ple_hsnap = dalloc<float>((size_t) MAXT * 9 * D);
+        b.tree_snap.assign(NL, nullptr);
+        b.tree_hsnap.assign(NL, nullptr);
+        b.tree_k.assign(NL, nullptr);
+        b.tree_v.assign(NL, nullptr);
+        b.tree_qsa_y.assign(NL, nullptr);
+        const int nkv_l = attn_projected_kv_heads();
+        for (int l = 0; l < NL; ++l) {
+            if (!is_attn(l)) {
+                b.tree_snap[l] = dalloc<float>((size_t) MAXT * w.nv() * HS * HS);
+                b.tree_hsnap[l] = dalloc<float>((size_t) MAXT * 3 * w.conv_ch());
+            } else {
+                b.tree_k[l] = dalloc<float>((size_t) MAXT * nkv_l * HD);
+                b.tree_v[l] = dalloc<float>((size_t) MAXT * nkv_l * HD);
+                b.tree_qsa_y[l] = dalloc<float>((size_t) MAXT * qsa_rows());
+            }
+        }
+    }
+}
+
 void Engine::rows_upload(CardBuf& b, int T) {
     ck(cudaMemcpyAsync(b.R, h_.R0, (size_t) T * D * 4, cudaMemcpyHostToDevice, b.st), "R0");
     ck(cudaMemcpyAsync(b.ple_emb, h_.ple, (size_t) T * N * 4, cudaMemcpyHostToDevice, b.st), "ple");
@@ -1472,9 +1535,14 @@ void Engine::enqueue(int T, bool dumps, bool greedy, bool compute_head) {
     if (compute_head) {
         each([&](int c, CardBuf& b, const CardW& w) {
             hc_read(b.R, b.bo_f, b.inj_f, w.head_norm, w.head_down, w.head_up, nullptr, eps, b.mixed, b.inj_a, b.hcs, b.ring.err, T, b.st, b.xq);
-            dense(w.out, b.xq, b.head_logits, b, T);
-            if (prof && c == 0) vp_stamp(17);
-            if (greedy) argmax(b.head_logits, w.v1 - w.v0, T, w.v0, b.best_v, b.best_i, b.am_keys, b.ring.err, b.st);
+            if (greedy && !dumps && b.vhead_bp) {
+                vhead_bp_argmax(b.vhead_bp, w.out, b.xq, T, w.v0, b.best_v, b.best_i, b.ring.err, b.st);
+                if (prof && c == 0) vp_stamp(17);
+            } else {
+                dense(w.out, b.xq, b.head_logits, b, T);
+                if (prof && c == 0) vp_stamp(17);
+                if (greedy) argmax(b.head_logits, w.v1 - w.v0, T, w.v0, b.best_v, b.best_i, b.am_keys, b.ring.err, b.st);
+            }
         });
         dd("result_norm", -1, cb_[0]->mixed, N);
     } else {
@@ -1482,6 +1550,105 @@ void Engine::enqueue(int T, bool dumps, bool greedy, bool compute_head) {
             hc_write(b.R, b.bo_f, b.inj_f, T, b.st);
         });
     }
+}
+
+void Engine::enqueue_tree(const TreeSpec& ts) {
+    const int T = ts.n_nodes;
+    const float eps = m_.eps;
+    int call = 0;
+    auto each = [&](auto&& f) {
+        for (int c = 0; c < NCARD; ++c) {
+            ck(cudaSetDevice(cb_[c]->dev), "set");
+            f(c, *cb_[c], m_.cards[c]);
+        }
+    };
+    for (int l = 0; l < NL; ++l) {
+        each([&](int c, CardBuf& b, const CardW& w) {
+            const LayerW& L = w.L[l];
+            bool apply = l > 0;
+            if (l == PLE_LAYER) {
+                hc_write(b.R, b.bo_f, b.inj_f, T, b.st);
+                apply = false;
+                quantize_q8_1(b.ple_emb, b.xq, N, T, b.st);
+                dense(w.ple_key, b.xq, b.ple_key, b, T);
+                dense(w.ple_value, b.xq, b.ple_val, b, T);
+                ple_post_tree(b.R, b.ple_key, b.ple_val, w.ple_norm_key, w.ple_norm_query, w.ple_norm_conv, w.ple_conv,
+                              b.ple_hist, b.tree_ple_hsnap, ts, eps, b.st, b.ple_key + (size_t) MAXT * D);
+            }
+            hc_read(b.R, apply ? b.bo_f : nullptr, b.inj_f, L.hc_norm[0], L.hc_down[0], L.hc_up[0], L.hc_inj[0], eps, b.mixed,
+                    b.inj_a, b.hcs, b.ring.err, T, b.st, b.xq);
+            if (c == 0) df2_tap_block(l, T);
+            bool did_ring = false;
+            if (!is_attn(l)) {
+                const int nv = w.nv();
+                if (L.qkvz.s.q && 2 * nv <= 160 && L.qkvz.n_out >= 4096 &&
+                    (L.qkvz.n_out < 8192 || (L.qkvz.n_out == 8192 && q8s_fused_ab()))) {
+                    q8s_gemv_f32(L.qkvz.s, L.qkvz.n_out, L.qkvz.n_in, b.xq, b.qkvz, L.ab, b.mixed, b.ab, 2 * nv, T, b.st);
+                } else {
+                    ck(cudaEventRecord(b.fork, b.st), "fork");
+                    ck(cudaStreamWaitEvent(b.st2, b.fork, 0), "fork wait");
+                    gemv_f32(L.ab, b.mixed, b.ab, 2 * nv, N, T, b.st2);
+                    ck(cudaEventRecord(b.join, b.st2), "join");
+                    dense(L.qkvz, b.xq, b.qkvz, b, T);
+                    ck(cudaStreamWaitEvent(b.st, b.join, 0), "join wait");
+                }
+                gdn_core_tree(b.qkvz, b.ab, b.chist[l], L.conv, L.dt_bias, L.ssm_a, L.ssm_norm, b.S[l], b.xq, b.ctl,
+                              b.gdn_scratch, b.tree_snap[l], b.tree_hsnap[l], ts, w.nk, nv, w.vmap, eps, b.st);
+                if (q8s_gemv_ring_can(b.ring, L.ssm_out.s, L.ssm_out.n_out, L.ssm_out.n_in, T)) {
+                    q8s_gemv_ring_sum(L.ssm_out.s, L.ssm_out.n_out, L.ssm_out.n_in, b.xq, b.bo_a, b.ring, T, (const unsigned*) (b.ctl + 1), call, b.st);
+                    did_ring = true;
+                } else {
+                    dense(L.ssm_out, b.xq, b.bo_a, b, T);
+                }
+            } else {
+                const KvPages& pg = b.pg;
+                if (!L.idx_wq) dense(L.idx_qk, b.xq, b.qsa_y, b, T);
+                qsa_tree(L.idx_wq, L.idx_wk, b.mixed, b.qsa_y, L.idx_qn, b.qsa_pooled[l], pg, b.qsa_q,
+                         b.qsa_scores, b.qsa_cells, b.qsa_ncells, max_ctx_ / 4, b.ctl, ts, b.tree_ctl + 2,
+                         b.tree_pos_ptrs, eps, rope_of(b.mrope), b.att_ring.card, b.st);
+                ck(cudaMemcpyAsync(b.tree_qsa_y[l], b.qsa_y, (size_t) T * qsa_rows() * sizeof(float), cudaMemcpyDeviceToDevice, b.st), "save qsa_y");
+                if (L.wq.s.q && L.wk.s.q && L.wv.s.q && L.wq.n_in == L.wk.n_in && L.wq.n_in == L.wv.n_in &&
+                    (L.wq.n_out + L.wk.n_out + L.wv.n_out >= 8192 || attn_head_split())) {
+                    const Q8S ws[3] = {L.wq.s, L.wk.s, L.wv.s};
+                    const int rows[3] = {L.wq.n_out, L.wk.n_out, L.wv.n_out};
+                    float* const outs[3] = {b.qg, b.k, b.v};
+                    q8s_gemv_segs(ws, rows, outs, rows, 3, L.wq.n_in, b.xq, T, b.st);
+                } else {
+                    dense(L.wq, b.xq, b.qg, b, T);
+                    dense(L.wk, b.xq, b.k, b, T);
+                    dense(L.wv, b.xq, b.v, b, T);
+                }
+                attn_prep_append_tree(b.qg, b.k, b.v, L.q_norm, L.k_norm, b.kc[l], b.vc[l], pg, b.att_ring.card, ts,
+                                      b.ctl, eps, rope_of(b.mrope), b.st, b.tree_k[l], b.tree_v[l]);
+                const bool fr = q8s_gemv_ring_can(b.ring, L.wo.s, L.wo.n_out, L.wo.n_in, T);
+                static const bool attn_fuse_q8 = env_flag("FNX_ATTN_FUSE_Q8");
+                const bool fuse_q8 = attn_head_split() && attn_fuse_q8 && w.nq == NQH / NCARD && ((NQH / NCARD) * HD) % 32 == 0;
+                attn_tree(b.qg, b.kc[l], b.vc[l], pg, b.att, b.att_ring, (const unsigned*) (b.ctl + 1), 128 + l, b.ctl,
+                          ts, b.att_part, b.st, b.qsa_cells, b.qsa_ncells, fuse_q8 ? b.xq : nullptr);
+                if (!fuse_q8) quantize_q8_1(b.att, b.xq, w.nq * HD, T, b.st);
+                if (fr) {
+                    q8s_gemv_ring_sum(L.wo.s, L.wo.n_out, L.wo.n_in, b.xq, b.bo_a, b.ring, T, (const unsigned*) (b.ctl + 1), call, b.st);
+                    did_ring = true;
+                } else {
+                    dense(L.wo, b.xq, b.bo_a, b, T);
+                }
+            }
+            if (!did_ring) ring_sum(b.ring, b.bo_a, T, (const unsigned*) (b.ctl + 1), call, b.st);
+        });
+        ++call;
+        each([&](int, CardBuf& b, const CardW& w) { ffn_half(T, call, b, w, w.L[l], b.R, b.ctl, l, false); });
+        df2_tap_window(l, T);
+        ++call;
+    }
+    each([&](int, CardBuf& b, const CardW& w) {
+        hc_read(b.R, b.bo_f, b.inj_f, w.head_norm, w.head_down, w.head_up, nullptr, eps, b.mixed, b.inj_a, b.hcs, b.ring.err, T, b.st, b.xq);
+        if (b.vhead_bp) {
+            vhead_bp_argmax(b.vhead_bp, w.out, b.xq, T, w.v0, b.best_v, b.best_i, b.ring.err, b.st);
+        } else {
+            dense(w.out, b.xq, b.head_logits, b, T);
+            argmax(b.head_logits, w.v1 - w.v0, T, w.v0, b.best_v, b.best_i, b.am_keys, b.ring.err, b.st);
+        }
+    });
 }
 
 // enqueue()'s layers for a window of one row per lane (row r: lanes[r]): the shared work over all rows, the
@@ -1599,8 +1766,12 @@ void Engine::enqueue_batch(const std::vector<int>& lanes) {
     }
     each([&](int, CardBuf& b, const CardW& w) {
         hc_read(b.R, b.bo_f, b.inj_f, w.head_norm, w.head_down, w.head_up, nullptr, eps, b.mixed, b.inj_a, b.hcs, b.ring.err, T, b.st, b.xq);
-        dense(w.out, b.xq, b.head_logits, b, T);
-        argmax(b.head_logits, w.v1 - w.v0, T, w.v0, b.best_v, b.best_i, b.am_keys, b.ring.err, b.st);
+        if (b.vhead_bp) {
+            vhead_bp_argmax(b.vhead_bp, w.out, b.xq, T, w.v0, b.best_v, b.best_i, b.ring.err, b.st);
+        } else {
+            dense(w.out, b.xq, b.head_logits, b, T);
+            argmax(b.head_logits, w.v1 - w.v0, T, w.v0, b.best_v, b.best_i, b.am_keys, b.ring.err, b.st);
+        }
     });
 }
 
@@ -1729,8 +1900,12 @@ void Engine::enqueue_rows(const std::vector<int>& lanes, const std::vector<int>&
     }
     each([&](int, CardBuf& b, const CardW& w) {
         hc_read(b.R, b.bo_f, b.inj_f, w.head_norm, w.head_down, w.head_up, nullptr, eps, b.mixed, b.inj_a, b.hcs, b.ring.err, T, b.st, b.xq);
-        dense(w.out, b.xq, b.head_logits, b, T);
-        argmax(b.head_logits, w.v1 - w.v0, T, w.v0, b.best_v, b.best_i, b.am_keys, b.ring.err, b.st);
+        if (b.vhead_bp) {
+            vhead_bp_argmax(b.vhead_bp, w.out, b.xq, T, w.v0, b.best_v, b.best_i, b.ring.err, b.st);
+        } else {
+            dense(w.out, b.xq, b.head_logits, b, T);
+            argmax(b.head_logits, w.v1 - w.v0, T, w.v0, b.best_v, b.best_i, b.am_keys, b.ring.err, b.st);
+        }
     });
 }
 
@@ -1771,6 +1946,7 @@ void Engine::df2_attach(df2::Bridge& br, bool tap_block_input) {
     ck(cudaSetDevice(cb_[0]->dev), "set");
     df2_tapw_ = dalloc<float>((size_t) MAXT * df2::kTaps * df2::kNEmbd);
     df2_lane_.assign((size_t) br.lanes(), Df2Lane{});
+    if (env_flag("FNX_TREE_VERIFY") && env_flag("FNX_DF2_TREE16")) br.set_tree16_mode(true);
     df2_ = &br;
 }
 #else

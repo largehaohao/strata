@@ -155,6 +155,26 @@ __global__ void __launch_bounds__(QSA_DIM) k_idx_prep_pool(const float* __restri
     }
 }
 
+// Tree-verify QSA query preparation: computes ONLY q with each node's true tree depth (*pos0p + ts.depth[t])
+// without mutating qsa_ring or qsa_pooled (which commit_tree updates only along the winning branch).
+__global__ void __launch_bounds__(QSA_DIM) k_idx_prep_tree(const float* __restrict__ y, const float* __restrict__ qn,
+                                                            float* __restrict__ q, const int* pos0p, TreeSpec ts,
+                                                            float eps, Rope base) {
+    const int t = blockIdx.x, part = blockIdx.y, i = threadIdx.x;
+    const int p = *pos0p + ts.depth[t];
+    __shared__ float sh[32];
+    __shared__ float buf[QSA_DIM];
+    const float* yt = y + (size_t) t * QSA_ROWS;
+    q[(size_t) t * QSA_HEADS * QSA_DIM + part * QSA_DIM + i] =
+        idx_norm_rope(yt[part * QSA_DIM + i], qn, p, eps, base, sh, buf);
+}
+
+__global__ void __launch_bounds__(32) k_idx_set_tree_pos(const int* pos0p, int* pos_prev_buf, const int** pos_ptrs, int T) {
+    const int i = threadIdx.x;
+    if (i == 0) *pos_prev_buf = *pos0p - 1;
+    if (i < T) pos_ptrs[i] = pos_prev_buf;
+}
+
 // scores[t][j] for the visible blocks j of rows with more than QSA_TOP of them: a thread per block
 __global__ void __launch_bounds__(256) k_idx_score(const float* __restrict__ q, const __half* __restrict__ pooled, KvPages g,
                                                    float* __restrict__ scores, int max_pools, const int* pos0p, LaneRows lr) {

@@ -466,6 +466,12 @@ void copy_many(const CopyJob* jobs, int n, void* st);
 // err bit 16: a logit was NaN or inf
 void argmax(const float* logits, int rows, int T, int v0, float* best_v, int* best_i, unsigned long long* keys, unsigned* err, void* st,
             void* greedy_pkt = nullptr);
+struct VHeadBp;
+bool vhead_bp_supported(uint32_t type, int n_in, int n_out);
+VHeadBp* vhead_bp_build(const DW& W);
+void vhead_bp_free(VHeadBp* h);
+void vhead_bp_argmax(VHeadBp* h, const DW& W, const void* y, int T, int v0, float* best_v, int* best_i,
+                     unsigned* err, void* st, void* greedy_pkt = nullptr);
 // the sampler's penalties on one row of n logits, in place, as top_tokens applies them: pen = {count k, k indexes into
 // the row, their k counts}, par = {repeat, freq, present}
 void penalize_row(float* row, int n, const int* pen, const float* par, void* st, bool pruned = false);
@@ -478,5 +484,34 @@ void validate_topk_config();
 void prepare_top_tokens(void* st);
 void top_tokens(float* logits, int n, int T, int v0, const int* pen_tok, const int* pen_cnt, const int* pen_n, int pen_stride,
                 const float* pen_par, float* out_v, int* out_i, unsigned* err, void* st, bool draft = false);   // pen_par: per row repeat, freq, present
+
+struct TreeSpec {
+    int n_nodes = 0;
+    int parent[MAXT] = {};
+    int depth[MAXT] = {};
+    uint16_t anc_mask[MAXT] = {};
+};
+
+void ple_post_tree(float* R, const float* key, const float* value, const float* nk, const float* nq, const float* nc,
+                   const float* convw, const float* hist, float* hsnap, const TreeSpec& ts, float eps, void* st, float* scratch);
+
+void gdn_core_tree(const float* qkvz, const float* ab, const float* hist, const float* convw, const float* dt, const float* a,
+                   const float* nw, const float* S, void* yq, const int* ctl, float* scratch, float* snap, float* hsnap,
+                   const TreeSpec& ts, int nk, int nv, const int* vmap, float eps, void* st, float* y32 = nullptr);
+
+void attn_prep_append_tree(float* qg, float* k, const float* v, const float* qn, const float* kn, uint16_t* kc, uint16_t* vc,
+                           const KvPages& g, int card, const TreeSpec& ts, const int* pos0, float eps, Rope base, void* st,
+                           float* tree_k_save = nullptr, float* tree_v_save = nullptr);
+
+void kv_commit_tree(const float* tree_k, const float* tree_v, uint16_t* kc, uint16_t* vc, const KvPages& g, int card,
+                    const int* pos0, const int* path_nodes, int k_path, void* st);
+
+void attn_tree(const float* qg, const uint16_t* kc, const uint16_t* vc, const KvPages& g, float* out, const AttRing& ar,
+               const unsigned* tag, int call, const int* pos0, const TreeSpec& ts, float* scratch, void* st,
+               const int* cells = nullptr, const int* n_cells = nullptr, void* q8_out = nullptr);
+
+void qsa_tree(const uint16_t* wq, const uint16_t* wk, const float* x, float* y, const float* qn, const uint16_t* pooled,
+              const KvPages& g, float* q, float* scores, int* cells, int* n_cells, int max_pools, const int* pos0,
+              const TreeSpec& ts, int* pos_prev_buf, const int** pos_ptrs, float eps, Rope base, int card, void* st);
 
 }  // namespace fnx

@@ -120,6 +120,129 @@ __global__ void __launch_bounds__(HD) k_attn_part_head(const float* qg, const __
     }
 }
 
+__global__ void __launch_bounds__(HD) k_attn_part_head_tree(const float* qg, const __half* kc, const __half* vc, KvPages g, float* acc_out,
+                                                             AttPart* mz_out, int nq, int q0, int nkv, int kv0, const int* pos0p,
+                                                             const int* __restrict__ cells, const int* __restrict__ n_cells, int owner,
+                                                             TreeSpec ts, int selection_stride) {
+    const int s = blockIdx.x, t = blockIdx.y, kvl = 0, card = blockIdx.z, i = threadIdx.x, lane = i & 31, warp = i >> 5;
+    (void) owner;
+    acc_out += (size_t) card * ts.n_nodes * nq * ATT_SPLITS * HD;
+    mz_out += (size_t) card * ts.n_nodes * nq * ATT_SPLITS;
+    if (cells) cells += (size_t) card * selection_stride * QSA_MAXSEL;
+    if (n_cells) n_cells += card * selection_stride;
+
+    const int pos0 = *pos0p;
+    const int prefix_ctx = pos0 > 0 ? kv_owned(pos0 - 1, card) : 0;
+    const int* list = cells && n_cells[t] >= 0 ? cells + (size_t) t * QSA_MAXSEL : nullptr;
+    const int base_len = list ? n_cells[t] : prefix_ctx;
+
+    int anc_pos[MAXT];
+    int n_anc = 0;
+    const uint16_t m_anc = ts.anc_mask[t];
+    for (int u = 0; u < ts.n_nodes; ++u) {
+        if (((m_anc >> u) & 1u) && kv_card((pos0 + u) / 4) == card) {
+            const int p = pos0 + u;
+            anc_pos[n_anc++] = kv_local_block(p / 4) * 4 + p % 4;
+        }
+    }
+    const int ctx = base_len + n_anc;
+    const int g0 = max(q0, (kv0 + kvl) * ATT_QPK), g1 = min(q0 + nq, (kv0 + kvl + 1) * ATT_QPK);
+    const int h0 = g0 - q0, nh = g1 - g0;
+    const int len = ((ctx + ATT_SPLITS - 1) / ATT_SPLITS + ATT_CH - 1) / ATT_CH * ATT_CH;
+    const int p0 = s * len, p1 = min(ctx, p0 + len);
+
+    __shared__ float q[ATT_MAXH][HD];
+    __shared__ float kk[ATT_CH][HD + 1];
+    __shared__ float e[ATT_MAXH][ATT_CH];
+    __shared__ float scale[ATT_MAXH];
+    __shared__ int s_pos[ATT_CH];
+    __shared__ uint8_t s_valid[ATT_CH];
+    for (int k = i; k < nh * HD; k += HD) q[k / HD][k % HD] = qg[((size_t) t * nq + h0 + k / HD) * 2 * HD + k % HD];
+    constexpr int HPW = (ATT_MAXH + HD / 32 - 1) / (HD / 32);
+    float m[HPW], z[HPW];
+#pragma unroll
+    for (int k = 0; k < HPW; ++k) {
+        m[k] = -INFINITY;
+        z[k] = 0.f;
+    }
+    float acc[ATT_MAXH] = {};
+    __syncthreads();
+#pragma unroll 1
+    for (int c0 = p0; c0 < p1; c0 += ATT_CH) {
+        const int np = min(ATT_CH, p1 - c0);
+        if (i < ATT_CH) {
+            int pos_i = 0;
+            uint8_t val_i = 0;
+            if (i < np) {
+                const int idx = c0 + i;
+                if (idx < base_len) {
+                    pos_i = list ? list[idx] : idx;
+                    val_i = (pos_i >= 0 && pos_i < prefix_ctx) ? 1 : 0;
+                    if (!val_i) pos_i = 0;
+                } else {
+                    pos_i = anc_pos[idx - base_len];
+                    val_i = 1;
+                }
+            }
+            s_pos[i] = pos_i;
+            s_valid[i] = val_i;
+        }
+        __syncthreads();
+        float vr[ATT_CH];
+#pragma unroll
+        for (int pp = 0; pp < ATT_CH; ++pp) {
+            const bool vld = (pp < np) && (s_valid[pp] != 0);
+            const int pos = vld ? s_pos[pp] : 0;
+            if (g.q8) {
+                const size_t r = kvq_row(g, pos) + (size_t) card * HD + i, sc = kvq_scale(g, pos) + ((size_t) card * HD + i) / KV8_GROUP;
+                kk[pp][i] = vld ? reinterpret_cast<const int8_t*>(kc)[r] * __half2float(kc[sc]) : 0.f;
+                vr[pp] = vld ? reinterpret_cast<const int8_t*>(vc)[r] * __half2float(vc[sc]) : 0.f;
+                continue;
+            }
+            const size_t r = kvp_row(g, pos) + (size_t) card * HD + i;
+            kk[pp][i] = vld ? __half2float(kc[r]) : 0.f;
+            vr[pp] = vld ? __half2float(vc[r]) : 0.f;
+        }
+        __syncthreads();
+#pragma unroll
+        for (int k = 0; k < HPW; ++k) {
+            const int hh = warp + k * (HD / 32);
+            if (hh >= nh) break;
+            float sacc = 0.f;
+#pragma unroll 8
+            for (int d = 0; d < HD; ++d) sacc = fmaf(q[hh][d], kk[lane][d], sacc);
+            const float sv = (lane < np && s_valid[lane]) ? sacc * rsqrtf((float) HD) : -INFINITY;
+            const float mn = fmaxf(m[k], wmax(sv));
+            const float w = sv == -INFINITY ? 0.f : __expf(sv - mn);
+            const float sc = m[k] == -INFINITY ? 0.f : __expf(m[k] - mn);
+            z[k] = z[k] * sc + wsum(w);
+            m[k] = mn;
+            e[hh][lane] = w;
+            if (lane == 0) scale[hh] = sc;
+        }
+        __syncthreads();
+#pragma unroll
+        for (int hh = 0; hh < ATT_MAXH; ++hh)
+            if (hh < nh) acc[hh] *= scale[hh];
+#pragma unroll
+        for (int pp = 0; pp < ATT_CH; ++pp)
+#pragma unroll
+            for (int hh = 0; hh < ATT_MAXH; ++hh)
+                if (hh < nh) acc[hh] = fmaf(e[hh][pp], vr[pp], acc[hh]);
+    }
+#pragma unroll
+    for (int hh = 0; hh < ATT_MAXH; ++hh) {
+        if (hh >= nh) break;
+        const size_t slot = ((size_t) t * nq + h0 + hh) * ATT_SPLITS + s;
+        acc_out[slot * HD + i] = acc[hh];
+    }
+#pragma unroll
+    for (int k = 0; k < HPW; ++k) {
+        const int hh = warp + k * (HD / 32);
+        if (hh < nh && lane == 0) mz_out[((size_t) t * nq + h0 + hh) * ATT_SPLITS + s] = AttPart{m[k], z[k]};
+    }
+}
+
 __global__ void __launch_bounds__(HD) k_attn_local_head(const float* acc_in, const AttPart* mz_in, float* part, int T) {
     acc_in += (size_t) blockIdx.z * T * ATT_OWN * ATT_SPLITS * HD;
     mz_in += (size_t) blockIdx.z * T * ATT_OWN * ATT_SPLITS;
@@ -448,5 +571,68 @@ __global__ void __launch_bounds__(HD) k_attn_prep_append_head(float* qg, float* 
         return;
     }
     cache[kvp_row(g, r) + ce] = __float2half_rn(x);
+}
+
+__global__ void __launch_bounds__(HD) k_attn_prep_append_head_tree(float* qg, float* k, const float* v, const float* qn, const float* kn,
+                                                                   __half* kc, __half* vc, KvPages g, const int* pos0p, TreeSpec ts,
+                                                                   float eps, Rope base, float* tree_k_save, float* tree_v_save) {
+    const int t = blockIdx.y, h = blockIdx.x + (qg ? 0 : ATT_OWN), i = threadIdx.x;
+    const int p = *pos0p + t, p_rope = *pos0p + ts.depth[t], j = p / 4;
+    __shared__ float sh[32];
+    if (h < ATT_OWN) {
+        norm_rope(qg + ((size_t) t * ATT_OWN + h) * 2 * HD, qn, p_rope, eps, base, sh);
+        return;
+    }
+    const bool is_k = h < ATT_OWN + 1;
+    float x;
+    if (is_k) {
+        float* kr = k + (size_t) t * HD;
+        norm_rope(kr, kn, p_rope, eps, base, sh);
+        __syncthreads();
+        x = kr[i];
+        if (tree_k_save) tree_k_save[(size_t) t * HD + i] = x;
+    } else {
+        x = v[(size_t) t * HD + i];
+        if (tree_v_save) tree_v_save[(size_t) t * HD + i] = x;
+    }
+    const int ce = kv_card(j) * HD + i;
+    const int r = kv_local_block(j) * 4 + p % 4;
+    __half* cache = is_k ? kc : vc;
+    if (g.q8) {
+        const float d = wmax(fabsf(x)) / 127.f, id = d != 0.f ? 1.f / d : 0.f;
+        reinterpret_cast<int8_t*>(cache)[kvq_row(g, r) + ce] = (int8_t) roundf(x * id);
+        if ((i & 31) == 0) cache[kvq_scale(g, r) + ce / KV8_GROUP] = __float2half_rn(d);
+        return;
+    }
+    cache[kvp_row(g, r) + ce] = __float2half_rn(x);
+}
+
+__global__ void k_kv_commit_head_tree(const float* tree_k, const float* tree_v, __half* kc, __half* vc, KvPages g,
+                                      const int* pos0p, TreeSpec path_spec) {
+    const int j_idx = blockIdx.y;
+    if (j_idx >= path_spec.n_nodes) return;
+    const int node = path_spec.parent[j_idx];
+    const int p = *pos0p + j_idx, jb = p / 4;
+    const int ce_off = kv_card(jb) * HD;
+    const int r = kv_local_block(jb) * 4 + p % 4;
+    if (g.q8) {
+        int8_t *kq = reinterpret_cast<int8_t*>(kc), *vq = reinterpret_cast<int8_t*>(vc);
+        const size_t at = kvq_row(g, r) + ce_off, sc = kvq_scale(g, r) + ce_off / KV8_GROUP;
+        for (int e = threadIdx.x; e < HD; e += blockDim.x) {
+            const float x[2] = {tree_k[(size_t) node * HD + e], tree_v[(size_t) node * HD + e]};
+#pragma unroll
+            for (int w = 0; w < 2; ++w) {
+                const float d = wmax(fabsf(x[w])) / 127.f, id = d != 0.f ? 1.f / d : 0.f;
+                (w ? vq : kq)[at + e] = (int8_t) roundf(x[w] * id);
+                if ((e & 31) == 0) (w ? vc : kc)[sc + e / KV8_GROUP] = __float2half_rn(d);
+            }
+        }
+        return;
+    }
+    const size_t at = kvp_row(g, r) + ce_off;
+    for (int e = threadIdx.x; e < HD; e += blockDim.x) {
+        kc[at + e] = __float2half_rn(tree_k[(size_t) node * HD + e]);
+        vc[at + e] = __float2half_rn(tree_v[(size_t) node * HD + e]);
+    }
 }
 #endif

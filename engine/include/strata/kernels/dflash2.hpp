@@ -49,6 +49,14 @@ void df2_attention(const float* q, const float* kring, const float* vring, const
 void df2_attention(const float* q, const float* kring, const float* vring, const float* kblk, const float* vblk, const int32_t* anchor_pos,
                    int ring_slots, int window, float* part, void* xq, float* xd, void* stream, const int64_t* tag = nullptr,
                    const int32_t* epoch = nullptr, bool causal = false);
+/// True when the active device runs a BF16 KV ring attention path (halves KV ring traffic).
+bool df2_bf16_ring_supported();
+/// Attention partial-chunk capacity required by df2_attention_bf16.
+int df2_attn_part_chunks(int kv_heads);
+/// BF16 KV ring variant of df2_attention.
+void df2_attention_bf16(const float* q, const uint16_t* kring, const uint16_t* vring, const float* kblk, const float* vblk, const int32_t* anchor_pos,
+                        int ring_slots, int window, int q_heads, int kv_heads, float* part, void* xq, float* xd, void* stream,
+                        const int64_t* tag = nullptr, const int32_t* epoch = nullptr, bool causal = false, int max_chunks = kDf2MaxChunks);
 
 /// The Q8 GEMM the drafter's matrices run on.  A weight matrix is TILED (see the layout note in dflash2.cu; df2_q8_tile makes it from GGUF Q8_0 blocks):
 /// the int8 plane at `w` (n_out * n_in bytes) then the fp16 scale plane.  Activations are planar (df2_quant_rows and the fused quantizers below):
@@ -69,13 +77,13 @@ void df2_attention_variant(int v);
 void df2_attention_chunk(int ck);
 /// q4: the weights are the Q4_0 nibble plane (n_out * n_in / 2 bytes, see gemm4_kernel in dflash2.cu) then the fp16 scale plane (df2_q4_tile); all matrices of a launch share the format.
 struct Df2Mat { const void* w; float* y; int n_out; bool q4 = false; };
-void df2_gemm(const Df2Mat* mats, int n, const void* xq, const float* xd, int n_in, int ncols, void* stream);
+void df2_gemm(const Df2Mat* mats, int n, const void* xq, const float* xd, int n_in, int ncols, void* stream, bool prefer_tc = false);
 /// Planar quantization of rows x[ncols][K].
 void df2_quant_rows(const float* x, int K, int ncols, void* xq, float* xd, void* stream);
 /// RMS norm (weights gamma) of `rows` rows of N, written to xn (optional) and quantized.
 void df2_rms_quant(const float* h, const float* gamma, float* xn, int rows, int N, float eps, void* xq, float* xd, void* stream);
 /// df2_conv without residual, then quantized.
-void df2_conv_quant(const float* x, const float* dyn, int dyn_stride, const float* base, int rows, int H, int group, void* xq, float* xd, void* stream);
+void df2_conv_quant(const float* x, const float* dyn, int dyn_stride, const float* base, int rows, int H, int group, void* xq, float* xd, void* stream, int block_len = 0);
 /// silu(gate) * up of `rows` rows of I, quantized.
 void df2_swiglu_quant(const float* gate, const float* up, int rows, int I, void* xq, float* xd, void* stream);
 /// GGUF Q8_0 blocks (34 bytes) of a matrix with rows of n_in -> the tiled qs plane and the tiled d plane (count = rows * n_in / 32 blocks).
@@ -86,7 +94,7 @@ void df2_q4_tile(const void* blocks, void* qs, void* dpl, int n_in, int64_t coun
 /// h += conv(x) (the finish convolution with the residual), then the RMS norm of the new h (weights gamma) -> xn (optional) and the planar quantization.
 /// rows <= 8, H <= 3072 (H a multiple of 32).
 void df2_conv_rms_quant(const float* x, const float* dyn, int dyn_stride, const float* base, float* h, const float* gamma, float* xn, int rows, int H, int group,
-                        float eps, void* xq, float* xd, void* stream);
+                        float eps, void* xq, float* xd, void* stream, int block_len = 0);
 /// The block's q (q_heads x 128) and k (k_heads x 128) per row: RMS norm and rope with the table of the block's positions -> qo, ko (row-major).
 void df2_norm_rope_qk(const float* q, const float* k, const float* gq, const float* gk, const float* table, float* qo, float* ko, int rows, int q_heads, int k_heads,
                       float eps, void* stream);
@@ -94,6 +102,26 @@ void df2_norm_rope_qk(const float* q, const float* k, const float* gq, const flo
 /// stamped (*epoch << 32 | pos) and the attention (same tag / epoch) ignores a slot whose stamp is not the position it expects.
 void df2_kv_ring(const float* kin, const float* vin, const float* gk, const int32_t* pos, const float* table, float* kring, float* vring, int slots, int rows,
                  int heads, float eps, void* stream, int64_t* tag = nullptr, const int32_t* epoch = nullptr);
+/// BF16 ring variant of df2_kv_ring.
+void df2_kv_ring_bf16(const float* kin, const float* vin, const float* gk, const int32_t* pos, const float* table, uint16_t* kring, uint16_t* vring, int slots, int rows,
+                      int heads, float eps, void* stream, int64_t* tag = nullptr, const int32_t* epoch = nullptr);
+
+/// Device descriptor for one drafter layer in df2_record_kv_all.
+struct Df2KvLayerDesc {
+    const void* kq;
+    const void* kd;
+    const void* vq;
+    const void* vd;
+    const float* k_norm;
+    void* kring;
+    void* vring;
+    float* kc_scratch;
+    float* vc_scratch;
+};
+bool df2_kv_fuse_supported();
+void df2_record_kv_all(const Df2KvLayerDesc* layers, int n_layers, int heads, const void* xq, const float* xd,
+                       const int32_t* pos, const float* table, int slots, int n_in, int ncols, float eps,
+                       bool q4, bool ring_bf16, void* stream, int64_t* tag = nullptr, const int32_t* epoch = nullptr);
 
 /// Top-16 per row of logits [rows][n] (value-descending; ties to the lower index).  idx_map (optional) maps a column to a token id.
 /// scratch: rows * kDf2TopBlocks * 16 * 2 words.  Outputs val[rows][16] and tok[rows][16].  n <= 4096 * kDf2TopBlocks.
@@ -155,5 +183,24 @@ void df2_attention_sparse(const float* q, const float* kring, const float* vring
                           const float* kblk, const float* vblk, const int32_t* anchor_pos,
                           int ring_slots, int window, int q_heads, int kv_heads, float* part, void* xq, float* xd, void* stream,
                           const int64_t* tag = nullptr, const int32_t* epoch = nullptr, bool causal = false);
+
+/// Exact logits tail-mass sink (out_log_z_tail[rows]) for Tree16 chimera crushing.
+void df2_logits_tail_sink(const float* logits, int n_vocab, const float* topval, int rows,
+                          float* out_log_z_tail, void* stream, float* part_scratch = nullptr);
+
+/// Gather rows for 2-branch chained draft prefixing (`n_prefix` shared + `m` per branch).
+void df2_gather_2br_rows(const float* fn, int n_prefix, int m, int N, float* out, void* stream);
+
+/// Eagle-3 helpers: gather + quantize up to 4 rows of fn, and inject projected features into h.
+void df2_eagle_gather_quant(const float* fn, const int32_t* src_row0_ptr, const int32_t* n_prefix_ptr, int N,
+                            void* xq, float* xd, void* stream);
+void df2_eagle_inject(float* h, const float* feat, const int32_t* n_prefix_ptr, int N, void* stream);
+
+/// Tree16 Bayes-optimal DFlash2 tree selector (T <= 16, rows in [1, 14]).
+void df2_select_tree16(const float* hp, const float* unary, const int32_t* tok,
+                       const uint16_t* pred_cb, const uint16_t* succ_cb, int rank, int rows, int max_nodes,
+                       const int32_t* anchor_tok, int32_t* out_tok, int32_t* out_parent,
+                       int32_t* out_depth, uint32_t* out_anc, float* out_reach,
+                       void* stream, bool q4_cb = false, const float* log_z_tail = nullptr);
 
 }  // namespace strata::kernels

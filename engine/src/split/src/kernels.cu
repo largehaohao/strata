@@ -856,6 +856,123 @@ __global__ void __launch_bounds__(HD) k_attn_local(const float* acc_in, const At
     }
 }
 
+__global__ void __launch_bounds__(HD) k_attn_part_tree(const float* qg, const __half* kc, const __half* vc, KvPages g, float* acc_out,
+                                                        AttPart* mz_out, int nq, int q0, int nkv, int kv0, const int* pos0p,
+                                                        const int* __restrict__ cells, const int* __restrict__ n_cells, int card,
+                                                        TreeSpec ts) {
+    const int s = blockIdx.x, t = blockIdx.y, kvl = blockIdx.z, i = threadIdx.x, lane = i & 31, warp = i >> 5;
+    const int pos0 = *pos0p;
+    const int prefix_ctx = pos0 > 0 ? kv_owned(pos0 - 1, card) : 0;
+    const int* list = cells && n_cells[t] >= 0 ? cells + (size_t) t * QSA_MAXSEL : nullptr;
+    const int base_len = list ? n_cells[t] : prefix_ctx;
+
+    int anc_pos[MAXT];
+    int n_anc = 0;
+    const uint16_t m_anc = ts.anc_mask[t];
+    for (int u = 0; u < ts.n_nodes; ++u) {
+        if (((m_anc >> u) & 1u) && kv_card((pos0 + u) / 4) == card) {
+            const int p = pos0 + u;
+            anc_pos[n_anc++] = kv_local_block(p / 4) * 4 + p % 4;
+        }
+    }
+    const int ctx = base_len + n_anc;
+    const int g0 = max(q0, (kv0 + kvl) * ATT_QPK), g1 = min(q0 + nq, (kv0 + kvl + 1) * ATT_QPK);
+    const int h0 = g0 - q0, nh = g1 - g0;
+    const int len = ((ctx + ATT_SPLITS - 1) / ATT_SPLITS + ATT_CH - 1) / ATT_CH * ATT_CH;
+    const int p0 = s * len, p1 = min(ctx, p0 + len);
+
+    __shared__ float q[ATT_MAXH][HD];
+    __shared__ float kk[ATT_CH][HD + 1];
+    __shared__ float e[ATT_MAXH][ATT_CH];
+    __shared__ float scale[ATT_MAXH];
+    __shared__ int s_pos[ATT_CH];
+    __shared__ uint8_t s_valid[ATT_CH];
+    for (int k = i; k < nh * HD; k += HD) q[k / HD][k % HD] = qg[((size_t) t * nq + h0 + k / HD) * 2 * HD + k % HD];
+    constexpr int HPW = (ATT_MAXH + HD / 32 - 1) / (HD / 32);
+    float m[HPW], z[HPW];
+#pragma unroll
+    for (int k = 0; k < HPW; ++k) {
+        m[k] = -INFINITY;
+        z[k] = 0.f;
+    }
+    float acc[ATT_MAXH] = {};
+    __syncthreads();
+#pragma unroll 1
+    for (int c0 = p0; c0 < p1; c0 += ATT_CH) {
+        const int np = min(ATT_CH, p1 - c0);
+        if (i < ATT_CH) {
+            int pos_i = 0;
+            uint8_t val_i = 0;
+            if (i < np) {
+                const int idx = c0 + i;
+                if (idx < base_len) {
+                    pos_i = list ? list[idx] : idx;
+                    val_i = (pos_i >= 0 && pos_i < prefix_ctx) ? 1 : 0;
+                    if (!val_i) pos_i = 0;
+                } else {
+                    pos_i = anc_pos[idx - base_len];
+                    val_i = 1;
+                }
+            }
+            s_pos[i] = pos_i;
+            s_valid[i] = val_i;
+        }
+        __syncthreads();
+        float vr[ATT_CH];
+#pragma unroll
+        for (int pp = 0; pp < ATT_CH; ++pp) {
+            const bool vld = (pp < np) && (s_valid[pp] != 0);
+            const int pos = vld ? s_pos[pp] : 0;
+            if (g.q8) {
+                const size_t r = kvq_row(g, pos) + (size_t) kvl * HD + i, sc = kvq_scale(g, pos) + ((size_t) kvl * HD + i) / KV8_GROUP;
+                kk[pp][i] = vld ? reinterpret_cast<const int8_t*>(kc)[r] * __half2float(kc[sc]) : 0.f;
+                vr[pp] = vld ? reinterpret_cast<const int8_t*>(vc)[r] * __half2float(vc[sc]) : 0.f;
+                continue;
+            }
+            const size_t r = kvp_row(g, pos) + (size_t) kvl * HD + i;
+            kk[pp][i] = vld ? __half2float(kc[r]) : 0.f;
+            vr[pp] = vld ? __half2float(vc[r]) : 0.f;
+        }
+        __syncthreads();
+#pragma unroll
+        for (int k = 0; k < HPW; ++k) {
+            const int hh = warp + k * (HD / 32);
+            if (hh >= nh) break;
+            float sacc = 0.f;
+#pragma unroll 8
+            for (int d = 0; d < HD; ++d) sacc = fmaf(q[hh][d], kk[lane][d], sacc);
+            const float sv = (lane < np && s_valid[lane]) ? sacc * rsqrtf((float) HD) : -INFINITY;
+            const float mn = fmaxf(m[k], wmax(sv));
+            const float w = sv == -INFINITY ? 0.f : __expf(sv - mn);
+            const float sc = m[k] == -INFINITY ? 0.f : __expf(m[k] - mn);
+            z[k] = z[k] * sc + wsum(w);
+            m[k] = mn;
+            e[hh][lane] = w;
+            if (lane == 0) scale[hh] = sc;
+        }
+        __syncthreads();
+#pragma unroll
+        for (int hh = 0; hh < ATT_MAXH; ++hh)
+            if (hh < nh) acc[hh] *= scale[hh];
+#pragma unroll
+        for (int pp = 0; pp < ATT_CH; ++pp)
+#pragma unroll
+            for (int hh = 0; hh < ATT_MAXH; ++hh)
+                if (hh < nh) acc[hh] = fmaf(e[hh][pp], vr[pp], acc[hh]);
+    }
+#pragma unroll
+    for (int hh = 0; hh < ATT_MAXH; ++hh) {
+        if (hh >= nh) break;
+        const size_t slot = ((size_t) t * nq + h0 + hh) * ATT_SPLITS + s;
+        acc_out[slot * HD + i] = acc[hh];
+    }
+#pragma unroll
+    for (int k = 0; k < HPW; ++k) {
+        const int hh = warp + k * (HD / 32);
+        if (hh < nh && lane == 0) mz_out[((size_t) t * nq + h0 + hh) * ATT_SPLITS + s] = AttPart{m[k], z[k]};
+    }
+}
+
 // (m, z, a) merged with (m2, z2, a2): the softmax of the union of their positions
 __device__ __forceinline__ void att_merge(float& m, float& z, float& a, float m2, float z2, float a2) {
     const float mn = fmaxf(m, m2);
@@ -1132,6 +1249,31 @@ __global__ void k_ple_conv(float* R, const float* gated, const float* normd, con
     for (int i = 0; i < H; ++i) hist[i * D + ch] = pad[T + i];
     for (int n = 1; n < T; ++n)
         for (int i = 0; i < H; ++i) hsnap[((size_t) (n - 1) * H + i) * D + ch] = pad[n + i];
+}
+
+__global__ void k_ple_conv_tree(float* R, const float* gated, const float* normd, const float* w,
+                                const float* hist, float* hsnap, TreeSpec ts) {
+    const int ch = blockIdx.x * blockDim.x + threadIdx.x;
+    if (ch >= D) return;
+    constexpr int H = 9, DIL = 3;
+    float h_in[H], n_in[MAXT];
+    for (int i = 0; i < H; ++i) h_in[i] = hist[i * D + ch];
+    for (int t = 0; t < ts.n_nodes; ++t) n_in[t] = normd[(size_t) t * D + ch];
+    for (int t = 0; t < ts.n_nodes; ++t) {
+        float s = 0.f;
+        for (int k = 0; k < 4; ++k) {
+            int cur = t, rem = (3 - k) * DIL;
+            while (rem > 0 && cur >= 0) { cur = ts.parent[cur]; --rem; }
+            const float val = (cur >= 0) ? n_in[cur] : h_in[8 - rem];
+            s += w[ch * 4 + k] * val;
+        }
+        R[(size_t) t * D + ch] += gated[(size_t) t * D + ch] + silu_(s);
+        for (int i = 0; i < H; ++i) {
+            int cur = t, rem = (H - 1) - i;
+            while (rem > 0 && cur >= 0) { cur = ts.parent[cur]; --rem; }
+            hsnap[((size_t) t * H + i) * D + ch] = (cur >= 0) ? n_in[cur] : h_in[8 - rem];
+        }
+    }
 }
 
 // ---------------------------------------------------------------- ring sum (LL words: two fp16 values | tag << 32)
@@ -2458,6 +2600,33 @@ void qsa(const uint16_t* wq, const uint16_t* wk, const float* x, float* y, const
     qsa_select_positions(scores, cells, n_cells, max_pools, pos0, {}, T, T, card, s);
     ck_launch("qsa");
 }
+
+void qsa_tree(const uint16_t* wq, const uint16_t* wk, const float* x, float* y, const float* qn, const uint16_t* pooled,
+              const KvPages& g, float* q, float* scores, int* cells, int* n_cells, int max_pools, const int* pos0,
+              const TreeSpec& ts, int* pos_prev_buf, const int** pos_ptrs, float eps, Rope base, int card, void* st) {
+    cudaStream_t s = (cudaStream_t) st;
+    const int T = ts.n_nodes;
+    if (T < 1 || T > MAXT) throw std::runtime_error("qsa_tree: T out of range");
+    if (wq) qsa_proj(wq, wk, x, y, T, st);
+    k_idx_prep_tree<<<dim3(T, QSA_HEADS), QSA_DIM, 0, s>>>(y, qn, q, pos0, ts, eps, base);
+    static const bool dense_only = env_flag("FNX_QSA_DENSE");
+    if (dense_only) {
+        cudaMemsetAsync(n_cells, 0xff, (size_t) attn_position_partitions() * T * sizeof(int), s);
+        ck_launch("qsa_tree dense");
+        return;
+    }
+    k_idx_set_tree_pos<<<1, 32, 0, s>>>(pos0, pos_prev_buf, pos_ptrs, T);
+    const LaneRows lr{pos_ptrs, nullptr};
+    const __half* pl = reinterpret_cast<const __half*>(pooled);
+    static const int score_budget = [] {
+        const auto n = env_int("FNX_QSA_SCORE_GRID", 0);
+        if (n < 0 || n > 1024) throw std::runtime_error("FNX_QSA_SCORE_GRID: expected0..1024");
+        return (int) n;
+    }();
+    qsa_launch_decode_score(q, pl, g, scores, max_pools, nullptr, lr, T, score_budget, s);
+    qsa_select_positions(scores, cells, n_cells, max_pools, nullptr, lr, T, T, card, s);
+    ck_launch("qsa_tree");
+}
 #endif
 #if FNX_KPART == 5 || FNX_KPART == 99
 void mtp_qsa_sparse_cells(const int* l39_cells, const int* l39_ncells, const int* src_row_ptr, const int* ctl,
@@ -2526,6 +2695,43 @@ void attn(const float* qg, const uint16_t* kc16, const uint16_t* vc16, const KvP
     if (ar.onehop) k_att_merge_a2a<<<dim3(ATT_OWN, T), HD, 0, s>>>(ar, qg, part, out, T, tag, call);
     else k_att_merge<<<dim3(ATT_OWN, T), HD, 0, s>>>(ar, qg, part, out, T, tag, call);
     ck_launch("attn");
+}
+
+void attn_tree(const float* qg, const uint16_t* kc16, const uint16_t* vc16, const KvPages& g, float* out, const AttRing& ar,
+               const unsigned* tag, int call, const int* pos0, const TreeSpec& ts, float* scratch, void* st,
+               const int* cells, const int* n_cells, void* q8_out) {
+    ring_call_check(call, "attn_tree");
+    const int T = ts.n_nodes;
+    if (T < 1 || T > MAXT || T > ATT_ROWS) throw std::runtime_error("attn_tree: T out of range");
+    float* acc = scratch;
+    AttPart* mz = reinterpret_cast<AttPart*>(scratch + (size_t) ATT_ROWS * NQH * ATT_SPLITS * HD);
+    float* part = scratch + (size_t) ATT_ROWS * NQH * ATT_SPLITS * (HD + 2);
+    const __half* kc = reinterpret_cast<const __half*>(kc16);
+    const __half* vc = reinterpret_cast<const __half*>(vc16);
+    cudaStream_t s = (cudaStream_t) st;
+    if (attn_head_split()) {
+        k_attn_part_head_tree<<<dim3(ATT_SPLITS, T, 2), HD, 0, s>>>(
+            qg, kc, vc, g, acc, mz, ATT_OWN, ar.card * ATT_OWN, 1, ar.card, pos0, cells, n_cells, ar.card, ts, T);
+        static const bool fuse_q8 = env_flag("FNX_ATTN_FUSE_Q8");
+        if (fuse_q8 && q8_out) {
+            int8_t* tq = nullptr;
+            float* td = nullptr;
+            twin_of(q8_out, ATT_OWN * HD, tq, td);
+            k_attn_local_merge_q8<<<dim3(ATT_OWN, T), HD, 0, s>>>(acc, mz, qg, out, (block_q8_1*) q8_out, tq, td, T,
+                                                                   ar.onehop ? 0 : 1 - ar.card);
+            ck_launch("attn_tree head split fused q8");
+            return;
+        }
+        k_attn_local_head<<<dim3(ATT_OWN, T, 2), HD, 0, s>>>(acc, mz, part, T);
+        k_attn_merge_head<<<dim3(ATT_OWN, T), HD, 0, s>>>(qg, part, out, T, ar.onehop ? 0 : 1 - ar.card);
+        ck_launch("attn_tree head split");
+        return;
+    }
+    k_attn_part_tree<<<dim3(ATT_SPLITS, T, NKVH), HD, 0, s>>>(qg, kc, vc, g, acc, mz, NQH, 0, NKVH, 0, pos0, cells, n_cells, ar.card, ts);
+    k_attn_local<<<dim3(NQH, T), HD, 0, s>>>(acc, mz, part);
+    if (ar.onehop) k_att_merge_a2a<<<dim3(ATT_OWN, T), HD, 0, s>>>(ar, qg, part, out, T, tag, call);
+    else k_att_merge<<<dim3(ATT_OWN, T), HD, 0, s>>>(ar, qg, part, out, T, tag, call);
+    ck_launch("attn_tree");
 }
 
 void attn_part_lanes(const float* qg, const uint16_t* kc16, const uint16_t* vc16, const KvPages& g, const LaneRows& lr, int T,
@@ -2597,6 +2803,25 @@ void attn_prompt(const float* qg, const uint16_t* kc, const uint16_t* vc, const 
         return;
     }
 #endif
+    // default on (2k prompt 624.9 -> 616.6 ms on 2x RX 7900 XTX, greedy tokens identical); FNX_PF_ATTN_DENSE8=0 keeps the original kernel
+    static const bool pf_dense8 = env_int("FNX_PF_ATTN_DENSE8", 1) != 0;
+    if (pf_dense8) {
+#if !FNX_HIP
+        static bool d8_attr[64] = {};
+        int dev = 0;
+        cudaGetDevice(&dev);
+        if (dev >= 0 && dev < 64 && !d8_attr[dev]) {
+            cudaFuncSetAttribute(k_pf_attn_dense8<false>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) AP_D8_SMEM);
+            cudaGetLastError();
+            d8_attr[dev] = true;
+        }
+#endif
+        k_pf_attn_dense8<false><<<dim3((T + D8_ROWS - 1) / D8_ROWS, NKVH), AP_THREADS, AP_D8_SMEM, (cudaStream_t) st>>>(
+            qg, reinterpret_cast<const __half*>(kc), reinterpret_cast<const __half*>(vc), g, pos0, cells, n_cells,
+            card, C, r0, T, part);
+        ck_launch("attn_prompt (dense8)");
+        return;
+    }
     k_pf_attn<<<dim3(T, NKVH), AP_THREADS, AP_SMEM, (cudaStream_t) st>>>(qg, reinterpret_cast<const __half*>(kc),
                                                                          reinterpret_cast<const __half*>(vc), g, pos0, cells, n_cells,
                                                                          card, C, r0, part);
@@ -2606,6 +2831,8 @@ void attn_prompt(const float* qg, const uint16_t* kc, const uint16_t* vc, const 
 void attn_prompt_heads(const float* qg, const uint16_t* kc, const uint16_t* vc, const KvPages& g, const int* pos0,
                        const int* cells, const int* n_cells, int card, int C, float* part, float* out, void* st) {
     cudaStream_t s = (cudaStream_t) st;
+    // default on (2k prompt 624.9 -> 616.6 ms on 2x RX 7900 XTX, greedy tokens identical); FNX_PF_ATTN_DENSE8=0 keeps the original kernel
+    static const bool pf_dense8 = env_int("FNX_PF_ATTN_DENSE8", 1) != 0;
 #if FNX_HIP
     static const bool direct = env_flag("FNX_PF_ATTN_DIRECT");
     if (direct && g.q8) {
@@ -2630,6 +2857,21 @@ void attn_prompt_heads(const float* qg, const uint16_t* kc, const uint16_t* vc, 
             reinterpret_cast<const __half*>(vc), g, pos0, cells, n_cells, card, C, 0, part);
     } else
 #endif
+    if (pf_dense8) {
+#if !FNX_HIP
+        static bool d8h_attr[64] = {};
+        int dev = 0;
+        cudaGetDevice(&dev);
+        if (dev >= 0 && dev < 64 && !d8h_attr[dev]) {
+            cudaFuncSetAttribute(k_pf_attn_dense8<true>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) AP_D8_SMEM);
+            cudaGetLastError();
+            d8h_attr[dev] = true;
+        }
+#endif
+        k_pf_attn_dense8<true><<<dim3((C + D8_ROWS - 1) / D8_ROWS, 2), AP_THREADS, AP_D8_SMEM, s>>>(
+            qg, reinterpret_cast<const __half*>(kc), reinterpret_cast<const __half*>(vc), g, pos0, cells, n_cells,
+            card, C, 0, C, part);
+    } else
     k_pf_attn_head<<<dim3(C, 2), AP_THREADS, AP_SMEM, s>>>(qg, reinterpret_cast<const __half*>(kc),
         reinterpret_cast<const __half*>(vc), g, pos0, cells, n_cells, card, C, 0, part);
     const size_t block = attn_prompt_block_floats(C);
@@ -2651,6 +2893,16 @@ void ple_post(float* R, const float* key, const float* value, const float* nk, c
     k_ple_gate<<<dim3(HC, T), 1024, 0, (cudaStream_t) st>>>(R, key, value, nk, nq, nc, gated, normd, eps);
     k_ple_conv<<<(D + 255) / 256, 256, 0, (cudaStream_t) st>>>(R, gated, normd, convw, hist, hsnap, T);
     ck_launch("ple_post");
+}
+
+void ple_post_tree(float* R, const float* key, const float* value, const float* nk, const float* nq, const float* nc,
+                   const float* convw, const float* hist, float* hsnap, const TreeSpec& ts, float eps, void* st, float* scratch) {
+    if (ts.n_nodes < 1 || ts.n_nodes > MAXT) throw std::runtime_error("ple_post_tree: n_nodes out of range");
+    float* gated = scratch;
+    float* normd = scratch + (size_t) ts.n_nodes * D;
+    k_ple_gate<<<dim3(HC, ts.n_nodes), 1024, 0, (cudaStream_t) st>>>(R, key, value, nk, nq, nc, gated, normd, eps);
+    k_ple_conv_tree<<<(D + 255) / 256, 256, 0, (cudaStream_t) st>>>(R, gated, normd, convw, hist, hsnap, ts);
+    ck_launch("ple_post_tree");
 }
 
 // flags: [2 sets][kind: the reduce steps' (in), then the finished chunks' (ag)][block]; on n cards kinds 0..n-2 are in
@@ -3012,6 +3264,10 @@ void copy_many(const CopyJob* jobs, int n, void* st) {
 
 }  // namespace fnx
 
+#if FNX_KPART == 1 || FNX_KPART == 99
+#include "vhead_bitplane_split.cuh"
+#endif
+
 #if FNX_KPART == 0
 namespace fnx {
 namespace {
@@ -3091,6 +3347,70 @@ __global__ void __launch_bounds__(HD) k_attn_prep_append(float* qg, float* k, co
         return;
     }
     cache[kvp_row(g, r) + e] = __float2half_rn(x);
+}
+
+__global__ void __launch_bounds__(HD) k_attn_prep_append_tree(float* qg, float* k, const float* v, const float* qn, const float* kn,
+                                                               __half* kc, __half* vc, KvPages g, int card, const int* pos0p, TreeSpec ts,
+                                                               float eps, Rope base, float* tree_k_save, float* tree_v_save) {
+    const int t = blockIdx.y, h = blockIdx.x + (qg ? 0 : NQH), i = threadIdx.x;
+    const int p = *pos0p + t, p_rope = *pos0p + ts.depth[t], j = p / 4;
+    __shared__ float sh[32];
+    if (h < NQH) {
+        norm_rope(qg + ((size_t) t * NQH + h) * 2 * HD, qn, p_rope, eps, base, sh);
+        return;
+    }
+    const bool is_k = h < NQH + NKVH;
+    const int kh = h - NQH - (is_k ? 0 : NKVH), e = kh * HD + i;
+    float x;
+    if (is_k) {
+        float* kr = k + ((size_t) t * NKVH + kh) * HD;
+        norm_rope(kr, kn, p_rope, eps, base, sh);
+        __syncthreads();
+        x = kr[i];
+        if (tree_k_save) tree_k_save[(size_t) t * NKVH * HD + e] = x;
+    } else {
+        x = v[(size_t) t * NKVH * HD + e];
+        if (tree_v_save) tree_v_save[(size_t) t * NKVH * HD + e] = x;
+    }
+    if (kv_card(j) != card) return;
+    const int r = kv_local_block(j) * 4 + p % 4;
+    __half* cache = is_k ? kc : vc;
+    if (g.q8) {
+        const float d = wmax(fabsf(x)) / 127.f, id = d != 0.f ? 1.f / d : 0.f;
+        reinterpret_cast<int8_t*>(cache)[kvq_row(g, r) + e] = (int8_t) roundf(x * id);
+        if ((e & 31) == 0) cache[kvq_scale(g, r) + e / KV8_GROUP] = __float2half_rn(d);
+        return;
+    }
+    cache[kvp_row(g, r) + e] = __float2half_rn(x);
+}
+
+__global__ void k_kv_commit_tree(const float* tree_k, const float* tree_v, __half* kc, __half* vc, KvPages g, int card,
+                                 const int* pos0p, TreeSpec path_spec) {
+    const int j_idx = blockIdx.y;
+    if (j_idx >= path_spec.n_nodes) return;
+    const int node = path_spec.parent[j_idx];
+    const int p = *pos0p + j_idx, jb = p / 4;
+    if (kv_card(jb) != card) return;
+    const int r = kv_local_block(jb) * 4 + p % 4;
+    if (g.q8) {
+        int8_t *kq = reinterpret_cast<int8_t*>(kc), *vq = reinterpret_cast<int8_t*>(vc);
+        const size_t at = kvq_row(g, r), sc = kvq_scale(g, r);
+        for (int e = threadIdx.x; e < NKVH * HD; e += blockDim.x) {
+            const float x[2] = {tree_k[(size_t) node * NKVH * HD + e], tree_v[(size_t) node * NKVH * HD + e]};
+#pragma unroll
+            for (int w = 0; w < 2; ++w) {
+                const float d = wmax(fabsf(x[w])) / 127.f, id = d != 0.f ? 1.f / d : 0.f;
+                (w ? vq : kq)[at + e] = (int8_t) roundf(x[w] * id);
+                if ((e & 31) == 0) (w ? vc : kc)[sc + e / KV8_GROUP] = __float2half_rn(d);
+            }
+        }
+        return;
+    }
+    const size_t at = kvp_row(g, r);
+    for (int e = threadIdx.x; e < NKVH * HD; e += blockDim.x) {
+        kc[at + e] = __float2half_rn(tree_k[(size_t) node * NKVH * HD + e]);
+        vc[at + e] = __float2half_rn(tree_v[(size_t) node * NKVH * HD + e]);
+    }
 }
 }  // namespace
 namespace {
@@ -3276,6 +3596,40 @@ void attn_prep_append(float* qg, float* k, const float* v, const float* q_norm, 
                                                                           reinterpret_cast<__half*>(vc), g, card, pos0, eps, base);
     ck_launch("attn_prep_append");
 }
+
+void attn_prep_append_tree(float* qg, float* k, const float* v, const float* q_norm, const float* k_norm, uint16_t* kc, uint16_t* vc,
+                           const KvPages& g, int card, const TreeSpec& ts, const int* pos0, float eps, Rope base, void* st,
+                           float* tree_k_save, float* tree_v_save) {
+    if (ts.n_nodes < 1 || ts.n_nodes > MAXT) throw std::runtime_error("attn_prep_append_tree: n_nodes out of range");
+    if (attn_head_split()) {
+        k_attn_prep_append_head_tree<<<dim3((qg ? ATT_OWN : 0) + 2, ts.n_nodes), HD, 0, (cudaStream_t) st>>>(
+            qg, k, v, q_norm, k_norm, reinterpret_cast<__half*>(kc), reinterpret_cast<__half*>(vc), g, pos0, ts, eps, base,
+            tree_k_save, tree_v_save);
+        ck_launch("attn_prep_append_tree heads");
+        return;
+    }
+    k_attn_prep_append_tree<<<dim3((qg ? NQH : 0) + 2 * NKVH, ts.n_nodes), HD, 0, (cudaStream_t) st>>>(
+        qg, k, v, q_norm, k_norm, reinterpret_cast<__half*>(kc), reinterpret_cast<__half*>(vc), g, card, pos0, ts, eps, base,
+        tree_k_save, tree_v_save);
+    ck_launch("attn_prep_append_tree");
+}
+
+void kv_commit_tree(const float* tree_k, const float* tree_v, uint16_t* kc, uint16_t* vc, const KvPages& g, int card,
+                    const int* pos0, const int* path_nodes, int k_path, void* st) {
+    if (k_path < 1 || k_path > MAXT) throw std::runtime_error("kv_commit_tree: k_path out of range");
+    TreeSpec path_spec{};
+    path_spec.n_nodes = k_path;
+    for (int i = 0; i < k_path; ++i) path_spec.parent[i] = path_nodes[i];
+    if (attn_head_split()) {
+        k_kv_commit_head_tree<<<dim3(1, k_path), 256, 0, (cudaStream_t) st>>>(
+            tree_k, tree_v, reinterpret_cast<__half*>(kc), reinterpret_cast<__half*>(vc), g, pos0, path_spec);
+        ck_launch("kv_commit_tree heads");
+        return;
+    }
+    k_kv_commit_tree<<<dim3(1, k_path), 256, 0, (cudaStream_t) st>>>(
+        tree_k, tree_v, reinterpret_cast<__half*>(kc), reinterpret_cast<__half*>(vc), g, card, pos0, path_spec);
+    ck_launch("kv_commit_tree");
+}
 void attn_prep_append_lanes(float* qg, float* k, const float* v, const float* q_norm, const float* k_norm, uint16_t* kc, uint16_t* vc,
                             const KvPages& g, int card, const LaneRows& lr, int T, float eps, Rope base, void* st) {
     if (!attn_head_split()) throw std::runtime_error("attn_prep_append_lanes requires FNX_ATTN_HEAD_SPLIT");
@@ -3318,16 +3672,23 @@ void gdn_core(const float* qkvz, const float* ab, float* hist, const float* conv
         return (int) value;
     }();
     static const bool gdn_coal = env_flag("FNX_GDN_COALESCED");
+    static const bool gdn_nobar = env_flag("FNX_GDN_NOBAR");
 #define FNX_GDN(t) \
     if (gdn_coal) { \
         if (replay_log) k_gdn_core<t, true, true><<<nv * GDN_Q, GDN_THREADS, 0, s>>>(qkvz, ab, hist, convw, dt, a, nw, S, y, ctl, scratch, snap, hsnap, nk, nv, vmap, eps, tq, td, y32, GdnLanes{}, replay_log); \
         else k_gdn_core<t, false, true><<<nv * GDN_Q, GDN_THREADS, 0, s>>>(qkvz, ab, hist, convw, dt, a, nw, S, y, ctl, scratch, snap, hsnap, nk, nv, vmap, eps, tq, td, y32, GdnLanes{}); \
+    } else if (gdn_nobar) { \
+        if (replay_log) k_gdn_core_nobar<t, true><<<nv * 2, 512, 0, s>>>(qkvz, ab, hist, convw, dt, a, nw, S, y, ctl, scratch, snap, hsnap, nk, nv, vmap, eps, tq, td, y32, GdnLanes{}, replay_log); \
+        else k_gdn_core_nobar<t, false><<<nv * 2, 512, 0, s>>>(qkvz, ab, hist, convw, dt, a, nw, S, y, ctl, scratch, snap, hsnap, nk, nv, vmap, eps, tq, td, y32, GdnLanes{}); \
     } else if (replay_log && eight_parts && t >= eight_min_t) k_gdn_core_8<t, true><<<nv * GDN_Q, 256, 0, s>>>(qkvz, ab, hist, convw, dt, a, nw, S, y, ctl, scratch, snap, hsnap, nk, nv, vmap, eps, tq, td, y32, GdnLanes{}, replay_log); \
     else if (replay_log) k_gdn_core<t, true><<<nv * GDN_Q, GDN_THREADS, 0, s>>>(qkvz, ab, hist, convw, dt, a, nw, S, y, ctl, scratch, snap, hsnap, nk, nv, vmap, eps, tq, td, y32, GdnLanes{}, replay_log); \
     else k_gdn_core<t><<<nv * GDN_Q, GDN_THREADS, 0, s>>>(qkvz, ab, hist, convw, dt, a, nw, S, y, ctl, scratch, snap, hsnap, nk, nv, vmap, eps, tq, td, y32, GdnLanes{})
 #else
     if (replay_log) throw std::runtime_error("GDN replay requires the Flash-Next HIP build");
-#define FNX_GDN(t) k_gdn_core<t><<<nv * GDN_Q, GDN_THREADS, 0, s>>>(qkvz, ab, hist, convw, dt, a, nw, S, y, ctl, scratch, snap, hsnap, nk, nv, vmap, eps, tq, td, y32, GdnLanes{})
+    static const bool gdn_nobar = env_flag("FNX_GDN_NOBAR");
+#define FNX_GDN(t) \
+    if (gdn_nobar) k_gdn_core_nobar<t, false><<<nv * 2, 512, 0, s>>>(qkvz, ab, hist, convw, dt, a, nw, S, y, ctl, scratch, snap, hsnap, nk, nv, vmap, eps, tq, td, y32, GdnLanes{}); \
+    else k_gdn_core<t><<<nv * GDN_Q, GDN_THREADS, 0, s>>>(qkvz, ab, hist, convw, dt, a, nw, S, y, ctl, scratch, snap, hsnap, nk, nv, vmap, eps, tq, td, y32, GdnLanes{})
 #endif
     switch (T) {
         case 1: FNX_GDN(1); break;
@@ -3404,6 +3765,18 @@ void gdn_core_segs(const float* qkvz, const float* ab, const float* convw, const
     }
 #undef FNX_GDN
     ck_launch("gdn_core_segs");
+}
+
+void gdn_core_tree(const float* qkvz, const float* ab, const float* hist, const float* convw, const float* dt, const float* a,
+                   const float* nw, const float* S, void* yq, const int* ctl, float* scratch, float* snap, float* hsnap,
+                   const TreeSpec& ts, int nk, int nv, const int* vmap, float eps, void* st, float* y32) {
+    if (ts.n_nodes < 1 || ts.n_nodes > MAXT) throw std::runtime_error("gdn_core_tree: n_nodes out of range");
+    int8_t* tq;
+    float* td;
+    twin_of(yq, nv * HS, tq, td);
+    k_gdn_core_tree<<<nv * GDN_Q, GDN_THREADS, 0, (cudaStream_t) st>>>(
+        qkvz, ab, hist, convw, dt, a, nw, S, (block_q8_1*) yq, ctl, scratch, snap, hsnap, ts, nk, nv, vmap, eps, tq, td, y32);
+    ck_launch("gdn_core_tree");
 }
 
 static void gdn_prompt_impl(const float* qkvz, const float* ab, float* hist, const float* convw, const float* dt, const float* a, const float* nw,

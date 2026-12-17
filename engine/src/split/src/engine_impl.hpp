@@ -58,6 +58,7 @@ struct CardBuf {
     float* best_v;
     int* best_i;
     unsigned long long* am_keys;      // argmax's per-row keys
+    VHeadBp* vhead_bp = nullptr;      // opt-in FNX_LM_HEAD_BITPLANE exact 2-stage bit-plane head
     // state
     std::vector<float*> S, chist;
     std::vector<uint16_t*> kc, vc;   // f16: each attention layer's K and V in the paged pool (its offsets in a page)
@@ -75,6 +76,11 @@ struct CardBuf {
     // what commit() cuts a window back to: the state after each row, each kept count's histories
     std::vector<float*> snap, hsnap;
     std::vector<float*> gdn_updates;
+    std::vector<float*> tree_snap, tree_hsnap;   // lazy tree verify buffers (FNX_TREE_VERIFY=1)
+    float* tree_ple_hsnap = nullptr;
+    std::vector<float*> tree_k, tree_v, tree_qsa_y;
+    int* tree_ctl = nullptr;
+    const int** tree_pos_ptrs = nullptr;
     GdnReplayJob* gdn_replay_jobs = nullptr;
     int gdn_replay_layers = 0;
     // every recurrent layer's snap in one block: between a commit and the next verify nothing reads it, so the prompt

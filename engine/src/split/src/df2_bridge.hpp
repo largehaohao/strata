@@ -48,6 +48,8 @@ public:
     static void tap(const float* R, const float* bo, const float* inj, int rows, int slot, float* out, int64_t out_stride, void* stream);
     // block-input window taps (--draft-tap block-input): `mixed` [rows][kNEmbd] (the next layer's attention input) -> out slot
     static void tap_rows(const float* mixed, int rows, int slot, float* out, int64_t out_stride, void* stream);
+    // strided landmark prompt tap (FNX_PF_DF2_TAP_STRIDED=1): rows rows at step `stride` -> out slot
+    static void tap_rows_strided(const float* mixed, int rows, int stride, int slot, float* out, int64_t out_stride, void* stream);
 
     float* landing(int lane) const;   // [kRows][kTaps][kNEmbd] on the drafter's card: the rows a draft() reads (its graphs are captured on it)
     void* stream(int lane) const;
@@ -66,6 +68,23 @@ public:
     }
     bool finish(int lane, int32_t* drafts, float* probs, std::string& err, int32_t* cand_toks = nullptr, float* cand_scores = nullptr);   // kDrafts of each
     bool draft_block_only(int lane, int64_t s, int anchor, int32_t* drafts, float* probs, std::string& err);
+    struct Tree16Result {
+        int n_nodes = 0;
+        int32_t tok[16] = {};
+        int32_t parent[16] = {};
+        int32_t depth[16] = {};
+        uint32_t anc_mask[16] = {};
+        float reach[16] = {};
+        float draft_p[16] = {};
+    };
+    void set_tree16_mode(bool on, bool tail_sink = true);
+    bool last_tree16(int lane, Tree16Result& out) const;
+    bool has_eagle_proj() const;
+    bool draft_block_eagle(int lane, int64_t s_start, const int32_t* prefix_toks, int src_row0, int n_prefix,
+                           int n_draft_kv, int32_t* drafts, float* probs, int& n_out, std::string& err);
+    bool draft_block_2branch(int lane, int64_t s0, const int32_t* pfx0, int64_t s1, const int32_t* pfx1, int n_prefix,
+                             Tree16Result& out0, Tree16Result& out1, std::string& err,
+                             bool refresh_sparse_kv = false, bool use_eagle = false, int src_row0 = 0, int n_draft_kv = 0);
     bool sparse_kv_enabled() const;
     void reset_long_pool(int lane, int prompt_stride = 1);
     bool context_long(int lane, const float* taps_dev, int64_t n, int64_t pos0, int stride, std::string& err);

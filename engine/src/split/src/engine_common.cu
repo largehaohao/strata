@@ -934,6 +934,173 @@ void Engine::commit(int n) {
     pending_.clear();
 }
 
+std::vector<int> Engine::verify_tree(const std::vector<int>& tokens, const std::vector<int>& parents) {
+    const int T = (int) tokens.size();
+    if (!pending_.empty() || !rows_pending_.lanes.empty() || tree_pending_.n_nodes != 0)
+        throw std::runtime_error("verify_tree: previous window is not committed");
+    if (T < 1 || T > MAXT || (int) parents.size() != T)
+        throw std::runtime_error("verify_tree: invalid tree size");
+    if (parents[0] != -1) throw std::runtime_error("verify_tree: root parent must be -1");
+    if (pos_ + T > max_ctx_) throw std::runtime_error("verify_tree: context full");
+
+    TreeSpec ts{};
+    ts.n_nodes = T;
+    ts.parent[0] = -1;
+    ts.depth[0] = 0;
+    ts.anc_mask[0] = 1u;
+    for (int t = 1; t < T; ++t) {
+        const int p = parents[(size_t) t];
+        if (p < 0 || p >= t) throw std::runtime_error("verify_tree: non-topological parent");
+        ts.parent[t] = p;
+        ts.depth[t] = ts.depth[p] + 1;
+        ts.anc_mask[t] = (uint16_t) (ts.anc_mask[p] | (1u << t));
+    }
+
+    arena_churn();
+    ensure_pages(pos_ + T);
+    ensure_tree_scratch();
+    const auto t0 = std::chrono::steady_clock::now();
+    if (!h_.R0) {
+        h_.R0 = halloc<float>((size_t) MAXT * ROW_W);
+        h_.ctl = halloc<int>(2);
+    }
+    if (!h_.bv) {
+        h_.bv = halloc<float>(NCARD * MAXT);
+        h_.bi = halloc<int>(NCARD * MAXT);
+        h_.err = halloc<unsigned>(NCARD);
+    }
+    embed_tree(tokens, ts);
+    const auto t1 = std::chrono::steady_clock::now();
+
+    h_.ctl[0] = pos_;
+    h_.ctl[1] = (int) take_tags(1);
+    float* bv = h_.bv;
+    int* bi = h_.bi;
+    auto each = [&](auto&& f) {
+        for (int c = 0; c < NCARD; ++c) {
+            ck(cudaSetDevice(cb_[c]->dev), "set");
+            f(c, *cb_[c], m_.cards[c]);
+        }
+    };
+    each([&](int, CardBuf& b, const CardW&) {
+        ck(cudaEventRecord(b.ev0, b.st), "event");
+        rows_upload(b, T);
+        ck(cudaMemcpyAsync(b.ctl, h_.ctl, 2 * sizeof(int), cudaMemcpyHostToDevice, b.st), "ctl");
+    });
+    enqueue_tree(ts);
+    each([&](int c, CardBuf& b, const CardW&) {
+        ck(cudaMemcpyAsync(&bv[c * T], b.best_v, T * 4, cudaMemcpyDeviceToHost, b.st), "best v");
+        ck(cudaMemcpyAsync(&bi[c * T], b.best_i, T * 4, cudaMemcpyDeviceToHost, b.st), "best i");
+        ck(cudaMemcpyAsync(&h_.err[c], b.ring.err, sizeof(unsigned), cudaMemcpyDeviceToHost, b.st), "window err");
+        ck(cudaEventRecord(b.ev1, b.st), "event");
+    });
+    unsigned err = 0;
+    float gpu_ms = 0.f;
+    each([&](int c, CardBuf& b, const CardW&) {
+        ck(cudaStreamSynchronize(b.st), "tree sync");
+        err |= h_.err[c];
+        float ms = 0.f;
+        ck(cudaEventElapsedTime(&ms, b.ev0, b.ev1), "event time");
+        gpu_ms = std::max(gpu_ms, ms);
+        last_card_ms[c] = ms;
+    });
+    if (const char* e = window_error(err, false)) throw std::runtime_error(std::string("verify_tree: ") + e);
+
+    std::vector<int> out(T);
+    for (int t = 0; t < T; ++t) {
+        int best = 0;
+        for (int c = 1; c < NCARD; ++c)
+            if (bv[c * T + t] > bv[best * T + t]) best = c;
+        out[(size_t) t] = bi[best * T + t];
+    }
+    tree_pending_ = ts;
+    tree_tokens_pending_ = tokens;
+    last_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+    last_embed_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
+    last_gpu_ms = gpu_ms;
+    return out;
+}
+
+void Engine::commit_tree(const std::vector<int>& path_nodes) {
+    const int T = tree_pending_.n_nodes;
+    const int k_path = (int) path_nodes.size();
+    if (T == 0) throw std::runtime_error("commit_tree: no tree pending");
+    if (k_path < 1 || k_path > T || path_nodes[0] != 0) throw std::runtime_error("commit_tree: invalid path");
+    for (int j = 0; j < k_path; ++j) {
+        if (path_nodes[(size_t) j] < 0 || path_nodes[(size_t) j] >= T) throw std::runtime_error("commit_tree: node out of range");
+        if (j > 0 && path_nodes[(size_t) j] <= path_nodes[(size_t) j - 1])
+            throw std::runtime_error("commit_tree: path_nodes must be strictly increasing");
+    }
+
+    const int win = path_nodes.back();
+    const unsigned wrote = (tag_ & 1u) ^ 1u;
+    const int CJ = 2 * NL + HIST_JOBS + 4;
+    if (!h_.commit_jobs) h_.commit_jobs = halloc<CopyJob>((size_t) NCARD * CJ);
+    for (CardBuf* b : cb_)
+        if (!b->commit_jobs) {
+            ck(cudaSetDevice(b->dev), "set");
+            b->commit_jobs = dalloc<CopyJob>(CJ);
+            ck(cudaEventCreateWithFlags(&b->commit_ev, cudaEventDisableTiming), "commit event");
+            own_event(b->commit_ev);
+        }
+    on_cards([&](int c) {
+        CardBuf& b = *cb_[c];
+        const CardW& w = m_.cards[c];
+        const size_t sbytes = (size_t) w.nv() * HS * HS * 4, hfloats = (size_t) 3 * w.conv_ch();
+        for (int j = 0; j < k_path; ++j) {
+            const int src = path_nodes[(size_t) j];
+            if (src != j) {
+                ck(cudaMemcpyAsync(b.R + (size_t) j * D, b.R + (size_t) src * D,
+                                   (size_t) D * sizeof(float), cudaMemcpyDeviceToDevice, b.st), "tree R compact");
+            }
+        }
+#if FNX_DF2
+        if (c == 0 && df2_ && df2_tapw_) {
+            const size_t tap_floats = (size_t) df2::kTaps * df2::kNEmbd;
+            for (int j = 0; j < k_path; ++j) {
+                const int src = path_nodes[(size_t) j];
+                if (src != j) {
+                    ck(cudaMemcpyAsync(df2_tapw_ + (size_t) j * tap_floats, df2_tapw_ + (size_t) src * tap_floats,
+                                       tap_floats * sizeof(float), cudaMemcpyDeviceToDevice, b.st), "tree df2 tap compact");
+                }
+            }
+        }
+#endif
+        ck(cudaEventSynchronize(b.commit_ev), "commit table");
+        CopyJob* jobs = static_cast<CopyJob*>(h_.commit_jobs) + (size_t) c * CJ;
+        int k = 0;
+        for (int l = 0; l < NL; ++l) {
+            if (!is_attn(l)) {
+                jobs[k++] = {b.S[l], b.tree_snap[l] + (size_t) win * w.nv() * HS * HS, sbytes};
+                jobs[k++] = {b.chist[l] + wrote * hfloats, b.tree_hsnap[l] + (size_t) win * hfloats, hfloats * 4};
+            } else {
+                kv_commit_tree(b.tree_k[l], b.tree_v[l], b.kc[l], b.vc[l], b.pg, b.att_ring.card,
+                               b.ctl, path_nodes.data(), k_path, b.st);
+                if (b.tree_qsa_y[l]) {
+                    const size_t row_bytes = (size_t) qsa_rows() * sizeof(float);
+                    for (int j = 0; j < k_path; ++j) {
+                        ck(cudaMemcpyAsync(b.qsa_y + (size_t) j * qsa_rows(),
+                                           b.tree_qsa_y[l] + (size_t) path_nodes[(size_t) j] * qsa_rows(),
+                                           row_bytes, cudaMemcpyDeviceToDevice, b.st), "tree qsa copy");
+                    }
+                    const LayerW& L = w.L[l];
+                    qsa_index(b.qsa_y, L.idx_qn, L.idx_kn, b.qsa_ring[l], b.qsa_pooled[l], b.pg, b.qsa_q,
+                              b.ctl, k_path, m_.eps, rope_of(b.mrope), b.st);
+                }
+            }
+        }
+        jobs[k++] = {b.ple_hist, b.tree_ple_hsnap + (size_t) win * 9 * D, (size_t) 9 * D * sizeof(float)};
+        ck(cudaMemcpyAsync(b.commit_jobs, jobs, (size_t) k * sizeof(CopyJob), cudaMemcpyHostToDevice, b.st), "commit tree jobs");
+        ck(cudaEventRecord(b.commit_ev, b.st), "commit tree event");
+        copy_many(b.commit_jobs, k, b.st);
+    });
+    for (int idx : path_nodes) history_.push_back(tree_tokens_pending_[(size_t) idx]);
+    pos_ += k_path;
+    l39_qsa_valid_ = false;
+    tree_pending_ = TreeSpec{};
+    tree_tokens_pending_.clear();
+}
+
 std::vector<float> Engine::last_logits(int T) const {
     const int vocab = m_.cards[NCARD - 1].v1;
     std::vector<float> out((size_t) T * vocab);
@@ -2352,6 +2519,11 @@ void Engine::df2_chain2(int lane, long s, int anchor, int* tokens, float* probs)
         throw std::runtime_error("dflash2 chain2: " + err);
 }
 
+bool Engine::df2_tree16_last(int lane, df2::Bridge::Tree16Result& out) const {
+    if (!df2_) return false;
+    return df2_->last_tree16(lane, out);
+}
+
 void Engine::df2_draft(std::vector<Df2Req>& reqs) {
     if (!df2_) throw std::runtime_error("df2_draft: no DFlash2 attached");
     const auto t0 = std::chrono::steady_clock::now();
@@ -2417,6 +2589,7 @@ Engine::Df2Info Engine::df2_info(int) const { return {}; }
 void Engine::df2_catch_up(int, int) {}
 void Engine::df2_draft(std::vector<Df2Req>&) { throw std::runtime_error("this engine was built without DFlash2"); }
 void Engine::df2_chain2(int, long, int, int*, float*) { throw std::runtime_error("this engine was built without DFlash2"); }
+bool Engine::df2_tree16_last(int, df2::Bridge::Tree16Result&) const { return false; }
 void Engine::df2_defer(const Df2Req&) {}
 void Engine::df2_flush_long_landmarks(int) {}
 #endif

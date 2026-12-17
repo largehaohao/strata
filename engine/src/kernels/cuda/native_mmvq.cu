@@ -1885,7 +1885,11 @@ struct IlQ4K {
 #if defined(__HIPCC__) && defined(_WIN32)  // the Windows HIP clang refuses std::memcpy in device code
         { half2 h; __builtin_memcpy(&h, &dm, 4); r.dm = h; }
 #else
+#if defined(__HIPCC__) && defined(_WIN32)
+        { half2 h; __builtin_memcpy(&h, &dm, 4); r.dm = h; }
+#else
         { half2 h; std::memcpy(&h, &dm, 4); r.dm = h; }
+#endif
 #endif
         return r;
     }
@@ -1980,7 +1984,11 @@ struct IlQ5K {
 #if defined(__HIPCC__) && defined(_WIN32)  // the Windows HIP clang refuses std::memcpy in device code
         { half2 h; __builtin_memcpy(&h, &dm, 4); r.dm = h; }
 #else
+#if defined(__HIPCC__) && defined(_WIN32)
+        { half2 h; __builtin_memcpy(&h, &dm, 4); r.dm = h; }
+#else
         { half2 h; std::memcpy(&h, &dm, 4); r.dm = h; }
+#endif
 #endif
         return r;
     }

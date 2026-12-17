@@ -640,13 +640,16 @@ Finish Session::generate(int max_new, const Sampling& s, const std::function<voi
     };
     int x = prompt_.back();
     std::vector<int> drafts;
+    std::vector<int> draft_parents;   // empty unless tree verify (FNX_TREE_VERIFY=1) has non-linear parents for drafts
     std::vector<Dist> qs;   // per draft, the distribution it was drawn from; empty: a fixed draft (lookup, argmax)
     bool mtp_round = false;   // the drafts are an MTP chain (its acceptance feeds chain_len)
     int mtp_chains = 0;
     int mtp_kv_filled = 0;    // count of positions from next round's p already written into MTP K/V by prior chain
+    static const bool tree_verify = env_flag("FNX_TREE_VERIFY");
+    static const bool tree_mtp_top2 = env_flag("FNX_TREE_MTP_TOP2");
     auto draft_one = [&](int T, bool from_main, int src_row, const std::vector<int>& toks, int pos0,
-                         const Engine::Penalties::Row* pen, Dist& q) {
-        int d = e_.draft(T, from_main, src_row, toks, pos0, pen, samp_drafts);
+                         const Engine::Penalties::Row* pen, Dist& q, bool force_cands = false) {
+        int d = e_.draft(T, from_main, src_row, toks, pos0, pen, samp_drafts || force_cands);
         st.draft_ms += e_.last_draft_ms, st.draft_gpu_ms += e_.last_draft_gpu_ms, ++st.draft_calls;
         q = Dist{};
         if (samp_drafts) {
@@ -668,13 +671,23 @@ Finish Session::generate(int max_new, const Sampling& s, const std::function<voi
         // drafts that would run past the context are cut; a window must fit at least its first row
         const int room = e_.max_ctx() - e_.pos() - 1;
         if (room < 0) break;
-        if ((int) drafts.size() > room) drafts.resize(room), qs.resize(room);
+        if ((int) drafts.size() > room) {
+            drafts.resize(room), qs.resize(room);
+            if (!draft_parents.empty()) draft_parents.resize(room);
+        }
         std::vector<int> rows{x};
         rows.insert(rows.end(), drafts.begin(), drafts.end());
         const int p = e_.pos();
         const auto tv = std::chrono::steady_clock::now();
+        const bool do_tree = tree_verify && !sample && !draft_parents.empty();
+        std::vector<int> tree_parents, win_path;
+        if (do_tree) {
+            tree_parents.reserve(rows.size());
+            tree_parents.push_back(-1);
+            tree_parents.insert(tree_parents.end(), draft_parents.begin(), draft_parents.end());
+        }
         Engine::Penalties pen;
-        if (window) {
+        if (window && !do_tree) {
             pen.rows.reserve(rows.size());
             for (size_t j = 0; j < rows.size(); ++j) {
                 if (j) window->append_draft(rows[j]);
@@ -684,7 +697,25 @@ Finish Session::generate(int max_new, const Sampling& s, const std::function<voi
         }
         Engine::Candidates cand;
         std::vector<int> o;
-        if (fused_sample) {
+        if (do_tree) {
+            std::vector<int> o_raw = e_.verify_tree(rows, tree_parents);
+            win_path.push_back(0);
+            o.push_back(o_raw[0]);
+            int u = 0;
+            for (;;) {
+                int next_v = -1;
+                for (int v = u + 1; v < (int) rows.size(); ++v) {
+                    if (tree_parents[(size_t) v] == u && rows[(size_t) v] == o_raw[(size_t) u]) {
+                        next_v = v;
+                        break;
+                    }
+                }
+                if (next_v < 0) break;
+                win_path.push_back(next_v);
+                o.push_back(o_raw[(size_t) next_v]);
+                u = next_v;
+            }
+        } else if (fused_sample) {
             cand = e_.verify_sampled(rows, pen);
             o.resize(rows.size());
         } else {
@@ -708,7 +739,9 @@ Finish Session::generate(int max_new, const Sampling& s, const std::function<voi
         if (dink_on && mtp_round && !df2 && !drafts.empty())
             dink.observe_round((int) drafts.size(), prev_mtp_draft_ms + ver_ms);
         int n = 1;
-        if (!sample) {
+        if (do_tree) {
+            n = (int) o.size();
+        } else if (!sample) {
             while (n < (int) rows.size() && rows[n] == o[n - 1]) ++n;
         } else {
             // speculative sampling: draft rows[j + 1], drawn from q_j (a fixed draft: q_j is all on it), stands with
@@ -744,7 +777,8 @@ Finish Session::generate(int max_new, const Sampling& s, const std::function<voi
         }
         if (mtp_round) {   // chain position j was reached if every draft before it stood
             const int acc = n - 1;
-            for (int j = 0; j < (int) drafts.size() && j <= acc; ++j) {
+            const int n_stat = std::min((int) drafts.size(), MAXT - 1);
+            for (int j = 0; j < n_stat && j <= acc; ++j) {
                 tried[(size_t) j] = tried[(size_t) j] * decay + 1.0;
                 stood[(size_t) j] = stood[(size_t) j] * decay + (j < acc ? 1.0 : 0.0);
             }
@@ -776,7 +810,13 @@ Finish Session::generate(int max_new, const Sampling& s, const std::function<voi
             }
         }
         const auto tc = std::chrono::steady_clock::now();
-        e_.commit(used);
+        if (do_tree) {
+            win_path.resize((size_t) used);
+            e_.commit_tree(win_path);
+        } else {
+            e_.commit(used);
+        }
+        draft_parents.clear();
         st.commit_ms += ms_since(tc);
         ++st.rounds;
         st.drafts_offered += (long) drafts.size();
@@ -863,6 +903,24 @@ Finish Session::generate(int max_new, const Sampling& s, const std::function<voi
             }
             v3_lookup_round = false;
             static const bool df2_chain2_on = env_flag("FNX_DF2_CHAIN2");
+            if (tree_verify && !sample) {
+                df2::Bridge::Tree16Result tr;
+                if (e_.df2_tree16_last(lane_, tr) && tr.n_nodes > 1 && tr.n_nodes <= MAXT) {
+                    const int next_room_df2 = std::min({MAXT - 1, e_.max_ctx() - e_.pos() - 1, max_new - produced - 1});
+                    const int take = std::min(tr.n_nodes - 1, next_room_df2);
+                    if (take > 0) {
+                        mtp_round = true;
+                        drafts.resize((size_t) take);
+                        draft_parents.resize((size_t) take);
+                        for (int j = 0; j < take; ++j) {
+                            drafts[(size_t) j] = tr.tok[j + 1];
+                            draft_parents[(size_t) j] = tr.parent[j + 1];
+                        }
+                        qs.assign(drafts.size(), Dist{});
+                        continue;
+                    }
+                }
+            }
             const int df2_cap = (df2_chain2_on && !sample && K_ > df2::kDrafts)
                 ? std::min({K_, MAXT - 1, 2 * df2::kDrafts})
                 : std::min(K_, df2::kDrafts);
@@ -931,8 +989,19 @@ Finish Session::generate(int max_new, const Sampling& s, const std::function<voi
         }
         const auto td0 = std::chrono::steady_clock::now();
         const auto* draft_pen = pen_drafts ? &window->row : nullptr;
+        const bool want_top2 = tree_verify && tree_mtp_top2 && !sample && !penalize;
         Dist q1;
-        const int d1 = draft_one(dt, true, 0, std::vector<int>(o.begin(), o.begin() + used), p, draft_pen, q1);
+        const int d1 = draft_one(dt, true, 0, std::vector<int>(o.begin(), o.begin() + used), p, draft_pen, q1, want_top2);
+        int d2 = -1;
+        if (want_top2 && !e_.last_draft_cands.empty()) {
+            auto cands_sorted = e_.last_draft_cands;
+            std::sort(cands_sorted.begin(), cands_sorted.end(), [](const auto& a, const auto& b) {
+                return a.first > b.first || (a.first == b.first && a.second < b.second);
+            });
+            for (const auto& kv : cands_sorted) {
+                if (kv.second != d1) { d2 = kv.second; break; }
+            }
+        }
         if (!speculate) {
             drafts.clear(), qs.clear();
             mtp_round = false;
@@ -1019,17 +1088,48 @@ Finish Session::generate(int max_new, const Sampling& s, const std::function<voi
             const int k = !adapt ? eff_K : std::min(eff_K, chain_len(call_ms, eff_K) + (++mtp_chains % 4 ? 0 : 1));   // every 16th: code stuck at ~3
             mtp_round = true;
             drafts = {d1}, qs = {std::move(q1)};
-            // d1 also catches up committed MTP cells. Additional drafts need positions in the next verify window.
-            // At the context edge only, shorten the chain to the remaining output as well. Else retain the
-            // original RNG draws and verify shape for seeded requests.
             const int chain = k > next_room ? std::min(next_room, max_new - produced - 1) : k;
-            for (int j = 1; j < chain; ++j) {
-                if (pen_drafts) window->append_draft(drafts.back());
-                Dist q;
-                drafts.push_back(draft_one(1, false, j == 1 ? dt - 1 : 0, {drafts.back()}, p + used - 1 + j, draft_pen, q));
-                ++mtp_kv_filled;
-                qs.push_back(std::move(q));
-                if (try_lookup_mid(j, chain)) break;
+            if (want_top2) {
+                const int tree_cap = std::min({MAXT - 1, next_room, max_new - produced - 1});
+                int b0_tail = 1;
+                int b0_tok = d1;
+                draft_parents = {0};
+                if (d2 >= 0 && d2 != d1 && (int) drafts.size() < tree_cap) {
+                    drafts.push_back(d2);
+                    qs.push_back(Dist{});
+                    draft_parents.push_back(0);
+                }
+                for (int j = 1; j < chain && (int) drafts.size() < tree_cap; ++j) {
+                    Dist q;
+                    const int dj = draft_one(1, false, j == 1 ? dt - 1 : 0, {b0_tok}, p + used - 1 + j, draft_pen, q);
+                    ++mtp_kv_filled;
+                    drafts.push_back(dj);
+                    qs.push_back(std::move(q));
+                    draft_parents.push_back(b0_tail);
+                    b0_tail = (int) drafts.size();
+                    b0_tok = dj;
+                    const size_t before_lk = drafts.size();
+                    if (try_lookup_mid(j, chain)) {
+                        for (size_t m = before_lk; m < drafts.size(); ++m) {
+                            draft_parents.push_back(b0_tail);
+                            b0_tail = (int) m + 1;
+                        }
+                        break;
+                    }
+                }
+                if (draft_parents.size() <= 1) draft_parents.clear();
+            } else {
+                // d1 also catches up committed MTP cells. Additional drafts need positions in the next verify window.
+                // At the context edge only, shorten the chain to the remaining output as well. Else retain the
+                // original RNG draws and verify shape for seeded requests.
+                for (int j = 1; j < chain; ++j) {
+                    if (pen_drafts) window->append_draft(drafts.back());
+                    Dist q;
+                    drafts.push_back(draft_one(1, false, j == 1 ? dt - 1 : 0, {drafts.back()}, p + used - 1 + j, draft_pen, q));
+                    ++mtp_kv_filled;
+                    qs.push_back(std::move(q));
+                    if (try_lookup_mid(j, chain)) break;
+                }
             }
         }
         if (pen_drafts) window->discard_drafts();

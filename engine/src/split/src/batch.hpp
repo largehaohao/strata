@@ -86,6 +86,8 @@ private:
                    const std::vector<std::vector<int>>& look, const std::vector<int>& plan, const std::vector<int>& chain_room);
     bool batched_draft_ = false;
     bool batched_cost_ = false;
+    bool fair_ = false;
+    FairPlanState fair_state_;
 };
 
 }  // namespace fnx

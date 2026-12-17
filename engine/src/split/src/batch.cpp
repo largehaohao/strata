@@ -86,6 +86,7 @@ BatchDecoder::BatchDecoder(Engine& e, int K, int lookup_k, std::vector<int> eos,
     if (e_.warm_capture_ms > 0.0) capture_ms_ = e_.warm_capture_ms;   // FNX_PRECAP: the capture's measured cost, not the default
     trace_ = env_int("FNX_BATCH_TRACE", 0) != 0;
     batched_cost_ = env_flag("FNX_BATCH_COST_BATCHED");
+    fair_ = env_flag("FNX_BATCH_FAIR");
     cost_.round_ms = env_num("FNX_BATCH_ROUND_MS", cost_.round_ms);
     cost_.row_lo = env_num("FNX_BATCH_ROW_LO", cost_.row_lo);
     cost_.row_hi = env_num("FNX_BATCH_ROW_HI", cost_.row_hi);
@@ -336,20 +337,36 @@ void BatchDecoder::draft_next(const std::vector<BatchLane*>& lanes, const std::v
         std::vector<int> ids;
         for (int i : going) ids.push_back(lanes[(size_t) i]->lane);
         const std::vector<std::vector<int>> held = e_.held_layouts(ids);
-        plan = choose_rows(offers, MAXT, base, cost_, held, capture_ms_ / horizon_);
-        // what the plan would be with captures free: the same one blocked by the capture's charge SWITCH_AFTER windows
-        // in a row is a lasting preference (the first windows' priors can hold a layout that never pays), so it goes in
-        // and the capture is paid once
-        const std::vector<int> free_plan = choose_rows(offers, MAXT, base, cost_, held, 0.0);
-        if (free_plan != plan) {
-            blocked_streak_ = free_plan == blocked_ ? blocked_streak_ + 1 : 1;
-            blocked_ = free_plan;
-            if (blocked_streak_ >= SWITCH_AFTER) {
-                plan = free_plan;
+        if (fair_) {
+            FairPlanState probe_state = fair_state_;
+            plan = plan_fair_rows(offers, MAXT, base, cost_, held, capture_ms_ / horizon_, fair_state_);
+            const std::vector<int> free_plan = plan_fair_rows(offers, MAXT, base, cost_, held, 0.0, probe_state);
+            if (free_plan != plan) {
+                blocked_streak_ = free_plan == blocked_ ? blocked_streak_ + 1 : 1;
+                blocked_ = free_plan;
+                if (blocked_streak_ >= SWITCH_AFTER) {
+                    plan = free_plan;
+                    blocked_streak_ = 0;
+                }
+            } else {
                 blocked_streak_ = 0;
             }
         } else {
-            blocked_streak_ = 0;
+            plan = choose_rows(offers, MAXT, base, cost_, held, capture_ms_ / horizon_);
+            // what the plan would be with captures free: the same one blocked by the capture's charge SWITCH_AFTER windows
+            // in a row is a lasting preference (the first windows' priors can hold a layout that never pays), so it goes in
+            // and the capture is paid once
+            const std::vector<int> free_plan = choose_rows(offers, MAXT, base, cost_, held, 0.0);
+            if (free_plan != plan) {
+                blocked_streak_ = free_plan == blocked_ ? blocked_streak_ + 1 : 1;
+                blocked_ = free_plan;
+                if (blocked_streak_ >= SWITCH_AFTER) {
+                    plan = free_plan;
+                    blocked_streak_ = 0;
+                }
+            } else {
+                blocked_streak_ = 0;
+            }
         }
     }
     if (trace_) {   // FNX_BATCH_TRACE: each lane's offer (chain or lookup, reach by position) and its plan

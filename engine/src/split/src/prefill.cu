@@ -26,6 +26,8 @@
 #include <cublas_v2.h>
 #if !FNX_HIP
 #include <cublasLt.h>
+#include "cuda_sm86_opt.hpp"
+#include "gemm_ampere_i8.cuh"
 #endif
 #include <cuda.h>
 #include <cuda_fp16.h>
@@ -357,6 +359,12 @@ struct Engine::Pf {
     // streams R at the end of the pass (the draft layer reads every row of R).
     bool down_lt = false;                // the cublasLt algorithm was found (NVIDIA only; HIP never sets it, but the hyper-connection checks read it)
 #if !FNX_HIP
+    bool sm86_i8_tc = false;             // FNX_PF_SM86_I8_TC=1 (sm_86 CUDA only, off by default)
+    bool sm86_il = false;                // FNX_SM86_IL=1 (sm_86 CUDA only, off by default)
+    uint64_t sm86_x_epoch = 0;
+#if defined(__CUDACC__) && !defined(__HIPCC__)
+    ampere_i8::State sm86_i8_state;
+#endif
     // the hyper-connection down GEMM (320 x 10240, K = 10240) through cublasLt with ONE algorithm whose rows do not depend on the number of rows
     // (found at start by pf_lt_calibrate: equal to cublasGemmEx's choice at 4096 rows, and the same rows at 2048); FNX_PF_HCSPLIT only. cublasGemmEx
     // picks split-K 5 at 4096 rows and a k16 kernel at 2048, which rounds differently
@@ -444,6 +452,14 @@ void pf_gemm(Engine::Pf& p, const __half* W, int rows, int cols, const __half* X
                                            out, C, rows, cols, ldo, 0.0f, s)) return;
     if (p.native_gemm && strata_pf_gemm_narrow_f16(reinterpret_cast<const uint16_t*>(X), reinterpret_cast<const uint16_t*>(W),
                                                   out, C, rows, cols, ldo, s)) return;
+#endif
+#if !FNX_HIP && defined(__CUDACC__) && !defined(__HIPCC__)
+    if (p.sm86_i8_tc && !p.f16acc && C >= 64 && ldo >= rows &&
+        p.sm86_i8_state.run_i8(reinterpret_cast<const uint16_t*>(X), false, p.sm86_x_epoch,
+                               nullptr, reinterpret_cast<const uint16_t*>(W), false,
+                               out, C, rows, cols, ldo, 0.0f, s)) {
+        return;
+    }
 #endif
     if (p.f16acc) {
         // f16 accumulation and output (llama.cpp's COMPUTE_16F on a V100), then to f32
@@ -1014,7 +1030,14 @@ void Engine::prefill_alloc() {
             std::fprintf(stderr, "fnx: card %d: native FP32 prompt GEMM %s (unsupported shapes use BLAS)\n", c,
                          strata_pf_padded_gemm_available() ? "enabled" : "unavailable");
 #else
-        if (p->native_gemm) throw std::runtime_error("FNX_PF_GEMM requires a HIP build");
+        if (p.native_gemm) throw std::runtime_error("FNX_PF_GEMM requires a HIP build");
+        if (env_flag("FNX_PF_SM86_I8_TC") && sm86_is_sm86_dev(w.dev)) {
+            p->sm86_i8_tc = true;
+#if defined(__CUDACC__) && !defined(__HIPCC__)
+            (void) p->sm86_i8_state.init(nullptr, 0);
+#endif
+        }
+        p->sm86_il = env_flag("FNX_SM86_IL") && sm86_is_sm86_dev(w.dev);
 #endif
         const int ffs = w.ff1 - w.ff0, rs_qkvz = w.conv_ch() + w.nv() * HS;
         const size_t up_floats = std::max<size_t>((size_t) pf_c_ * D, (size_t) pf_c_ * NQH * 2 * HD / 2 + 16);
@@ -2289,12 +2312,35 @@ void Engine::prefill_pass(const std::vector<PfChunk>& chunks, bool staging, bool
                     if (df2_->sparse_kv_enabled() && df2_seg_end_ > df2::kRing && L_df2.long_buf != nullptr) {
                         const int cut = std::min(C, std::max(0, df2_seg_end_ - df2::kRing - pos0[(size_t) j]));
                         const int stride = std::max(1, L_df2.long_stride);
-                        for (int r = 0; r < cut; ++r) {
-                            const int abs_p = pos0[(size_t) j] + r;
-                            if (abs_p % stride == 0) {
-                                const long idx = (long) abs_p / stride;
-                                df2_prompt_tap_rows_buf(df2_slot_[(size_t) l], abs_p, r, 1, b, p.mixed, L_df2.long_buf, (int) (idx % df2::kRing));
-                                if (idx >= L_df2.long_hi) L_df2.long_hi = idx + 1;
+                        static const bool pf_tap_strided = env_flag("FNX_PF_DF2_TAP_STRIDED");
+                        if (pf_tap_strided && cut > 0) {
+                            const int p_base = pos0[(size_t) j];
+                            const int rem = p_base % stride;
+                            const int r0 = (rem == 0) ? 0 : (stride - rem);
+                            if (r0 < cut) {
+                                const int count = (cut - 1 - r0) / stride + 1;
+                                const long idx0 = (long) (p_base + r0) / stride;
+                                const int64_t rowf = (int64_t) df2::kTaps * df2::kNEmbd;
+                                int done = 0;
+                                while (done < count) {
+                                    const int slot_at = (int) ((idx0 + done) % df2::kRing);
+                                    const int n_chunk = std::min(count - done, df2::kRing - slot_at);
+                                    df2::Bridge::tap_rows_strided(
+                                        p.mixed + (size_t) (r0 + done * stride) * df2::kNEmbd, n_chunk, stride,
+                                        df2_slot_[(size_t) l], L_df2.long_buf + (size_t) slot_at * rowf, rowf, b.st);
+                                    done += n_chunk;
+                                }
+                                const long idx_last = idx0 + count - 1;
+                                if (idx_last >= L_df2.long_hi) L_df2.long_hi = idx_last + 1;
+                            }
+                        } else {
+                            for (int r = 0; r < cut; ++r) {
+                                const int abs_p = pos0[(size_t) j] + r;
+                                if (abs_p % stride == 0) {
+                                    const long idx = (long) abs_p / stride;
+                                    df2_prompt_tap_rows_buf(df2_slot_[(size_t) l], abs_p, r, 1, b, p.mixed, L_df2.long_buf, (int) (idx % df2::kRing));
+                                    if (idx >= L_df2.long_hi) L_df2.long_hi = idx + 1;
+                                }
                             }
                         }
                     }

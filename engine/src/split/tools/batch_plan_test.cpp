@@ -187,6 +187,59 @@ int main() {
         std::printf("an offer without its reach was taken\n");
         ++fails;
     }
+    // Fair row planner (FNX_BATCH_FAIR=1): zero starvation across offering lanes & rotating turns under tight budgets.
+    {
+        fnx::FairPlanState fst;
+        std::vector<fnx::RowOffer> starv(4);
+        starv[0].avail = 10;
+        double r0 = 1.0;
+        for (int j = 0; j < 10; ++j) starv[0].reach.push_back(r0 *= 0.98);
+        for (int i = 1; i < 4; ++i) {
+            starv[i].avail = 4;
+            double r = 1.0;
+            for (int j = 0; j < 4; ++j) starv[i].reach.push_back(r *= 0.35);
+        }
+        const double base = c.round_ms + c.rows_ms(4);
+        const std::vector<int> fd = fnx::plan_fair_rows(starv, ROWS, base, c, {}, 0.0, fst);
+        int rows = 4;
+        for (int i = 0; i < 4; ++i) {
+            rows += fd[(size_t) i];
+            if (fd[(size_t) i] < 1 || fd[(size_t) i] > starv[(size_t) i].avail) {
+                std::printf("fair anti-starvation failed: lane %d got %d\n", i, fd[(size_t) i]);
+                ++fails;
+            }
+        }
+        if (rows > ROWS) {
+            std::printf("fair anti-starvation exceeded ROWS: %d\n", rows);
+            ++fails;
+        }
+        ++cases;
+
+        // Tight budget: 12 lanes share max_rows=16 -> only 4 spare drafts; verify cursor rotation serves every lane.
+        std::vector<fnx::RowOffer> tight(12);
+        for (auto& o : tight) { o.avail = 3; o.reach = {0.9, 0.7, 0.5}; }
+        fnx::FairPlanState rot;
+        std::vector<bool> seen(12, false);
+        for (int round = 0; round < 12; ++round) {
+            const std::vector<int> d = fnx::plan_fair_rows(tight, ROWS, c.round_ms + c.rows_ms(12), c, {}, 0.0, rot);
+            int sum = 0;
+            for (size_t i = 0; i < 12; ++i) {
+                sum += d[i];
+                if (d[i] > 0) seen[i] = true;
+            }
+            if (12 + sum > ROWS) {
+                std::printf("fair tight budget overflow: %d\n", 12 + sum);
+                ++fails;
+            }
+        }
+        for (size_t i = 0; i < 12; ++i) {
+            if (!seen[i]) {
+                std::printf("fair tight budget starved lane %zu over 12 rounds\n", i);
+                ++fails;
+            }
+        }
+        ++cases;
+    }
     std::printf("%d cases, %d failures: %s\n", cases, fails, fails ? "FAIL" : "ok");
     return fails ? 1 : 0;
 }

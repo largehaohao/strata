@@ -55,6 +55,9 @@ public:
     // (1 <= n <= T): the state is cut back to after row n - 1, pos() advances by n. Every verify needs its commit.
     std::vector<int> verify(const std::vector<int>& tokens);
     void commit(int n);
+    // Opt-in tree speculative verification (FNX_TREE_VERIFY=1): verify a rooted tree and commit one winning branch
+    std::vector<int> verify_tree(const std::vector<int>& tokens, const std::vector<int>& parents);
+    void commit_tree(const std::vector<int>& path_nodes);
     // the last window's head logits, T rows of the whole vocabulary (the cards' slices put together)
     std::vector<float> last_logits(int T) const;
     // the sampler's penalties for top_tokens(): per row, each penalized token once with its count in the row's window
@@ -145,6 +148,7 @@ public:
     void df2_draft(std::vector<Df2Req>& reqs);
     // Opt-in zero-rollback 2nd-block draft (FNX_DF2_CHAIN2=1): runs block-only pass at anchor position s without modifying KV ring.
     void df2_chain2(int lane, long s, int anchor, int* tokens, float* probs);
+    bool df2_tree16_last(int lane, df2::Bridge::Tree16Result& out) const;
     // the kept rows' taps (as df2_draft takes them) put by without a drafter round: they wait in the lane's host ring and the next round replays them
     void df2_defer(const Df2Req& r);
     double last_df2_ms = 0.0;   // the wall time of the last df2_draft
@@ -407,6 +411,11 @@ private:
     struct RowsWindow {          // verify_rows()'s window until its commit_rows()
         std::vector<int> lanes, counts, tokens;
     } rows_pending_;
+    TreeSpec tree_pending_{};
+    std::vector<int> tree_tokens_pending_;
+    void ensure_tree_scratch();
+    void embed_tree(const std::vector<int>& tokens, const TreeSpec& ts);
+    void enqueue_tree(const TreeSpec& ts);
     // DFlash2 state
     df2::Bridge* df2_ = nullptr;
     bool df2_tap_block_ = false;     // --draft-tap block-input: read next layer's pre-attention `mixed` instead of FFN completed output
