@@ -172,10 +172,10 @@ int main(int argc, char** argv) {
             return false;
         };
 
-        // Match Strata server.py's INFO + READY <max_context> stop handshake
+        // Match Strata server.py's INFO + READY <max_context> stop handshake (omit batch_slots when single-slot)
         say("INFO engine=sfnx version=0.2 spec=0 arch=nemochonk cards=" + std::to_string(fnx::nc::NCARD) +
             " max_context=" + std::to_string(args.max_ctx) +
-            " batch_slots=1 vocab=" + std::to_string(model.vocab_size()) +
+            " vocab=" + std::to_string(model.vocab_size()) +
             " eos=" + std::to_string(model.eos_id()));
         say("READY " + std::to_string(args.max_ctx) + " stop");
 
@@ -203,15 +203,32 @@ int main(int argc, char** argv) {
                 join_gen();
                 engine.reset();
                 say("OK");
-            } else if (line == "VRAM") {
+            } else if (line == "VRAM" || line.rfind("VRAM ", 0) == 0) {
+                join_gen();
                 auto info = engine.vram_info();
-                std::ostringstream os;
-                os << "VRAM";
-                for (const auto& v : info) {
-                    os << " dev" << v.dev
-                       << "=" << (v.used_b >> 20) << "/" << (v.total_b >> 20) << "MiB"
-                       << "(ec_hit=" << v.ec_hits << ",miss=" << v.ec_miss << ")";
+                uint64_t total_slots = 0, total_hits = 0, total_miss = 0, total_swaps = 0;
+                uint64_t min_free_mib = UINT64_MAX;
+                std::ostringstream cards;
+                for (size_t idx = 0; idx < info.size(); ++idx) {
+                    const auto& v = info[idx];
+                    const uint64_t used_mib = v.used_b >> 20;
+                    const uint64_t free_mib = v.free_b >> 20;
+                    total_slots += (uint64_t) v.ec_vram_slots;
+                    total_hits  += v.ec_hits;
+                    total_miss  += v.ec_miss;
+                    total_swaps += v.ec_swaps;
+                    if (free_mib < min_free_mib) min_free_mib = free_mib;
+                    if (idx > 0) cards << "|";
+                    cards << v.dev << ":" << used_mib << ":" << free_mib;
                 }
+                if (min_free_mib == UINT64_MAX) min_free_mib = 0;
+                std::ostringstream os;
+                os << "VRAM expert_slots=" << total_slots
+                   << " vram_free_mib=" << min_free_mib
+                   << " cards=" << cards.str()
+                   << " ec_hits=" << total_hits
+                   << " ec_misses=" << total_miss
+                   << " ec_swaps=" << total_swaps;
                 say(os.str());
             } else if (line.rfind("BGEN ", 0) == 0 || line.rfind("BGENI ", 0) == 0) {
                 say("ERR BGEN: strata-split-nemochonk runs without --batch");

@@ -1,8 +1,9 @@
 // Dual-GPU execution engine for NemoChonk-Nano-95B-A7B MXFP4_MOE.
-// Zero peer-to-peer GPU access: cross-card reductions use page-locked host memory + abort-safe spin barrier.
+// Supports GPU-to-GPU fine-grained P2P push AllReduce (HIP when probed clean) with page-locked host fallback.
 #pragma once
 
 #include <atomic>
+#include <condition_variable>
 #include <cstdint>
 #include <functional>
 #include <memory>
@@ -31,12 +32,16 @@ struct SampleParams {
 };
 
 struct VramCardInfo {
-    int    dev       = 0;
-    size_t free_b    = 0;
-    size_t total_b   = 0;
-    size_t used_b    = 0;
-    uint64_t ec_hits = 0;
-    uint64_t ec_miss = 0;
+    int    dev              = 0;
+    size_t free_b           = 0;
+    size_t total_b          = 0;
+    size_t used_b           = 0;
+    uint64_t ec_hits        = 0;
+    uint64_t ec_miss        = 0;
+    uint64_t ec_swaps       = 0;
+    int    ec_vram_slots    = 0;
+    int    ec_total_experts = 0;
+    size_t static_vram_b    = 0;
 };
 
 class NcEngine {
@@ -74,21 +79,26 @@ public:
 
     std::vector<VramCardInfo> vram_info() const;
 
+    struct CardState;
+
 private:
     NcModel& model_;
     int max_ctx_       = 0;
     int pos_           = 0;
-    int prefill_chunk_ = PREFILL_MAX_B;
+    int prefill_chunk_ = 64;
+    bool dirty_state_  = false;
     std::vector<int> history_;
+    mutable std::vector<float> sample_buf_;
 
-    struct CardState;
     std::unique_ptr<CardState> cs_[NCARD];
 
     // Host-pinned AllReduce staging (max PREFILL_MAX_B * (N + MOE_LATENT) floats per card)
     static constexpr int AR_MAX = PREFILL_MAX_B * (N + MOE_LATENT);
-    float* ar_in_[NCARD]  = {};       // each card writes its partial sum here
-    float* ar_out_        = nullptr;  // reduced sum read by all cards
-    float* host_logits_   = nullptr;  // [VOCAB] gathered logits
+    static constexpr int P2P_AR_BLKS = 96;
+    bool    peer_on_      = false;
+    float*  ar_in_[NCARD] = {};       // host-pinned fallback staging
+    float*  ar_out_       = nullptr;  // host-pinned reduced sum
+    float*  host_logits_  = nullptr;  // [VOCAB] gathered logits
 
     // Worker thread synchronization (abort-safe so one card throwing never deadlocks the peer)
     struct Barrier {
@@ -124,6 +134,10 @@ private:
     std::atomic<Cmd> cmd_{Cmd::Idle};
     std::atomic<int> cmd_seq_{0};
     std::atomic<int> done_count_{0};
+    std::mutex cmd_mu_;
+    std::condition_variable cmd_cv_;
+    std::mutex done_mu_;
+    std::condition_variable done_cv_;
     int32_t cur_tokens_[PREFILL_MAX_B] = {};
     int     cur_batch_       = 0;
     int     cur_pos_         = 0;
@@ -135,8 +149,11 @@ private:
     std::thread workers_[NCARD];
 
     void worker_loop(int c);
+    void dispatch_cmd(Cmd c);
     void run_forward_card(int c, const int32_t* tokens, int B, int pos0, bool need_logits);
-    void allreduce_card(int c, float* d_buf, int count);
+    void run_forward_decode_body(int c, bool long_ctx, bool need_logits);
+    void allreduce_card(int c, float* d_buf, int count, int call_id);
+    void allreduce_hc_write_card(int c, const HcMix9& mix, const HcVec3& hw, int B, int upd_stride, int call_id);
 };
 
 }  // namespace fnx::nc

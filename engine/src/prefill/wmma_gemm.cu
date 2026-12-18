@@ -46,7 +46,7 @@ using v8fp32 = float __attribute__((ext_vector_type(8)));
 // below (gfx1100 / 1101 / 1102 / 1103 / 1150 / 1151): a gfx11 part outside the list (gfx1152) has no device code
 // here, so it takes the hipBLASLt / hipBLAS paths instead of running a kernel that is not there.  Cached per device
 // (hipGetDeviceProperties is not cheap, and a mixed-GPU box has more than one answer).
-static bool strata_wmma_gfx11_device() {
+bool strata_wmma_gfx11_device() {
     static std::atomic<int> cache[64];   // 0 unknown, 1 yes, 2 no
     int dev = 0;
     if (hipGetDevice(&dev) != hipSuccess || dev < 0 || dev >= 64) return false;
@@ -561,9 +561,10 @@ __global__ void __launch_bounds__(256) kernel(const _Float16* __restrict__ X, co
 // WMMAs in the same k order as `kernel`: the same bits (s23/gemm_probe11.hip, memcmp). gfx1151, M 16384, both
 // operands padded: 38.0 -> 41.3 TFLOPS (N 2560 K 6144), 38.9 -> 40.9 (N 12288 K 2560), 40.3 -> 40.4 (N 10240).
 // K a multiple of 64.
-__global__ void __launch_bounds__(256) kernel_bk64(const _Float16* __restrict__ X, const _Float16* __restrict__ W,
+template<bool Quantized = false>
+__global__ void __launch_bounds__(256) kernel_bk64(const _Float16* __restrict__ X, const void* __restrict__ W,
                                                    float* __restrict__ Y, int M, int N, int K, int ldy, int accumulate,
-                                                   int ldx, int ldw) {
+                                                   int ldx, int ldw, const uint16_t* __restrict__ scales = nullptr) {
 #if defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || defined(__gfx1150__) || defined(__gfx1151__)
     constexpr int BN = 256, WN = 64, BK64 = 64, LDK64 = BK64 + 8;
     __shared__ __align__(16) _Float16 sA[BM][LDK64];
@@ -578,7 +579,21 @@ __global__ void __launch_bounds__(256) kernel_bk64(const _Float16* __restrict__ 
         return *reinterpret_cast<const uint4*>(X + (size_t) min(m0 + r, M - 1) * ldx + k0 + 8 * sq);
     };
     auto ldB = [&](int k0, int r) -> uint4 {
-        return *reinterpret_cast<const uint4*>(W + (size_t) min(n0 + r, N - 1) * ldw + k0 + 8 * sq);
+        const int n = min(n0 + r, N - 1);
+        const size_t index = (size_t) n * ldw + k0 + 8 * sq;
+        if constexpr (Quantized) {
+            using Bytes = int8_t __attribute__((ext_vector_type(8)));
+            using Halves = _Float16 __attribute__((ext_vector_type(8)));
+            Bytes q;
+            __builtin_memcpy(&q, static_cast<const int8_t*>(W) + index, sizeof(q));
+            const float scale = (float) __builtin_bit_cast(_Float16, scales[index / 32]);
+            Halves values;
+#pragma unroll
+            for (int i = 0; i < 8; ++i) values[i] = (_Float16) (scale * (float) q[i]);
+            return __builtin_bit_cast(uint4, values);
+        } else {
+            return *reinterpret_cast<const uint4*>(static_cast<const _Float16*>(W) + index);
+        }
     };
     uint4 ra0, ra1, ra2, ra3, rb0, rb1, rb2, rb3, rb4, rb5, rb6, rb7;
     auto load = [&](int k0) {
@@ -1085,7 +1100,8 @@ __global__ void __launch_bounds__(256) kernel_hcdown(const uint16_t* __restrict_
 // BK64 reuses each loaded operand over four WMMAs; the old narrow tile uses BK32.
 template<bool Quantized = false>
 __global__ void __launch_bounds__(256) kernel_narrow_bk64(const _Float16* __restrict__ X, int ldx,
-    const void* __restrict__ W, int ldw, float* __restrict__ Y, int M, int N, int K, int ldy, const uint16_t* scales = nullptr) {
+    const void* __restrict__ W, int ldw, float* __restrict__ Y, int M, int N, int K, int ldy,
+    const uint16_t* scales = nullptr, int accumulate = 0) {
 #if defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || defined(__gfx1150__) || defined(__gfx1151__)
     constexpr int BN = 128, WN = 32, TN = 2, BK64 = 64, LDK64 = BK64 + 8;
     __shared__ __align__(16) _Float16 sA[BM][LDK64];
@@ -1167,7 +1183,8 @@ __global__ void __launch_bounds__(256) kernel_narrow_bk64(const _Float16* __rest
             for (int e = 0; e < 8; ++e) {
                 const int m = m0 + 64 * wm + 16 * i + 2 * e + hi;
                 if (m < M) {
-                    Y[(size_t) m * ldy + n] = acc[i][j][e];
+                    float* y = Y + (size_t) m * ldy + n;
+                    *y = accumulate ? *y + acc[i][j][e] : acc[i][j][e];
                 }
             }
         }
@@ -1547,6 +1564,28 @@ bool strata_pf_gemm_f16_ld(const uint16_t* X, int64_t ldx, const uint16_t* W, in
     return hipGetLastError() == hipSuccess;
 }
 
+bool strata_pf_q8_gemm_f16(const uint16_t* X, const int8_t* W_q, const uint16_t* W_d, float* Y, int64_t T, int64_t N,
+                           int64_t K, int64_t ldy, float beta, void* stream) {
+    if (!X || !W_q || !W_d || !Y || T < 32 || N < 128 || K < 64 || K % 64 != 0) return false;
+    if (beta != 0.0f && beta != 1.0f) return false;
+    if (ldy <= 0) ldy = N;
+    if (ldy < N || T > (1LL << 30) || N > (1LL << 30) || K > (1LL << 30)) return false;
+    if (!strata_wmma_gfx11_device()) return false;
+    hipStream_t s = static_cast<hipStream_t>(stream);
+    const int acc = (beta == 1.0f) ? 1 : 0;
+    const int64_t mt = (T + pfg::BM - 1) / pfg::BM;
+    if (N >= 1024) {
+        const unsigned grid = (unsigned) (mt * ((N + 255) / 256));
+        pfg::kernel_bk64<true><<<grid, 256, 0, s>>>(
+            (const _Float16*) X, W_q, Y, (int) T, (int) N, (int) K, (int) ldy, acc, (int) K, (int) K, W_d);
+    } else {
+        const unsigned grid = (unsigned) (mt * ((N + 127) / 128));
+        pfg::kernel_narrow_bk64<true><<<grid, 256, 0, s>>>(
+            (const _Float16*) X, (int) K, W_q, (int) K, Y, (int) T, (int) N, (int) K, (int) ldy, W_d, acc);
+    }
+    return hipGetLastError() == hipSuccess;
+}
+
 #else
 // Non-GFX11 compilation fallback (forwards to RDNA4 gfx12 Wave32 WMMA when built with HIP)
 bool strata_pf_hcup_q8_f16(const uint16_t*, const int8_t*, const uint16_t*, const float*, const float*, const float*,
@@ -1586,6 +1625,10 @@ bool strata_pf_gemm_f16(const uint16_t* X, const uint16_t* W, float* Y, int64_t 
     (void) X; (void) W; (void) Y; (void) T; (void) N; (void) K; (void) ldy; (void) beta; (void) stream;
     return false;
 #endif
+}
+bool strata_pf_q8_gemm_f16(const uint16_t*, const int8_t*, const uint16_t*, float*, int64_t, int64_t, int64_t, int64_t,
+                           float, void*) {
+    return false;
 }
 bool strata_pf_gemm_f16_ld(const uint16_t* X, int64_t ldx, const uint16_t* W, int64_t ldw, float* Y, int64_t T,
                            int64_t N, int64_t K, int64_t ldy, float beta, void* stream) {

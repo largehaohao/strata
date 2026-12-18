@@ -18,6 +18,7 @@ namespace fnx::nc {
 
 constexpr int NCARD = FNX_NCARD;
 static_assert(NCARD == 2 || NCARD == 4, "strata-split-nemochonk supports 2 or 4 cards");
+constexpr int PREFILL_MAX_B = 512;
 
 // NemoChonk-Nano-95B-A7B canonical geometry (verified against AtomicChat MXFP4_MOE GGUF & llama.cpp PR #35028)
 constexpr int N           = 3072;    // embedding_length
@@ -76,12 +77,28 @@ constexpr int MXFP4_BLOCK_SIZE = 17;
 constexpr int QK_Q8_0_NC       = 32;
 constexpr int Q8_0_BLOCK_SIZE  = 34;
 
-// Per-expert byte sizes on a single card
-constexpr size_t EXP_UP_ROW_BYTES = (MOE_LATENT / QK_MXFP4_NC) * MXFP4_BLOCK_SIZE;     // 24 * 17 = 408 B
-constexpr size_t EXP_UP_BYTES     = (size_t) FF_EXP_CARD * EXP_UP_ROW_BYTES;           // 2048 * 408 = 835,584 B
-constexpr size_t EXP_DN_ROW_BYTES = (FF_EXP_CARD / QK_MXFP4_NC) * MXFP4_BLOCK_SIZE;    // 64 * 17 = 1,088 B
-constexpr size_t EXP_DN_BYTES     = (size_t) MOE_LATENT * EXP_DN_ROW_BYTES;            // 768 * 1088 = 835,584 B
-constexpr size_t EXP_SLOT_BYTES   = EXP_UP_BYTES + EXP_DN_BYTES;                       // 1,671,168 B (~1.594 MiB)
+// Per-expert byte sizes on a single card (Split-MXFP4 layout: contiguous 16B-aligned qs, then uint8 E8M0 scales)
+constexpr int    EXP_UP_NB           = MOE_LATENT / QK_MXFP4_NC;                    // 24
+constexpr size_t EXP_UP_QS_ROW_BYTES = (size_t) EXP_UP_NB * 16;                     // 384 B (16B-aligned)
+constexpr size_t EXP_UP_QS_BYTES     = (size_t) FF_EXP_CARD * EXP_UP_QS_ROW_BYTES;  // 786,432 B
+constexpr size_t EXP_UP_SC_BYTES     = (size_t) FF_EXP_CARD * EXP_UP_NB;            // 49,152 B
+constexpr size_t EXP_UP_ROW_BYTES    = EXP_UP_NB * MXFP4_BLOCK_SIZE;                // 408 B (raw GGUF)
+constexpr size_t EXP_UP_BYTES        = EXP_UP_QS_BYTES + EXP_UP_SC_BYTES;           // 835,584 B
+
+constexpr int    EXP_DN_NB           = FF_EXP_CARD / QK_MXFP4_NC;                   // 64
+constexpr size_t EXP_DN_QS_ROW_BYTES = (size_t) EXP_DN_NB * 16;                     // 1,024 B (16B-aligned)
+constexpr size_t EXP_DN_QS_BYTES     = (size_t) MOE_LATENT * EXP_DN_QS_ROW_BYTES;   // 786,432 B
+constexpr size_t EXP_DN_SC_BYTES     = (size_t) MOE_LATENT * EXP_DN_NB;             // 49,152 B
+constexpr size_t EXP_DN_ROW_BYTES    = EXP_DN_NB * MXFP4_BLOCK_SIZE;                // 1,088 B (raw GGUF)
+constexpr size_t EXP_DN_BYTES        = EXP_DN_QS_BYTES + EXP_DN_SC_BYTES;           // 835,584 B
+
+constexpr size_t EXP_SLOT_BYTES      = EXP_UP_BYTES + EXP_DN_BYTES;                 // 1,671,168 B (~1.594 MiB, 16B-aligned)
+
+// Split-Q8_0 matrix on device: 16B-aligned int8 weights [n_out, n_in] + uint16_t fp16 scales [n_out, n_in / 32]
+struct Q8Split {
+    const int8_t*   q = nullptr;
+    const uint16_t* d = nullptr;
+};
 
 // Layer topology loaded from GGUF metadata
 struct NcLayerMeta {

@@ -67,6 +67,8 @@ class ChatTemplate:
         self._is_inkling2 = "<|content_invoke_tool_json|>" in self.source or "tool_declare<|content_xml|>" in self.source
         from serve import qwen4_dialect as _qwen4_dialect
         self._is_qwen4 = _qwen4_dialect.is_qwen4_template(self.source)           # Qwen4-35B-A3B (serve/qwen4_dialect.py): `Reasoning effort is set to X.`, levels off / low / high / xhigh
+        from serve import nemochonk_dialect as _nemochonk_dialect
+        self._is_nemochonk = _nemochonk_dialect.is_nemochonk_template(self.source)
         self.template = env.from_string(self.source)
         self.caps = self._detect_caps()
 
@@ -88,6 +90,9 @@ class ChatTemplate:
         elif self._is_qwen4 and kwargs:
             from serve import qwen4_dialect
             kwargs = qwen4_dialect.template_kwargs(kwargs)
+        elif self._is_nemochonk:
+            from serve import nemochonk_dialect
+            kwargs = nemochonk_dialect.template_kwargs(kwargs)
         return self.template.render(messages=messages, tools=tools, add_generation_prompt=add_generation_prompt,
                                     **kwargs)
 
@@ -156,6 +161,19 @@ class ChatTemplate:
                     "supports_system_role": "strata_caps_system" in render([{"role": "system", "content": "strata_caps_system"}, user]),
                     "supports_parallel_tool_calls": hy4_calls(2),
                     "supports_preserve_reasoning": "strata_caps_reasoning" in render(history, tools)}
+        if self._is_nemochonk:
+            def nemochonk_calls(count):
+                calls = [{"name": f"strata_caps_call_{i}", "arguments": {"arg": f"strata_caps_arg_{i}"}} for i in range(count)]
+                messages = [user, {"role": "assistant", "content": "", "tool_calls": [{"function": call} for call in calls]}]
+                messages += [{"role": "tool", "content": f"strata_caps_result_{i}"} for i in range(count)] + [user]
+                prompt = render(messages, tools)
+                return all(f"[TOOL_CALLS]strata_caps_call_{i}[ARGS]" in prompt
+                           and f"strata_caps_result_{i}" in prompt for i in range(count))
+            return {"supports_tools": all(s in tool_prompt for s in ("strata_caps_call_0", "strata_caps_description", "[AVAILABLE_TOOLS]")),
+                    "supports_tool_calls": nemochonk_calls(1),
+                    "supports_system_role": "strata_caps_system" in render([{"role": "system", "content": "strata_caps_system"}, user]),
+                    "supports_parallel_tool_calls": nemochonk_calls(2),
+                    "supports_preserve_reasoning": "strata_caps_reasoning" in render(history, tools)}
         return {"supports_tools": all(s in tool_prompt for s in
                                       ("strata_caps_call_0", "strata_caps_description", "<tool_call>", "<function=")),
                 "supports_tool_calls": calls_supported(1),
@@ -219,6 +237,9 @@ def effort_kwargs(value) -> dict:
     """A reasoning effort as given by a client -> the template's kwargs."""
     if value is None or value == "":
         return {}
+    if _FAMILY == "nemochonk":
+        from serve import nemochonk_dialect
+        return nemochonk_dialect.effort_kwargs(value)
     if value is False:
         return {"reasoning_effort": "none"} if _FAMILY == "inkling2" else {"enable_thinking": False}
     if _FAMILY == "hy4":
@@ -3131,6 +3152,42 @@ class InklingOutputParser(JsonOutputParser):
         return out + super().finish(reason)
 
 
+class NemoChonkOutputParser(JsonOutputParser):
+    """The parser for Mistral 5 NemoChonk-Nano-95B-A7B: translates `[THINK]...[/THINK]` and `[TOOL_CALLS]name[ARGS]{...}`
+    via serve/nemochonk_dialect.py. Starts in content mode (`thinking=False`) because NemoChonk opens thinking explicitly with `[THINK]`."""
+
+    def __init__(self, thinking: bool = True, tools: list[dict] | None = None, stream_tools: bool = False,
+                 recover: bool = False, declared_only: bool = False, deferred: bool = False):
+        super().__init__(thinking=False, tools=tools, stream_tools=stream_tools, recover=True,
+                         declared_only=declared_only, deferred=deferred)
+        from serve import nemochonk_dialect
+        self._dialect = nemochonk_dialect.NemoChonkDialect()
+
+    @property
+    def reasoning_now(self) -> bool:
+        return self._dialect.in_think
+
+    @property
+    def clean(self) -> bool:
+        return super().clean and not self._dialect.buf and self._dialect.state == "text"
+
+    def _dispatch(self, chunks: list[tuple[str, str]]) -> list[Event]:
+        out: list[Event] = []
+        for kind, chunk in chunks:
+            if kind == "reasoning":
+                out.append(Event("reasoning", chunk))
+            elif chunk:
+                out.extend(super().feed(chunk))
+        return out
+
+    def feed(self, delta: str) -> list[Event]:
+        return self._dispatch(self._dialect.feed_channels(delta))
+
+    def finish(self, reason: str | None = None) -> list[Event]:
+        out = self._dispatch(self._dialect.feed_channels("", final=True))
+        return out + super().finish(reason)
+
+
 def parser_for_template(source: str | None):
     """The OutputParser class for a chat template's text, by the tool-call form the template documents (serve/toolformat.py):
     the JSON form gets JsonOutputParser; the XML form every Strata model ships with, templates without tools, and forms nothing
@@ -3141,4 +3198,6 @@ def parser_for_template(source: str | None):
         return Hy4OutputParser
     if kind == "inkling2":
         return InklingOutputParser
+    if kind == "nemochonk":
+        return NemoChonkOutputParser
     return JsonOutputParser if kind == "json" else OutputParser

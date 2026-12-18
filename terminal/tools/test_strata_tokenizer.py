@@ -472,3 +472,18 @@ class PreTokenizerType(unittest.TestCase):
         self.assertEqual(q4.encode("##"), [2])
         self.assertEqual(q35.encode("#a"), [0, 1])
         self.assertEqual(q35.encode("##"), [0, 0])
+
+    def test_tekken_num3_and_tekken(self):
+        self.assertEqual(ST.pre_tokenizer_kind("tekken-num3"), "tekken-num3")
+        self.assertEqual(ST.pre_tokenizer_kind("tekken"), "tekken")
+        self.assertEqual(ST.pre_tokenizer_kind("pixtral"), "tekken")
+        toks = [chr(i) for i in range(32, 127)] + ["12", "345", "#a"]
+        tn3 = ST.Tokenizer(toks, [], None, "tekken-num3")
+        tk = ST.Tokenizer(toks, [], None, "tekken")
+        self.assertTrue(tn3.ignore_merges)
+        self.assertTrue(tk.ignore_merges)
+        # tekken-num3 splits numbers into right-aligned groups of 3 digits
+        self.assertEqual(tn3._split("12345"), ["12", "345"])
+        self.assertEqual(tn3._split("1234"), ["1", "234"])
+        self.assertEqual(tk._split("123"), ["1", "2", "3"])
+        self.assertEqual(tn3.encode("#a"), [toks.index("#a")])

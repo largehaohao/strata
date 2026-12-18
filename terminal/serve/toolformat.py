@@ -30,6 +30,10 @@ def tool_format(source: str) -> str:
         return "hy4"
     if _INKLING2 in source or "tool_declare<|content_xml|>" in source:
         return "inkling2"
+    if ("[MODEL_SETTINGS]" in source and "[INST]" in source and "reasoning_effort" in source) or (
+        "[TOOL_CALLS]" in source and "[ARGS]" in source
+    ):
+        return "nemochonk"
     has_call = "<tool_call>" in source
     if has_call and _XML_OPEN.search(source) and "<parameter=" in source:
         return "xml"
@@ -44,6 +48,7 @@ def thinking_tags(source: str) -> dict:
     """The reasoning tags the template mentions: whether it writes `<think>` itself (into the generation prompt) and takes an
     `enable_thinking` switch."""
     src = source if isinstance(source, str) else ""
-    return {"has_think_tags": "<think>" in src and "</think>" in src,
-            "enable_thinking_switch": "enable_thinking" in src,
+    has_think = ("<think>" in src and "</think>" in src) or ("[THINK]" in src and "[/THINK]" in src)
+    return {"has_think_tags": has_think,
+            "enable_thinking_switch": "enable_thinking" in src or ("reasoning_effort" in src and "[MODEL_SETTINGS]" in src),
             "generation_prompt_opens_think": bool(re.search(r"add_generation_prompt.*?<think>", src, re.S))}

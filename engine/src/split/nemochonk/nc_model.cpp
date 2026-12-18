@@ -1,4 +1,4 @@
-// NemoChonk-Nano-95B-A7B dual-GPU GGUF loader & hybrid VRAM/pinned-RAM MXFP4 ExpertCache.
+// NemoChonk-Nano-95B-A7B dual-GPU GGUF loader & Bidirectional Swap-Pool MXFP4 ExpertCache.
 #include "nc_model.hpp"
 
 #include <algorithm>
@@ -56,6 +56,13 @@ HcVec3 read_hc_vec3(const fnx::Tensor& t) {
     return out;
 }
 
+float bf16_to_fp32_host(uint16_t b) {
+    const uint32_t u = (uint32_t) b << 16;
+    float f;
+    std::memcpy(&f, &u, sizeof(f));
+    return f;
+}
+
 HcMix9 read_hc_mix9(const fnx::Tensor& t) {
     if (t.ne[0] != HC || t.ne[1] != HC) {
         throw std::runtime_error("nemochonk: expected [3,3] for " + t.name);
@@ -64,6 +71,9 @@ HcMix9 read_hc_mix9(const fnx::Tensor& t) {
     if (t.type == fnx::T_F16) {
         const uint16_t* p = reinterpret_cast<const uint16_t*>(t.data);
         for (int i = 0; i < 9; ++i) out.m[i] = fp16_to_fp32_host(p[i]);
+    } else if (t.type == fnx::T_BF16) {
+        const uint16_t* p = reinterpret_cast<const uint16_t*>(t.data);
+        for (int i = 0; i < 9; ++i) out.m[i] = bf16_to_fp32_host(p[i]);
     } else if (t.type == fnx::T_F32) {
         std::memcpy(out.m, t.data, 9 * sizeof(float));
     } else {
@@ -72,8 +82,41 @@ HcMix9 read_hc_mix9(const fnx::Tensor& t) {
     return out;
 }
 
-// Upload contiguous row slice [row0, row0 + n_rows) of a Q8_0 2D tensor [n_in, n_out_full]
-uint8_t* upload_q8_rows(NcCardW& cw, const fnx::Tensor& t, int row0, int n_rows) {
+// Repack raw interleaved Q8_0 rows [n_rows, n_cols] into 16B-aligned Split-Q8_0 (int8 q + uint16_t d)
+Q8Split upload_q8_split_buf(NcCardW& cw, const uint8_t* raw, int n_rows, int n_cols, const char* name) {
+    if (n_cols <= 0 || (n_cols % 32) != 0) {
+        throw std::runtime_error(std::string("nemochonk: Q8Split n_cols must be multiple of 32 for ") + name);
+    }
+    const int nb = n_cols / 32;
+    const size_t q_bytes = (size_t) n_rows * (size_t) n_cols;
+    const size_t d_bytes = (size_t) n_rows * (size_t) nb * sizeof(uint16_t);
+    const size_t raw_rb  = (size_t) nb * Q8_0_BLOCK_SIZE;
+
+    std::vector<int8_t> hq(q_bytes);
+    std::vector<uint16_t> hd((size_t) n_rows * (size_t) nb);
+    for (int r = 0; r < n_rows; ++r) {
+        const uint8_t* src_row = raw + (size_t) r * raw_rb;
+        int8_t* dst_q = hq.data() + (size_t) r * (size_t) n_cols;
+        uint16_t* dst_d = hd.data() + (size_t) r * (size_t) nb;
+        for (int b = 0; b < nb; ++b) {
+            const uint8_t* blk = src_row + (size_t) b * Q8_0_BLOCK_SIZE;
+            std::memcpy(&dst_d[b], blk, sizeof(uint16_t));
+            std::memcpy(dst_q + (size_t) b * 32, blk + 2, 32);
+        }
+    }
+
+    Q8Split out;
+    int8_t* dq = static_cast<int8_t*>(dev_alloc(cw, q_bytes));
+    uint16_t* dd = static_cast<uint16_t*>(dev_alloc(cw, d_bytes));
+    ck(cudaMemcpy(dq, hq.data(), q_bytes, cudaMemcpyHostToDevice), name);
+    ck(cudaMemcpy(dd, hd.data(), d_bytes, cudaMemcpyHostToDevice), name);
+    out.q = dq;
+    out.d = dd;
+    return out;
+}
+
+// Upload contiguous row slice [row0, row0 + n_rows) of a Q8_0 2D tensor [n_in, n_out_full] as Split-Q8_0
+Q8Split upload_q8_rows(NcCardW& cw, const fnx::Tensor& t, int row0, int n_rows) {
     if (t.type != fnx::T_Q8_0) {
         throw std::runtime_error("nemochonk: expected Q8_0 tensor for " + t.name);
     }
@@ -81,15 +124,11 @@ uint8_t* upload_q8_rows(NcCardW& cw, const fnx::Tensor& t, int row0, int n_rows)
         throw std::runtime_error("nemochonk: Q8_0 row slice out of bounds for " + t.name);
     }
     const size_t rb = t.row_bytes();
-    const size_t bytes = (size_t) n_rows * rb;
-    uint8_t* d = static_cast<uint8_t*>(dev_alloc(cw, bytes));
-    ck(cudaMemcpy(d, t.data + (size_t) row0 * rb, bytes, cudaMemcpyHostToDevice), t.name.c_str());
-    return d;
+    return upload_q8_split_buf(cw, t.data + (size_t) row0 * rb, n_rows, (int) t.ne[0], t.name.c_str());
 }
 
-// Upload column slice [col0, col0 + n_cols) of a Q8_0 2D tensor [n_in_full, n_out]
-// col0 and n_cols must be multiples of 32.
-uint8_t* upload_q8_cols(NcCardW& cw, const fnx::Tensor& t, int col0, int n_cols) {
+// Upload column slice [col0, col0 + n_cols) of a Q8_0 2D tensor [n_in_full, n_out] as Split-Q8_0
+Q8Split upload_q8_cols(NcCardW& cw, const fnx::Tensor& t, int col0, int n_cols) {
     if (t.type != fnx::T_Q8_0) {
         throw std::runtime_error("nemochonk: expected Q8_0 tensor for " + t.name);
     }
@@ -98,21 +137,19 @@ uint8_t* upload_q8_cols(NcCardW& cw, const fnx::Tensor& t, int col0, int n_cols)
     }
     const int n_rows = (int) t.ne[1];
     const size_t src_rb = t.row_bytes();
-    const size_t dst_rb = (size_t) (n_cols / 32) * 34;
-    const size_t col_byte_off = (size_t) (col0 / 32) * 34;
+    const size_t dst_rb = (size_t) (n_cols / 32) * Q8_0_BLOCK_SIZE;
+    const size_t col_byte_off = (size_t) (col0 / 32) * Q8_0_BLOCK_SIZE;
     std::vector<uint8_t> tmp((size_t) n_rows * dst_rb);
     for (int r = 0; r < n_rows; ++r) {
         std::memcpy(tmp.data() + (size_t) r * dst_rb,
                     t.data + (size_t) r * src_rb + col_byte_off,
                     dst_rb);
     }
-    uint8_t* d = static_cast<uint8_t*>(dev_alloc(cw, tmp.size()));
-    ck(cudaMemcpy(d, tmp.data(), tmp.size(), cudaMemcpyHostToDevice), t.name.c_str());
-    return d;
+    return upload_q8_split_buf(cw, tmp.data(), n_rows, n_cols, t.name.c_str());
 }
 
 // Upload stepped head slice for GDP tensors ordered (step j in 0..GDP_R-1, head h in 0..GDP_H-1, elem in 0..stride-1)
-uint8_t* upload_q8_gdp_stepped(NcCardW& cw, const fnx::Tensor& t, int card, int rows_per_head) {
+Q8Split upload_q8_gdp_stepped(NcCardW& cw, const fnx::Tensor& t, int card, int rows_per_head) {
     if (t.type != fnx::T_Q8_0) {
         throw std::runtime_error("nemochonk: expected Q8_0 tensor for " + t.name);
     }
@@ -132,9 +169,7 @@ uint8_t* upload_q8_gdp_stepped(NcCardW& cw, const fnx::Tensor& t, int card, int 
                     t.data + (size_t) src_row0 * rb,
                     chunk_bytes);
     }
-    uint8_t* d = static_cast<uint8_t*>(dev_alloc(cw, tmp.size()));
-    ck(cudaMemcpy(d, tmp.data(), tmp.size(), cudaMemcpyHostToDevice), t.name.c_str());
-    return d;
+    return upload_q8_split_buf(cw, tmp.data(), dst_rows, (int) t.ne[0], t.name.c_str());
 }
 
 // Slice GDP ssm_conv1d [4, 16896] F32 to local channels [4, GDP_C_CARD]
@@ -186,6 +221,40 @@ float* upload_gdp_conv1d(NcCardW& cw, const fnx::Tensor& t, int card) {
     return d;
 }
 
+// Repack one expert's Up + Down MXFP4 slices into Split-MXFP4 layout (contiguous 16B-aligned qs, then E8M0 scales)
+void repack_mxfp4_expert_split(
+    const uint8_t* src_up,
+    const uint8_t* src_dn,
+    size_t full_dn_row_bytes,
+    size_t dn_col_byte_off,
+    char* dst_slot) {
+    uint8_t* up_qs = reinterpret_cast<uint8_t*>(dst_slot);
+    uint8_t* up_sc = up_qs + EXP_UP_QS_BYTES;
+    for (int r = 0; r < FF_EXP_CARD; ++r) {
+        const uint8_t* row_in = src_up + (size_t) r * EXP_UP_ROW_BYTES;
+        uint8_t* qs_out = up_qs + (size_t) r * EXP_UP_QS_ROW_BYTES;
+        uint8_t* sc_out = up_sc + (size_t) r * EXP_UP_NB;
+        for (int b = 0; b < EXP_UP_NB; ++b) {
+            const uint8_t* blk = row_in + (size_t) b * MXFP4_BLOCK_SIZE;
+            sc_out[b] = blk[0];
+            std::memcpy(qs_out + (size_t) b * 16, blk + 1, 16);
+        }
+    }
+
+    uint8_t* dn_qs = reinterpret_cast<uint8_t*>(dst_slot + EXP_UP_BYTES);
+    uint8_t* dn_sc = dn_qs + EXP_DN_QS_BYTES;
+    for (int r = 0; r < MOE_LATENT; ++r) {
+        const uint8_t* row_in = src_dn + (size_t) r * full_dn_row_bytes + dn_col_byte_off;
+        uint8_t* qs_out = dn_qs + (size_t) r * EXP_DN_QS_ROW_BYTES;
+        uint8_t* sc_out = dn_sc + (size_t) r * EXP_DN_NB;
+        for (int b = 0; b < EXP_DN_NB; ++b) {
+            const uint8_t* blk = row_in + (size_t) b * MXFP4_BLOCK_SIZE;
+            sc_out[b] = blk[0];
+            std::memcpy(qs_out + (size_t) b * 16, blk + 1, 16);
+        }
+    }
+}
+
 long env_long(const char* name, long def) {
     const char* v = std::getenv(name);
     if (!v || !*v) return def;
@@ -193,6 +262,45 @@ long env_long(const char* name, long def) {
 }
 
 }  // namespace
+
+void NcModel::check_ecache_invariants(const NcExpertCache& ec) {
+    if (ec.total_experts <= 0) return;
+    if ((int) ec.exp_to_vslot.size() != ec.total_experts ||
+        (int) ec.exp_to_hslot.size() != ec.total_experts ||
+        (int) ec.slot_to_exp.size() != ec.n_vram_slots ||
+        (int) ec.slot_ref.size() != ec.n_vram_slots) {
+        throw std::runtime_error("nemochonk: ExpertCache metadata size mismatch");
+    }
+    int v_seen = 0, h_seen = 0;
+    std::vector<uint8_t> v_used((size_t) ec.n_vram_slots, 0);
+    std::vector<uint8_t> h_used((size_t) ec.n_host_slots, 0);
+    for (int ge = 0; ge < ec.total_experts; ++ge) {
+        const int vs = ec.exp_to_vslot[(size_t) ge];
+        const int hs = ec.exp_to_hslot[(size_t) ge];
+        const bool in_v = (vs >= 0);
+        const bool in_h = (hs >= 0);
+        if (in_v == in_h) {
+            throw std::runtime_error("nemochonk: invariant violated: expert " + std::to_string(ge) +
+                                     " vslot=" + std::to_string(vs) + " hslot=" + std::to_string(hs));
+        }
+        if (in_v) {
+            if (vs >= ec.n_vram_slots || v_used[(size_t) vs] || ec.slot_to_exp[(size_t) vs] != ge) {
+                throw std::runtime_error("nemochonk: invariant violated: duplicate/bad vslot for expert " + std::to_string(ge));
+            }
+            v_used[(size_t) vs] = 1;
+            v_seen++;
+        } else {
+            if (hs >= ec.n_host_slots || h_used[(size_t) hs] || hs == ec.free_hslot) {
+                throw std::runtime_error("nemochonk: invariant violated: duplicate/bad hslot for expert " + std::to_string(ge));
+            }
+            h_used[(size_t) hs] = 1;
+            h_seen++;
+        }
+    }
+    if (v_seen != ec.n_vram_slots || v_seen + h_seen != ec.total_experts) {
+        throw std::runtime_error("nemochonk: invariant violated: expert slot count mismatch");
+    }
+}
 
 void NcModel::parse_arch(const fnx::Gguf& g) {
     const std::string arch_name = g.has("general.architecture") ? g.s("general.architecture") : "";
@@ -259,7 +367,7 @@ void NcModel::load_card(int c, const fnx::Gguf& g, int max_ctx) {
     cw.output_w     = upload_q8_rows(cw, g.t("output.weight"), c * VOCAB_CARD, VOCAB_CARD);
     cw.hc_head_read = read_hc_vec3(g.t("hc_head_read.weight"));
 
-    // 2. Per-layer dense/attention/GDP/router/shared weights
+    // 2. Per-layer dense/attention/GDP/router/shared weights (Split-Q8_0)
     for (int l = 0; l < NL; ++l) {
         const std::string p = "blk." + std::to_string(l) + ".";
         NcLayerW& lw = cw.L[l];
@@ -320,59 +428,22 @@ void NcModel::load_card(int c, const fnx::Gguf& g, int max_ctx) {
         }
     }
 
-    // 3. Hybrid VRAM + mapped pinned host RAM MXFP4 ExpertCache
+    // 3. Bidirectional Swap-Pool for Split-MXFP4 routed experts (stays well within AMD TTM GTT cap!)
     NcExpertCache& ec = cw.ecache;
-    ec.total_experts = arch_.n_moe_layers * NEXP;
-    const size_t host_pool_bytes = (size_t) ec.total_experts * EXP_SLOT_BYTES;
-    ck(cudaHostAlloc((void**) &ec.h_pool, host_pool_bytes, cudaHostAllocMapped), "cudaHostAlloc(expert_pool)");
-    ck(cudaHostGetDevicePointer((void**) &ec.h_pool_dev, ec.h_pool, 0), "cudaHostGetDevicePointer(expert_pool)");
+    ec.total_experts  = arch_.n_moe_layers * NEXP;
+    ec.promote_on     = (env_long("FNX_EXPERT_PROMOTE", 1) != 0);
+    ec.promote_thresh = (int) std::max<long>(1, env_long("FNX_EXPERT_PROMOTE_THRESH", 2));
+    ec.max_swaps_step = (int) std::max<long>(0, env_long("FNX_EXPERT_MAX_SWAPS", 4));
 
-    // Slice all 28 MoE layers' MXFP4 experts into this card's pinned host pool
-    for (int l = 0; l < NL; ++l) {
-        const NcLayerMeta& lm = arch_.layers[l];
-        if (lm.ffn_exp <= 0) continue;
-        const std::string p = "blk." + std::to_string(l) + ".";
-        const fnx::Tensor& t_up = g.t(p + "ffn_up_exps.weight");
-        const fnx::Tensor& t_dn = g.t(p + "ffn_down_exps.weight");
-        if (t_up.type != fnx::T_MXFP4 || t_dn.type != fnx::T_MXFP4) {
-            throw std::runtime_error("nemochonk: expected MXFP4 routed experts in " + p);
-        }
-        if (t_up.ne[0] != MOE_LATENT || t_up.ne[1] != FF_EXP || t_up.ne[2] != NEXP ||
-            t_dn.ne[0] != FF_EXP || t_dn.ne[1] != MOE_LATENT || t_dn.ne[2] != NEXP) {
-            throw std::runtime_error("nemochonk: unexpected routed expert tensor shape in " + p);
-        }
-
-        const size_t full_up_exp_bytes = (size_t) FF_EXP * EXP_UP_ROW_BYTES;
-        const size_t full_dn_row_bytes = (size_t) (FF_EXP / QK_MXFP4_NC) * MXFP4_BLOCK_SIZE;
-        const size_t full_dn_exp_bytes = (size_t) MOE_LATENT * full_dn_row_bytes;
-        const size_t dn_col_byte_off   = (size_t) (c * FF_EXP_CARD / QK_MXFP4_NC) * MXFP4_BLOCK_SIZE;
-
-        for (int e = 0; e < NEXP; ++e) {
-            const int ge = lm.moe_idx * NEXP + e;
-            char* dst_slot = ec.h_pool + (size_t) ge * EXP_SLOT_BYTES;
-
-            // Up slice: rows [c * FF_EXP_CARD, (c+1) * FF_EXP_CARD)
-            const uint8_t* src_up = t_up.data + (size_t) e * full_up_exp_bytes
-                                              + (size_t) (c * FF_EXP_CARD) * EXP_UP_ROW_BYTES;
-            std::memcpy(dst_slot, src_up, EXP_UP_BYTES);
-
-            // Down slice: cols [c * FF_EXP_CARD, (c+1) * FF_EXP_CARD) for each of MOE_LATENT rows
-            const uint8_t* src_dn = t_dn.data + (size_t) e * full_dn_exp_bytes;
-            char* dst_dn = dst_slot + EXP_UP_BYTES;
-            for (int r = 0; r < MOE_LATENT; ++r) {
-                std::memcpy(dst_dn + (size_t) r * EXP_DN_ROW_BYTES,
-                            src_dn + (size_t) r * full_dn_row_bytes + dn_col_byte_off,
-                            EXP_DN_ROW_BYTES);
-            }
-        }
-    }
-
-    // Determine how many expert slots fit in VRAM after leaving reserve for KV cache + scratch
+    // Compute exact VRAM budget AFTER all static weights are allocated
     size_t free_b = 0, total_b = 0;
     ck(cudaMemGetInfo(&free_b, &total_b), "cudaMemGetInfo");
     const size_t kv_est_bytes = (size_t) arch_.n_attn_layers * (size_t) max_ctx * (2 * HD + IDX_DIM) * sizeof(uint16_t);
-    const size_t reserve_mib  = (size_t) std::max<long>(512, env_long("FNX_EXPERT_RESERVE_MIB", 1536));
-    const size_t reserve_b    = kv_est_bytes + (reserve_mib << 20);
+    const size_t gdp_est_bytes = (size_t) arch_.n_gdp_layers *
+                                 ((size_t) 3 * GDP_C_CARD + (size_t) GDP_H_CARD * GDP_D * GDP_V) * sizeof(float);
+    const size_t scratch_est_bytes = (size_t) 384 << 20;  // PREFILL_MAX_B=512 CardState + FP16/WMMA scratch
+    const size_t reserve_mib  = (size_t) std::max<long>(512, env_long("FNX_EXPERT_RESERVE_MIB", 1024));
+    const size_t reserve_b    = kv_est_bytes + gdp_est_bytes + scratch_est_bytes + (reserve_mib << 20);
 
     size_t vram_budget = (free_b > reserve_b) ? (free_b - reserve_b) : 0;
     const long override_gib = env_long("FNX_EXPERT_VRAM_GIB", -1);
@@ -381,34 +452,86 @@ void NcModel::load_card(int c, const fnx::Gguf& g, int max_ctx) {
     }
     ec.n_vram_slots = (int) std::min<size_t>((size_t) ec.total_experts, vram_budget / EXP_SLOT_BYTES);
 
+    const int spill_cnt  = ec.total_experts - ec.n_vram_slots;
+    const int swap_extra = (ec.n_vram_slots > 0 && spill_cnt > 0) ? 1 : 0;
+    ec.n_host_slots = spill_cnt + swap_extra;
+    ec.free_hslot   = swap_extra ? (ec.n_host_slots - 1) : -1;
+
     if (ec.n_vram_slots > 0) {
         ck(cudaMalloc((void**) &ec.d_pool, (size_t) ec.n_vram_slots * EXP_SLOT_BYTES), "cudaMalloc(ecache_vram)");
     }
+    if (ec.n_host_slots > 0) {
+        const size_t host_pool_bytes = (size_t) ec.n_host_slots * EXP_SLOT_BYTES;
+        ck(cudaHostAlloc((void**) &ec.h_pool, host_pool_bytes, cudaHostAllocMapped | cudaHostAllocPortable),
+           "cudaHostAlloc(expert_spill_pool)");
+        ck(cudaHostGetDevicePointer((void**) &ec.h_pool_dev, ec.h_pool, 0),
+           "cudaHostGetDevicePointer(expert_spill_pool)");
+    }
 
-    ec.exp_to_slot.assign((size_t) ec.total_experts, -1);
+    ec.exp_to_vslot.assign((size_t) ec.total_experts, -1);
+    ec.exp_to_hslot.assign((size_t) ec.total_experts, -1);
     ec.slot_to_exp.assign((size_t) ec.n_vram_slots, -1);
     ec.slot_ref.assign((size_t) ec.n_vram_slots, 0);
+    ec.exp_hits.assign((size_t) ec.total_experts, 0);
+
     const size_t tbl_bytes = (size_t) ec.total_experts * sizeof(const char*);
     ck(cudaHostAlloc((void**) &ec.h_ep_up, tbl_bytes, cudaHostAllocPortable), "cudaHostAlloc(h_ep_up)");
     ck(cudaHostAlloc((void**) &ec.h_ep_dn, tbl_bytes, cudaHostAllocPortable), "cudaHostAlloc(h_ep_dn)");
 
-    // Pre-populate VRAM slots with the first n_vram_slots experts; remainder point to mapped pinned host RAM
-    for (int ge = 0; ge < ec.total_experts; ++ge) {
-        if (ge < ec.n_vram_slots) {
-            char* d_slot = ec.d_pool + (size_t) ge * EXP_SLOT_BYTES;
-            ck(cudaMemcpy(d_slot, ec.h_pool + (size_t) ge * EXP_SLOT_BYTES, EXP_SLOT_BYTES, cudaMemcpyHostToDevice),
-               "ecache preload");
-            ec.exp_to_slot[(size_t) ge] = ge;
-            ec.slot_to_exp[(size_t) ge] = ge;
-            ec.slot_ref[(size_t) ge] = 1;
-            ec.h_ep_up[ge] = d_slot;
-            ec.h_ep_dn[ge] = d_slot + EXP_UP_BYTES;
-        } else {
-            char* h_dev = ec.h_pool_dev + (size_t) ge * EXP_SLOT_BYTES;
-            ec.h_ep_up[ge] = h_dev;
-            ec.h_ep_dn[ge] = h_dev + EXP_UP_BYTES;
+    // Reusable 1.6 MiB pinned staging buffer for direct Split-MXFP4 upload into VRAM or spill pool
+    char* stage = nullptr;
+    ck(cudaHostAlloc((void**) &stage, EXP_SLOT_BYTES, cudaHostAllocDefault), "cudaHostAlloc(stage)");
+    try {
+        for (int l = 0; l < NL; ++l) {
+            const NcLayerMeta& lm = arch_.layers[l];
+            if (lm.ffn_exp <= 0) continue;
+            const std::string p = "blk." + std::to_string(l) + ".";
+            const fnx::Tensor& t_up = g.t(p + "ffn_up_exps.weight");
+            const fnx::Tensor& t_dn = g.t(p + "ffn_down_exps.weight");
+            if (t_up.type != fnx::T_MXFP4 || t_dn.type != fnx::T_MXFP4) {
+                throw std::runtime_error("nemochonk: expected MXFP4 routed experts in " + p);
+            }
+            if (t_up.ne[0] != MOE_LATENT || t_up.ne[1] != FF_EXP || t_up.ne[2] != NEXP ||
+                t_dn.ne[0] != FF_EXP || t_dn.ne[1] != MOE_LATENT || t_dn.ne[2] != NEXP) {
+                throw std::runtime_error("nemochonk: unexpected routed expert tensor shape in " + p);
+            }
+
+            const size_t full_up_exp_bytes = (size_t) FF_EXP * EXP_UP_ROW_BYTES;
+            const size_t full_dn_row_bytes = (size_t) (FF_EXP / QK_MXFP4_NC) * MXFP4_BLOCK_SIZE;
+            const size_t full_dn_exp_bytes = (size_t) MOE_LATENT * full_dn_row_bytes;
+            const size_t dn_col_byte_off   = (size_t) (c * FF_EXP_CARD / QK_MXFP4_NC) * MXFP4_BLOCK_SIZE;
+
+            for (int e = 0; e < NEXP; ++e) {
+                const int ge = lm.moe_idx * NEXP + e;
+                const uint8_t* src_up = t_up.data + (size_t) e * full_up_exp_bytes
+                                                  + (size_t) (c * FF_EXP_CARD) * EXP_UP_ROW_BYTES;
+                const uint8_t* src_dn = t_dn.data + (size_t) e * full_dn_exp_bytes;
+
+                if (ge < ec.n_vram_slots) {
+                    repack_mxfp4_expert_split(src_up, src_dn, full_dn_row_bytes, dn_col_byte_off, stage);
+                    char* d_slot = ec.d_pool + (size_t) ge * EXP_SLOT_BYTES;
+                    ck(cudaMemcpy(d_slot, stage, EXP_SLOT_BYTES, cudaMemcpyHostToDevice), "ecache preload");
+                    ec.exp_to_vslot[(size_t) ge] = ge;
+                    ec.slot_to_exp[(size_t) ge] = ge;
+                    ec.slot_ref[(size_t) ge] = 1;
+                    ec.h_ep_up[ge] = d_slot;
+                    ec.h_ep_dn[ge] = d_slot + EXP_UP_BYTES;
+                } else {
+                    const int hs = ge - ec.n_vram_slots;
+                    char* h_slot = ec.h_pool + (size_t) hs * EXP_SLOT_BYTES;
+                    repack_mxfp4_expert_split(src_up, src_dn, full_dn_row_bytes, dn_col_byte_off, h_slot);
+                    ec.exp_to_hslot[(size_t) ge] = hs;
+                    char* h_dev = ec.h_pool_dev + (size_t) hs * EXP_SLOT_BYTES;
+                    ec.h_ep_up[ge] = h_dev;
+                    ec.h_ep_dn[ge] = h_dev + EXP_UP_BYTES;
+                }
+            }
         }
+    } catch (...) {
+        (void) cudaFreeHost(stage);
+        throw;
     }
+    (void) cudaFreeHost(stage);
 
     ec.d_ep_up_all = static_cast<const char**>(dev_alloc(cw, tbl_bytes));
     ec.d_ep_dn_all = static_cast<const char**>(dev_alloc(cw, tbl_bytes));
@@ -422,15 +545,16 @@ void NcModel::load_card(int c, const fnx::Gguf& g, int max_ctx) {
             cw.L[l].d_ep_dn = ec.d_ep_dn_all + off;
         }
     }
+    check_ecache_invariants(ec);
 
     std::fprintf(stderr,
-                 "nemochonk: card %d (dev %d) loaded — static=%.2f GiB, experts=%d/%d in VRAM (%.2f GiB / %.1f%%), host=%.2f GiB\n",
+                 "nemochonk: card %d (dev %d) loaded — static=%.2f GiB, experts=%d/%d in VRAM (%.2f GiB / %.1f%%), spill_GTT=%.2f GiB\n",
                  c, cw.dev,
                  (double) cw.static_vram_bytes / (1024.0 * 1024.0 * 1024.0),
                  ec.n_vram_slots, ec.total_experts,
                  (double) ((size_t) ec.n_vram_slots * EXP_SLOT_BYTES) / (1024.0 * 1024.0 * 1024.0),
                  ec.total_experts > 0 ? 100.0 * ec.n_vram_slots / ec.total_experts : 0.0,
-                 (double) host_pool_bytes / (1024.0 * 1024.0 * 1024.0));
+                 (double) ((size_t) ec.n_host_slots * EXP_SLOT_BYTES) / (1024.0 * 1024.0 * 1024.0));
 }
 
 NcModel::NcModel(const std::string& gguf_path, const int devs[NCARD], int max_ctx) {
@@ -475,6 +599,35 @@ NcModel::NcModel(const std::string& gguf_path, const int devs[NCARD], int max_ct
     if (err) std::rethrow_exception(err);
 }
 
+NcModel::NcModel(TestTag, const NcArch& arch, const int devs[NCARD]) : arch_(arch) {
+    for (int c = 0; c < NCARD; ++c) {
+        cards_[c].dev = devs[c];
+    }
+}
+
+void NcModel::init_test_embd() {
+    const size_t row_bytes = (size_t) (N / 32) * Q8_0_BLOCK_SIZE;
+    const size_t total_bytes = (size_t) VOCAB * row_bytes;
+    ck(cudaSetDevice(cards_[0].dev), "init_test_embd setDevice");
+    ck(cudaHostAlloc((void**) &embd_host_, total_bytes, cudaHostAllocMapped | cudaHostAllocPortable),
+       "cudaHostAlloc(test_embd)");
+    std::memset(embd_host_, 0, total_bytes);
+    for (int tok = 0; tok < 1024; ++tok) {
+        uint8_t* row = embd_host_ + (size_t) tok * row_bytes;
+        for (int b = 0; b < N / 32; ++b) {
+            row[b * Q8_0_BLOCK_SIZE]     = 0x00;
+            row[b * Q8_0_BLOCK_SIZE + 1] = 0x28;
+            std::memset(row + b * Q8_0_BLOCK_SIZE + 2, (tok % 7) + 1, 32);
+        }
+    }
+    for (int c = 0; c < NCARD; ++c) {
+        ck(cudaSetDevice(cards_[c].dev), "init_test_embd dev");
+        void* dp = nullptr;
+        ck(cudaHostGetDevicePointer(&dp, embd_host_, 0), "cudaHostGetDevicePointer(test_embd)");
+        embd_dev_ptr_[c] = static_cast<const uint8_t*>(dp);
+    }
+}
+
 NcModel::~NcModel() {
     for (int c = 0; c < NCARD; ++c) {
         (void) cudaSetDevice(cards_[c].dev);
@@ -487,92 +640,146 @@ NcModel::~NcModel() {
     if (embd_host_) (void) cudaFreeHost(embd_host_);
 }
 
-void NcModel::touch_experts(int c, int moe_idx, const int32_t* topk_ids, int k, void* stream_void) {
+void NcModel::record_prefill_hits(int c, int moe_idx, const int32_t* topk_ids, int k) {
     if (k <= 0) return;
     NcExpertCache& ec = cards_[c].ecache;
-    if (ec.n_vram_slots <= 0 || ec.n_vram_slots >= ec.total_experts) {
+    if (ec.n_vram_slots >= ec.total_experts) {
         ec.hits.fetch_add((uint64_t) k, std::memory_order_relaxed);
         return;
     }
-    cudaStream_t st = static_cast<cudaStream_t>(stream_void);
-
-    // Deduplicate routed experts across a decode step (k=10) or prefill batch (k<=320)
-    uint8_t seen[NEXP] = {};
-    int uniq_ge[NEXP];
-    int n_uniq = 0;
+    uint64_t h = 0, m = 0;
     for (int i = 0; i < k; ++i) {
         const int e = topk_ids[i];
-        if (e < 0 || e >= NEXP) {
-            throw std::runtime_error("nemochonk: invalid routed expert id " + std::to_string(e));
-        }
-        if (!seen[e]) {
-            seen[e] = 1;
-            uniq_ge[n_uniq++] = moe_idx * NEXP + e;
-        }
-    }
-
-    // Mark already-resident experts as pinned (ref=2) so CLOCK won't evict any expert needed in this batch
-    int pinned_cnt = 0;
-    for (int i = 0; i < n_uniq; ++i) {
-        const int ge = uniq_ge[i];
-        const int slot = ec.exp_to_slot[(size_t) ge];
-        if (slot >= 0) {
-            ec.slot_ref[(size_t) slot] = 2;
-            pinned_cnt++;
-            ec.hits.fetch_add(1, std::memory_order_relaxed);
+        if (e < 0 || e >= NEXP) continue;
+        const int ge = moe_idx * NEXP + e;
+        const int vs = ec.exp_to_vslot[(size_t) ge];
+        if (vs >= 0) {
+            ec.slot_ref[(size_t) vs] = 1;
+            ++h;
+        } else {
+            ++m;
         }
     }
+    if (h) ec.hits.fetch_add(h, std::memory_order_relaxed);
+    if (m) ec.misses.fetch_add(m, std::memory_order_relaxed);
+}
 
-    for (int i = 0; i < n_uniq; ++i) {
-        const int ge = uniq_ge[i];
-        if (ec.exp_to_slot[(size_t) ge] >= 0) continue;
-        ec.misses.fetch_add(1, std::memory_order_relaxed);
-        if (pinned_cnt >= ec.n_vram_slots) {
-            // All VRAM slots are already pinned by this batch; remaining experts stream cleanly from mapped host RAM
-            continue;
-        }
+void NcModel::finish_decode_step(int c, const int32_t* step_topk, void* stream_void) {
+    NcExpertCache& ec = cards_[c].ecache;
+    if (ec.total_experts <= 0) return;
+    const int n_moe = arch_.n_moe_layers;
+    if (ec.n_vram_slots >= ec.total_experts) {
+        ec.hits.fetch_add((uint64_t) n_moe * TOPK, std::memory_order_relaxed);
+        return;
+    }
 
-        // CLOCK eviction scan (skip slots with ref == 2)
-        int victim = -1;
-        for (int scan = 0; scan < ec.n_vram_slots * 2 + n_uniq; ++scan) {
-            const int s = ec.clock_hand;
-            ec.clock_hand = (ec.clock_hand + 1) % ec.n_vram_slots;
-            if (ec.slot_ref[(size_t) s] == 0) {
-                victim = s;
-                break;
+    ec.step_counter++;
+    if ((ec.step_counter & 1023u) == 0) {
+        for (uint16_t& cnt : ec.exp_hits) cnt >>= 1;
+    }
+
+    int candidates[28 * TOPK];
+    int n_cand = 0;
+    int pinned_slots[28 * TOPK];
+    int n_pinned = 0;
+    uint64_t step_hits = 0, step_miss = 0;
+
+    for (int m = 0; m < n_moe; ++m) {
+        const int32_t* ids = step_topk + m * TOPK;
+        for (int k = 0; k < TOPK; ++k) {
+            const int e = ids[k];
+            if (e < 0 || e >= NEXP) continue;
+            bool dup = false;
+            for (int p = 0; p < k; ++p) {
+                if (ids[p] == e) { dup = true; break; }
             }
-            if (ec.slot_ref[(size_t) s] == 1) {
-                ec.slot_ref[(size_t) s] = 0;
+            if (dup) continue;
+            const int ge = m * NEXP + e;
+            const int vs = ec.exp_to_vslot[(size_t) ge];
+            if (vs >= 0) {
+                ec.slot_ref[(size_t) vs] = 2;  // protect from eviction in this step
+                pinned_slots[n_pinned++] = vs;
+                if (ec.exp_hits[(size_t) ge] < 65000) ec.exp_hits[(size_t) ge]++;
+                ++step_hits;
+            } else {
+                ++step_miss;
+                if (ec.exp_hits[(size_t) ge] < 65000) ec.exp_hits[(size_t) ge]++;
+                if (ec.promote_on && ec.free_hslot >= 0 &&
+                    ec.exp_hits[(size_t) ge] >= ec.promote_thresh &&
+                    n_cand < ec.max_swaps_step) {
+                    candidates[n_cand++] = ge;
+                }
             }
         }
-        if (victim < 0) continue;
+    }
+    if (step_hits) ec.hits.fetch_add(step_hits, std::memory_order_relaxed);
+    if (step_miss) ec.misses.fetch_add(step_miss, std::memory_order_relaxed);
 
-        const int old_ge = ec.slot_to_exp[(size_t) victim];
-        if (old_ge >= 0) {
-            ec.exp_to_slot[(size_t) old_ge] = -1;
-            char* h_dev = ec.h_pool_dev + (size_t) old_ge * EXP_SLOT_BYTES;
-            ec.h_ep_up[old_ge] = h_dev;
-            ec.h_ep_dn[old_ge] = h_dev + EXP_UP_BYTES;
-            ck(cudaMemcpyAsync(ec.d_ep_up_all + old_ge, ec.h_ep_up + old_ge, sizeof(const char*), cudaMemcpyHostToDevice, st), "ecache evict up");
-            ck(cudaMemcpyAsync(ec.d_ep_dn_all + old_ge, ec.h_ep_dn + old_ge, sizeof(const char*), cudaMemcpyHostToDevice, st), "ecache evict dn");
+    cudaStream_t st = static_cast<cudaStream_t>(stream_void);
+    int did_swaps = 0;
+    if (n_cand > 0 && ec.n_vram_slots > 0 && ec.free_hslot >= 0) {
+        for (int ci = 0; ci < n_cand; ++ci) {
+            const int ge = candidates[ci];
+            if (ec.exp_to_vslot[(size_t) ge] >= 0) continue;
+            const int src_hs = ec.exp_to_hslot[(size_t) ge];
+            if (src_hs < 0) continue;
+
+            // CLOCK victim scan (skip ref == 2)
+            int victim = -1;
+            for (int scan = 0; scan < ec.n_vram_slots * 2 + 1; ++scan) {
+                const int s = ec.clock_hand;
+                ec.clock_hand = (ec.clock_hand + 1) % ec.n_vram_slots;
+                if (ec.slot_ref[(size_t) s] == 0) {
+                    victim = s;
+                    break;
+                }
+                if (ec.slot_ref[(size_t) s] == 1) {
+                    ec.slot_ref[(size_t) s] = 0;
+                }
+            }
+            if (victim < 0) break;
+
+            const int old_ge = ec.slot_to_exp[(size_t) victim];
+            const int dst_hs = ec.free_hslot;
+            char* d_slot = ec.d_pool + (size_t) victim * EXP_SLOT_BYTES;
+            char* h_dst  = ec.h_pool + (size_t) dst_hs * EXP_SLOT_BYTES;
+            char* h_src  = ec.h_pool + (size_t) src_hs * EXP_SLOT_BYTES;
+
+            // Bidirectional swap through dedicated free_hslot (stream-ordered after decode step!)
+            if (old_ge >= 0) {
+                ck(cudaMemcpyAsync(h_dst, d_slot, EXP_SLOT_BYTES, cudaMemcpyDeviceToHost, st), "ecache swap D2H");
+            }
+            ck(cudaMemcpyAsync(d_slot, h_src, EXP_SLOT_BYTES, cudaMemcpyHostToDevice, st), "ecache swap H2D");
+
+            if (old_ge >= 0) {
+                ec.exp_to_vslot[(size_t) old_ge] = -1;
+                ec.exp_to_hslot[(size_t) old_ge] = dst_hs;
+                ec.exp_hits[(size_t) old_ge] = 0;
+                char* h_old_dev = ec.h_pool_dev + (size_t) dst_hs * EXP_SLOT_BYTES;
+                ec.h_ep_up[old_ge] = h_old_dev;
+                ec.h_ep_dn[old_ge] = h_old_dev + EXP_UP_BYTES;
+            }
+            ec.exp_to_hslot[(size_t) ge] = -1;
+            ec.exp_to_vslot[(size_t) ge] = victim;
+            ec.slot_to_exp[(size_t) victim] = ge;
+            ec.slot_ref[(size_t) victim] = 2;
+            pinned_slots[n_pinned++] = victim;
+            ec.free_hslot = src_hs;
+            ec.h_ep_up[ge] = d_slot;
+            ec.h_ep_dn[ge] = d_slot + EXP_UP_BYTES;
+            ++did_swaps;
+            ec.swaps.fetch_add(1, std::memory_order_relaxed);
         }
-
-        char* d_slot = ec.d_pool + (size_t) victim * EXP_SLOT_BYTES;
-        ck(cudaMemcpyAsync(d_slot, ec.h_pool + (size_t) ge * EXP_SLOT_BYTES, EXP_SLOT_BYTES, cudaMemcpyHostToDevice, st), "ecache promote");
-        ec.slot_to_exp[(size_t) victim] = ge;
-        ec.exp_to_slot[(size_t) ge] = victim;
-        ec.slot_ref[(size_t) victim] = 2;
-        pinned_cnt++;
-        ec.h_ep_up[ge] = d_slot;
-        ec.h_ep_dn[ge] = d_slot + EXP_UP_BYTES;
-        ck(cudaMemcpyAsync(ec.d_ep_up_all + ge, ec.h_ep_up + ge, sizeof(const char*), cudaMemcpyHostToDevice, st), "ecache link up");
-        ck(cudaMemcpyAsync(ec.d_ep_dn_all + ge, ec.h_ep_dn + ge, sizeof(const char*), cudaMemcpyHostToDevice, st), "ecache link dn");
     }
 
-    // Demote ref == 2 back to 1
-    for (int i = 0; i < n_uniq; ++i) {
-        const int slot = ec.exp_to_slot[(size_t) uniq_ge[i]];
-        if (slot >= 0) ec.slot_ref[(size_t) slot] = 1;
+    for (int i = 0; i < n_pinned; ++i) {
+        ec.slot_ref[(size_t) pinned_slots[i]] = 1;
+    }
+
+    if (did_swaps > 0) {
+        const size_t tbl_bytes = (size_t) ec.total_experts * sizeof(const char*);
+        ck(cudaMemcpyAsync(ec.d_ep_up_all, ec.h_ep_up, tbl_bytes, cudaMemcpyHostToDevice, st), "ecache ptrs up");
+        ck(cudaMemcpyAsync(ec.d_ep_dn_all, ec.h_ep_dn, tbl_bytes, cudaMemcpyHostToDevice, st), "ecache ptrs dn");
     }
 }
 

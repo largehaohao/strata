@@ -779,6 +779,7 @@ class StrataEngine:
         self.spawn = (exe, list(args), cwd, log, env, False, cpus)   # to start it again after it died (issue #27)
         # the all-cards split engine (sFNX, strata-split-N[-arch]): its GEN parser accepts fewer keys than Strata's engine (tests/split/test_split_gen_keys.py pins them)
         self.split_engine = os.path.basename(str(exe)).startswith("strata-split")
+        self.nemochonk_engine = "nemochonk" in os.path.basename(str(exe)).lower()
         self.hy4_engine = hy4_kind.is_hy4_exe(exe)     # the Hy4-Flash engine (serve/hy4_kind.py): one request at a time, no logprobs, no logit bias
         self.inkling_engine = inkling_kind.is_inkling_exe(exe)   # Inkling-2-Mini (serve/inkling_kind.py): 1..64 continuous batching, DSpark, in-process Vision
         self.session_save_reclaim = '--session-save-reclaim' in args
@@ -1345,7 +1346,7 @@ class StrataEngine:
         return f" pen_from={orig_len - 1}"
 
     @staticmethod
-    def sampling_keys(sampling: dict, *, hy4: bool = False, inkling: bool = False) -> str:
+    def sampling_keys(sampling: dict, *, hy4: bool = False, inkling: bool = False, nemochonk: bool = False) -> str:
         keys = ""
         t = sampling.get("temperature")
         if isinstance(t, (int, float)) and float(t) > 0.0:
@@ -1355,8 +1356,11 @@ class StrataEngine:
             keys += f" top_p={float(tp)!r}"
         tk = sampling.get("top_k")
         if isinstance(tk, int) and not isinstance(tk, bool) and tk >= 0:
-            # the engine's sampled path keeps at most 64 candidates: 0 ("off") and wider lists get all 64
-            keys += f" top_k={tk if 1 <= tk <= 64 else 64}"
+            if nemochonk:
+                keys += f" top_k={tk}"
+            else:
+                # the engine's sampled path keeps at most 64 candidates: 0 ("off") and wider lists get all 64
+                keys += f" top_k={tk if 1 <= tk <= 64 else 64}"
         mp = sampling.get("min_p")
         if isinstance(mp, (int, float)) and 0.0 < float(mp) <= 1.0:
             keys += f" min_p={float(mp)!r}"
@@ -2048,7 +2052,8 @@ class StrataEngine:
         hold = (sampling or {}).get(HOLD_KEY)           # the thinking budget's hold (P2b): the reasoning tokens left when this pass starts, and </think>'s id
         keys0 = self.sampling_keys({k: v for k, v in (sampling or {}).items() if k != HOLD_KEY},
                                    hy4=getattr(self, "hy4_engine", False),
-                                   inkling=getattr(self, "inkling_engine", False))   # (the hold's key goes on per leg: leg_keys below)
+                                   inkling=getattr(self, "inkling_engine", False),
+                                   nemochonk=getattr(self, "nemochonk_engine", False))   # (the hold's key goes on per leg: leg_keys below)
         # logprobs: only an admission's token can have an LP line here (the slot's "BT" lines carry none), so the
         # server refuses these requests unless max_tokens is 1.  The lines go to the request itself, through its
         # cancel Event: several requests read control lines at once, and the engine's lp_lines is one attribute.
@@ -9209,12 +9214,27 @@ def _ensure_shape_tokenizer(cfg: dict, tpath: Path) -> bool:
         tok_mod = __import__("hy4_tokenizer" if is_hy4 else "inkling_tokenizer")
     except Exception:                                   # noqa: BLE001
         return False
-    # 1. Direct Python Section 0 read from `.strata`
+    # 1. Direct Python Section 0 read from `.strata`, or GGUF tokenizer extraction via strata_tokenizer.extract
     if model_path is not None and model_path.is_file() and model_path.suffix.lower() == ".strata":
         try:
             tok_mod.convert_manifest(tok_mod.read_manifest(model_path), tpath)
             if (tpath / "vocab.json").exists():
                 print(f"[strata] generated missing tokenizer from {model_path.name} -> {tpath}", flush=True)
+                return True
+        except Exception:                               # noqa: BLE001
+            pass
+    if model_path is not None and model_path.is_file() and model_path.suffix.lower() == ".gguf":
+        try:
+            extract_out = tpath.parent if tpath.name == "tokenizer" else tpath
+            tok_mod.extract(model_path, extract_out)
+            if tpath.name != "tokenizer" and (extract_out / "tokenizer" / "vocab.json").is_file():
+                tpath.mkdir(parents=True, exist_ok=True)
+                for fn in ("vocab.json", "merges.txt", "token_type.json", "tokenizer.json", "chat_template.jinja"):
+                    src_f = extract_out / "tokenizer" / fn
+                    if src_f.is_file():
+                        shutil.copy2(src_f, tpath / fn)
+            if (tpath / "vocab.json").exists():
+                print(f"[strata] extracted missing tokenizer from {model_path.name} -> {tpath}", flush=True)
                 return True
         except Exception:                               # noqa: BLE001
             pass
@@ -9642,6 +9662,8 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
             svc._force_text = hy4_dialect.force_text
         elif svc.inkling:
             svc._force_text = inkling_dialect.force_text
+        elif svc.family == "nemochonk":
+            svc._force_text = nemochonk_dialect.force_text
         requested = cfg.get("parallel")
         if requested is None:
             args = cfg.get("args", [])

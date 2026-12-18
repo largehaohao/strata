@@ -1,0 +1,122 @@
+"""Tests for NemoChonk-Nano-95B-A7B dialect, output parser, template kwargs, sampling, and serve wiring."""
+from __future__ import annotations
+
+import sys
+import unittest
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+from serve import frontend, nemochonk_dialect, server, toolformat  # noqa: E402
+from serve.server_parts import http_api  # noqa: E402
+
+
+OFFICIAL_TEMPLATE = (
+    "{{- bos_token -}}"
+    "{%- if messages and messages[0]['role'] == 'system' -%}"
+    "{{- '[SYSTEM_PROMPT]' + messages[0]['content'] + '[/SYSTEM_PROMPT]' -}}"
+    "{%- endif -%}"
+    "{%- if tools -%}"
+    "{{- '[AVAILABLE_TOOLS]' + (tools | tojson) + '[/AVAILABLE_TOOLS]' -}}"
+    "{%- endif -%}"
+    "{%- set effort = reasoning_effort | default('high', true) -%}"
+    "{{- '[MODEL_SETTINGS]{\"reasoning_effort\": \"' + effort + '\"}[/MODEL_SETTINGS]' -}}"
+    "{%- for m in messages -%}"
+    "{%- if m['role'] == 'user' -%}"
+    "{{- '[INST]' + m['content'] + '[/INST]' -}}"
+    "{%- elif m['role'] == 'assistant' -%}"
+    "{%- if m.get('reasoning_content') -%}{{- '[THINK]' + m['reasoning_content'] + '[/THINK]' -}}{%- endif -%}"
+    "{{- m['content'] or '' -}}"
+    "{%- for c in m.get('tool_calls', []) -%}"
+    "{{- '[TOOL_CALLS]' + c['function']['name'] + '[ARGS]' + (c['function']['arguments'] | tojson) -}}"
+    "{%- endfor -%}"
+    "{{- eos_token -}}"
+    "{%- elif m['role'] == 'tool' -%}"
+    "{{- '[TOOL_RESULTS]' + m['content'] + '[/TOOL_RESULTS]' -}}"
+    "{%- endif -%}"
+    "{%- endfor -%}"
+)
+
+
+class NemoChonkDialectTests(unittest.TestCase):
+    def tearDown(self):
+        frontend.use_family(None)
+
+    def test_template_detection_and_bos_eos_injection(self):
+        self.assertTrue(nemochonk_dialect.is_nemochonk_template(OFFICIAL_TEMPLATE))
+        self.assertEqual(toolformat.tool_format(OFFICIAL_TEMPLATE), "nemochonk")
+        tags = toolformat.thinking_tags(OFFICIAL_TEMPLATE)
+        self.assertTrue(tags["has_think_tags"])
+        self.assertTrue(tags["enable_thinking_switch"])
+
+        kw = nemochonk_dialect.template_kwargs({"enable_thinking": False})
+        self.assertEqual(kw["reasoning_effort"], "low")
+        self.assertEqual(kw["bos_token"], "<s>")
+        self.assertEqual(kw["eos_token"], "</s>")
+
+        import tempfile
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td) / "chat_template.jinja"
+            p.write_text(OFFICIAL_TEMPLATE, encoding="utf-8")
+            ct = frontend.ChatTemplate(p)
+            self.assertTrue(ct._is_nemochonk)
+            rendered = ct.render([{"role": "user", "content": "hi"}], reasoning_effort="max")
+            self.assertTrue(rendered.startswith("<s>[MODEL_SETTINGS]"))
+            self.assertIn('"reasoning_effort": "max"', rendered)
+            self.assertIn("[INST]hi[/INST]", rendered)
+            self.assertTrue(ct.caps["supports_tools"])
+            self.assertTrue(ct.caps["supports_tool_calls"])
+            self.assertTrue(ct.caps["supports_parallel_tool_calls"])
+            self.assertTrue(ct.caps["supports_system_role"])
+            self.assertTrue(ct.caps["supports_preserve_reasoning"])
+
+    def test_effort_kwargs_and_sampling_defaults(self):
+        frontend.use_family("nemochonk")
+        self.assertEqual(frontend.effort_kwargs(False), {"reasoning_effort": "low"})
+        self.assertEqual(frontend.effort_kwargs("none"), {"reasoning_effort": "low"})
+        self.assertEqual(frontend.effort_kwargs("medium"), {"reasoning_effort": "high"})
+        self.assertEqual(frontend.effort_kwargs("xhigh"), {"reasoning_effort": "max"})
+
+        self.assertEqual(http_api.FAMILY_MODEL_NAMES["nemochonk"], "nemochonk-nano-95b-a7b")
+        s = http_api.model_card_sampling("nemochonk", thinking=True)
+        self.assertEqual(s, {"temperature": 1.0, "top_p": 1.0, "min_p": 0.005})
+        keys = server.StrataEngine.sampling_keys({"temperature": 1.0, "top_p": 1.0, "top_k": 0, "min_p": 0.005}, nemochonk=True)
+        self.assertIn("top_k=0", keys)
+        self.assertNotIn("top_k=64", keys)
+
+    def test_streaming_think_and_parallel_tool_calls(self):
+        cls = frontend.parser_for_template(OFFICIAL_TEMPLATE)
+        self.assertIs(cls, frontend.NemoChonkOutputParser)
+        tools = [
+            {"name": "read_file", "parameters": {"type": "object", "properties": {"path": {"type": "string"}}}},
+            {"name": "calc", "parameters": {"type": "object", "properties": {"x": {"type": "integer"}}}},
+        ]
+        parser = cls(tools=tools)
+        raw = (
+            "[THINK]step 1\nstep 2[/THINK]"
+            "Calling tools:"
+            "[TOOL_CALLS]read_file[ARGS]{\"path\": \"a}b[c\"}"
+            "[TOOL_CALLS]calc[ARGS]{\"x\": 42}"
+        )
+        events = []
+        # Stream 3 chars at a time to test split-tag buffering across arbitrary token boundaries
+        for i in range(0, len(raw), 3):
+            events.extend(parser.feed(raw[i:i + 3]))
+        events.extend(parser.finish("stop"))
+
+        reasoning = "".join(e.text for e in events if e.kind == "reasoning")
+        content = "".join(e.text for e in events if e.kind == "content")
+        calls = [e.call for e in events if e.kind == "tool_call"]
+        self.assertEqual(reasoning, "step 1\nstep 2")
+        self.assertEqual(content, "Calling tools:")
+        self.assertEqual(len(calls), 2)
+        self.assertEqual(calls[0].name, "read_file")
+        self.assertEqual(calls[0].arguments, {"path": "a}b[c"})
+        self.assertEqual(calls[1].name, "calc")
+        self.assertEqual(calls[1].arguments, {"x": 42})
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -21,6 +21,11 @@ bool strata_wmma_gemm_f16(const uint16_t* X, const uint16_t* W, float* Y,
 /// T >= 64, N >= 512; the 128 x 256 / 128 x 128 grouped-order WMMA kernel. False (nothing launched) otherwise / off gfx11.
 bool strata_pf_gemm_f16(const uint16_t* X, const uint16_t* W, float* Y, int64_t T, int64_t N, int64_t K, int64_t ldy,
                         float beta, void* stream = nullptr);
+/// Fused Split-Q8_0 WMMA GEMM: Y = beta * Y + X . dequant(W_q, W_d)^T without writing FP16 weights to VRAM.
+bool strata_pf_q8_gemm_f16(const uint16_t* X, const int8_t* W_q, const uint16_t* W_d, float* Y, int64_t T, int64_t N,
+                           int64_t K, int64_t ldy, float beta, void* stream = nullptr);
+/// Returns true if the active HIP device has RDNA3 (gfx11xx) Wave32 WMMA instructions.
+bool strata_wmma_gfx11_device();
 /// Opt-in narrow projection using the same FP32 kernel: 1 <= N < 512, T >= 64,
 /// K a positive multiple of 32. The existing wide GEMM dispatch is unchanged.
 bool strata_pf_gemm_narrow_f16(const uint16_t* X, const uint16_t* W, float* Y, int64_t T, int64_t N, int64_t K,

@@ -167,6 +167,7 @@ void Gguf::convert_small_tensors(bool packed_q2_down) {
         std::vector<uint8_t>* out;
     };
     std::vector<Job> jobs;
+    const bool is_nemochonk = strs_.count("general.architecture") && strs_.at("general.architecture") == "nemochonk";
     for (auto& kv : tensors_) {
         Tensor& t = kv.second;
         if (t.type == T_Q2_0) {   // the routed down experts of some layers: the same values as Q4_0 blocks
@@ -178,7 +179,19 @@ void Gguf::convert_small_tensors(bool packed_q2_down) {
             jobs.push_back({&t, 0, true, &owned_.back()});
             continue;
         }
-        const uint32_t want = conv::wanted_type(t.name);
+        uint32_t want = conv::wanted_type(t.name);
+        if (is_nemochonk) {
+            auto ends = [&](const char* s) {
+                const size_t l = std::strlen(s);
+                return t.name.size() >= l && t.name.compare(t.name.size() - l, l, s) == 0;
+            };
+            if (ends(".ssm_alpha.weight") || ends(".ssm_beta.weight") ||
+                ends(".ffn_up.weight") || ends(".ffn_down.weight") ||
+                ends(".ffn_latent_down.weight") || ends(".ffn_latent_up.weight") ||
+                ends(".indexer.attn_q_b.weight") || ends(".indexer.attn_k.weight") || ends(".indexer.proj.weight")) {
+                want = T_Q8_0;
+            }
+        }
         if (want == 0xFFFFFFFFu || want == t.type) continue;
         owned_.emplace_back();
         jobs.push_back({&t, want, false, &owned_.back()});
@@ -385,7 +398,7 @@ const Tensor& Gguf::t(const std::string& name) const {
     if (const Tensor* p = find(name)) return *p;
     throw std::runtime_error("gguf: no tensor " + name);
 }
-bool Gguf::has(const std::string& key) const { return ints_.count(key) || floats_.count(key) || int_arrays_.count(key); }
+bool Gguf::has(const std::string& key) const { return ints_.count(key) || floats_.count(key) || int_arrays_.count(key) || strs_.count(key); }
 int64_t Gguf::i(const std::string& key) const {
     auto it = ints_.find(key);
     if (it == ints_.end()) throw std::runtime_error("gguf: no integer key " + key);
