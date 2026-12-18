@@ -1,6 +1,7 @@
 // NemoChonk-Nano-95B-A7B dual-GPU model weights & hybrid VRAM/pinned-RAM MXFP4 ExpertCache.
 #pragma once
 
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
@@ -90,15 +91,15 @@ struct NcExpertCache {
     std::vector<int> slot_to_exp;        // [n_vram_slots]: global expert index or -1
     std::vector<uint8_t> slot_ref;       // CLOCK reference bit
 
-    // Host mirrors of per-layer device pointer tables
-    std::vector<const char*> h_ep_up;    // [total_experts]
-    std::vector<const char*> h_ep_dn;    // [total_experts]
+    // Pinned host mirrors of per-layer device pointer tables (truly async H2D updates)
+    const char** h_ep_up = nullptr;      // pinned [total_experts]
+    const char** h_ep_dn = nullptr;      // pinned [total_experts]
     const char** d_ep_up_all = nullptr;  // [total_experts] on GPU
     const char** d_ep_dn_all = nullptr;  // [total_experts] on GPU
 
-    // Cache hit/miss counters
-    uint64_t hits   = 0;
-    uint64_t misses = 0;
+    // Cache hit/miss counters (atomic for lock-free VRAM telemetry from main thread)
+    std::atomic<uint64_t> hits{0};
+    std::atomic<uint64_t> misses{0};
 };
 
 struct NcCardW {

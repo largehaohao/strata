@@ -1,12 +1,14 @@
 // Dual-GPU execution engine for NemoChonk-Nano-95B-A7B MXFP4_MOE.
-// Zero peer-to-peer GPU access: cross-card reductions use page-locked host memory + spin barrier.
+// Zero peer-to-peer GPU access: cross-card reductions use page-locked host memory + abort-safe spin barrier.
 #pragma once
 
 #include <atomic>
 #include <cstdint>
 #include <functional>
 #include <memory>
+#include <mutex>
 #include <random>
+#include <stdexcept>
 #include <string>
 #include <thread>
 #include <vector>
@@ -48,10 +50,14 @@ public:
     // Reset KV + GDP recurrent state (new conversation)
     void reset();
 
+    // Forward a batch of B tokens (1 <= B <= PREFILL_MAX_B) starting at current position `pos_`.
+    // Returns pointer to VOCAB logits for the last token if compute_logits_last==true.
+    const float* forward_batch(const int* token_ids, int B, bool compute_logits_last);
+
     // Forward a single token at current position `pos_`. Returns pointer to VOCAB logits if compute_logits==true.
     const float* forward_one(int token_id, bool compute_logits);
 
-    // Evaluate a prompt (with prefix reuse if matching previous history).
+    // Evaluate a prompt (with prefix reuse if matching previous history, using batched prefill).
     // Returns number of reused tokens; calls on_progress(done, total) periodically.
     // Stops early if cancel_flag becomes true.
     int eval_prompt(const std::vector<int>& tokens,
@@ -70,31 +76,47 @@ public:
 
 private:
     NcModel& model_;
-    int max_ctx_ = 0;
-    int pos_     = 0;
+    int max_ctx_       = 0;
+    int pos_           = 0;
+    int prefill_chunk_ = PREFILL_MAX_B;
     std::vector<int> history_;
 
     struct CardState;
     std::unique_ptr<CardState> cs_[NCARD];
 
-    // Host-pinned AllReduce staging (max N + MOE_LATENT = 3840 floats per card)
-    static constexpr int AR_MAX = N + MOE_LATENT;
-    float* ar_in_[NCARD]  = {};   // each card writes its partial sum here
+    // Host-pinned AllReduce staging (max PREFILL_MAX_B * (N + MOE_LATENT) floats per card)
+    static constexpr int AR_MAX = PREFILL_MAX_B * (N + MOE_LATENT);
+    float* ar_in_[NCARD]  = {};       // each card writes its partial sum here
     float* ar_out_        = nullptr;  // reduced sum read by all cards
     float* host_logits_   = nullptr;  // [VOCAB] gathered logits
 
-    // Worker thread synchronization
+    // Worker thread synchronization (abort-safe so one card throwing never deadlocks the peer)
     struct Barrier {
-        std::atomic<int> arrived{0};
-        std::atomic<int> phase{0};
-        void wait(int n) {
+        std::atomic<int>  arrived{0};
+        std::atomic<int>  phase{0};
+        std::atomic<bool> aborted{false};
+
+        void reset_abort() {
+            arrived.store(0, std::memory_order_relaxed);
+            aborted.store(false, std::memory_order_release);
+        }
+
+        void abort() {
+            aborted.store(true, std::memory_order_release);
+        }
+
+        bool wait(int n) {
+            if (aborted.load(std::memory_order_acquire)) return false;
             const int p = phase.load(std::memory_order_relaxed);
             if (arrived.fetch_add(1, std::memory_order_acq_rel) == n - 1) {
                 arrived.store(0, std::memory_order_relaxed);
                 phase.store(p + 1, std::memory_order_release);
-            } else {
-                while (phase.load(std::memory_order_acquire) == p) {}
+                return !aborted.load(std::memory_order_acquire);
             }
+            while (phase.load(std::memory_order_acquire) == p) {
+                if (aborted.load(std::memory_order_acquire)) return false;
+            }
+            return !aborted.load(std::memory_order_acquire);
         }
     };
 
@@ -102,16 +124,18 @@ private:
     std::atomic<Cmd> cmd_{Cmd::Idle};
     std::atomic<int> cmd_seq_{0};
     std::atomic<int> done_count_{0};
-    int  cur_token_ = 0;
-    int  cur_pos_   = 0;
-    bool cur_need_logits_ = false;
+    int32_t cur_tokens_[PREFILL_MAX_B] = {};
+    int     cur_batch_       = 0;
+    int     cur_pos_         = 0;
+    bool    cur_need_logits_ = false;
+    std::mutex worker_err_mu_;
     std::exception_ptr worker_err_;
 
     Barrier bar_;
     std::thread workers_[NCARD];
 
     void worker_loop(int c);
-    void run_forward_card(int c, int token_id, int pos, bool need_logits);
+    void run_forward_card(int c, const int32_t* tokens, int B, int pos0, bool need_logits);
     void allreduce_card(int c, float* d_buf, int count);
 };
 

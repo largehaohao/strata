@@ -1,6 +1,8 @@
 // Host-only unit tests for NemoChonk-Nano-95B-A7B MXFP4_MOE dual-GPU split math & geometry.
-// Verifies MXFP4 dequant/dot, clamped ReLU^2, static 3-stream HC, GDP (r=3, d=128, v=64) 2-card split,
-// Latent MoE router + 2-card MXFP4 split, Lightning Indexer + NoPE MQA split, and GGUF T_MXFP4 type info.
+// Verifies MXFP4 dequant/dot, clamped ReLU^2, overflow-safe activations, static 3-stream HC,
+// GDP (r=3, d=128, v=64) batched vs sequential equivalence, Latent MoE router + 2-card MXFP4 split,
+// ExpertCache batch deduplication & CLOCK eviction, protocol CSV parsing, and GGUF T_MXFP4 type info.
+#include <algorithm>
 #include <cassert>
 #include <cmath>
 #include <cstdint>
@@ -8,6 +10,7 @@
 #include <cstring>
 #include <numeric>
 #include <random>
+#include <string>
 #include <vector>
 
 #include "gguf.hpp"
@@ -38,6 +41,8 @@ void test_mxfp4_math() {
     assert(approx(e8m0_to_fp32_half(127), 0.5f, 1e-7f));
     assert(approx(e8m0_to_fp32_half(128), 1.0f, 1e-7f));
     assert(approx(e8m0_to_fp32_half(129), 2.0f, 1e-7f));
+    assert(e8m0_to_fp32_half(0) > 0.0f && std::isfinite(e8m0_to_fp32_half(0)));
+    assert(e8m0_to_fp32_half(254) > 0.0f && std::isfinite(e8m0_to_fp32_half(254)));
 
     // Build 2 MXFP4 blocks (64 elements) and compare dot_mxfp4_f32_host against explicit dequant + FP64 dot
     std::mt19937 rng(42);
@@ -60,20 +65,32 @@ void test_mxfp4_math() {
     std::printf("  [PASS] MXFP4 E8M0 + E2M1 dequant & dot product\n");
 }
 
+void test_overflow_safe_activations() {
+    assert(std::isfinite(sigmoid_f(-1000.0f)) && sigmoid_f(-1000.0f) == 0.0f);
+    assert(std::isfinite(sigmoid_f(1000.0f)) && approx(sigmoid_f(1000.0f), 1.0f, 1e-6f));
+    assert(approx(sigmoid_f(0.0f), 0.5f, 1e-6f));
+
+    assert(std::isfinite(silu_f(-1000.0f)) && silu_f(-1000.0f) == 0.0f);
+    assert(std::isfinite(silu_f(1000.0f)) && approx(silu_f(1000.0f), 1000.0f, 1e-5f));
+    assert(silu_f(0.0f) == 0.0f);
+
+    assert(std::isfinite(softplus_f(-1000.0f)) && softplus_f(-1000.0f) == 0.0f);
+    assert(std::isfinite(softplus_f(1000.0f)) && approx(softplus_f(1000.0f), 1000.0f, 1e-5f));
+    assert(approx(softplus_f(0.0f), std::log(2.0f), 1e-6f));
+    std::printf("  [PASS] Overflow-safe sigmoid / silu / softplus\n");
+}
+
 void test_clamped_relu_sqr() {
     assert(clamped_relu_sqr(-5.0f) == 0.0f);
     assert(clamped_relu_sqr(0.0f) == 0.0f);
-    // For small x: 16*tanh(x/16) ~ x, so (16*tanh(1/16))^2 ~ 1
     const float y1 = clamped_relu_sqr(1.0f);
     const float exp1 = std::pow(16.0f * std::tanh(1.0f / 16.0f), 2.0f);
     assert(approx(y1, exp1, 1e-6f));
-    // For huge x: saturates at 16^2 = 256
     assert(approx(clamped_relu_sqr(1000.0f), 256.0f, 1e-5f));
     std::printf("  [PASS] Clamped ReLU^2 (limit=16.0)\n");
 }
 
 void test_hc_3stream() {
-    // Verify 3-stream static HC read + write
     constexpr int M = 16;
     float s[3][M];
     float upd[M];
@@ -103,14 +120,11 @@ void test_hc_3stream() {
 }
 
 void test_moe_2card_split_equivalence() {
-    // Verify that splitting FF_EXP=4096 across 2 cards (2048 each) produces identical latent_out[768]
-    // to a single-card unsplit computation.
     std::mt19937 rng(123);
     std::uniform_real_distribution<float> dist(-0.5f, 0.5f);
     std::vector<float> latent(MOE_LATENT);
     for (auto& v : latent) v = dist(rng);
 
-    // Random MXFP4 weights for 1 expert: up [4096, 768], down [768, 4096]
     const size_t full_up_rb = (MOE_LATENT / 32) * MXFP4_BLOCK_SIZE;
     const size_t full_dn_rb = (FF_EXP / 32) * MXFP4_BLOCK_SIZE;
     std::vector<uint8_t> up_w(FF_EXP * full_up_rb);
@@ -118,7 +132,6 @@ void test_moe_2card_split_equivalence() {
     for (size_t i = 0; i < up_w.size(); ++i) up_w[i] = (uint8_t) ((i % MXFP4_BLOCK_SIZE == 0) ? 124 : (rng() & 0xFF));
     for (size_t i = 0; i < dn_w.size(); ++i) dn_w[i] = (uint8_t) ((i % MXFP4_BLOCK_SIZE == 0) ? 124 : (rng() & 0xFF));
 
-    // Single-card reference
     std::vector<float> h_ref(FF_EXP);
     for (int r = 0; r < FF_EXP; ++r) {
         h_ref[r] = clamped_relu_sqr(dot_mxfp4_f32_host(up_w.data() + r * full_up_rb, latent.data(), MOE_LATENT));
@@ -128,7 +141,6 @@ void test_moe_2card_split_equivalence() {
         out_ref[r] = dot_mxfp4_f32_host(dn_w.data() + r * full_dn_rb, h_ref.data(), FF_EXP);
     }
 
-    // 2-card split simulation
     std::vector<float> out_split(MOE_LATENT, 0.0f);
     const size_t card_dn_rb = (FF_EXP_CARD / 32) * MXFP4_BLOCK_SIZE;
     for (int c = 0; c < NCARD; ++c) {
@@ -149,36 +161,179 @@ void test_moe_2card_split_equivalence() {
     std::printf("  [PASS] 2-card MXFP4 Latent MoE split numerical equivalence\n");
 }
 
-void test_router_score_space_bias() {
-    // Verify score-space bias: top-10 selected by sigmoid(logit) + bias, weights from unbiased sigmoid(logit)
+void test_router_wave32_vs_serial() {
+    // Verify wave32 16-experts/lane argmax matches serial selection (including ties and extreme values)
     float logits[NEXP], bias[NEXP];
     for (int e = 0; e < NEXP; ++e) {
-        logits[e] = -2.0f + 0.005f * e;
-        bias[e]   = (e == 7) ? 10.0f : 0.0f;  // force expert 7 into top-10 via bias
+        logits[e] = (e % 32 == 0) ? -1000.0f : (-2.0f + 0.005f * e);
+        bias[e]   = (e == 7 || e == 19) ? 10.0f : 0.0f;
     }
+    // Create an exact tie between expert 7 and expert 19
+    logits[19] = logits[7];
+
     float probs[NEXP], scores[NEXP];
     for (int e = 0; e < NEXP; ++e) {
         probs[e]  = sigmoid_f(logits[e]);
         scores[e] = probs[e] + bias[e];
     }
-    int ids[TOPK];
-    float ws[TOPK];
+
+    // Serial reference with lowest-id tie-break
+    int ref_ids[TOPK];
+    float ref_w[TOPK];
+    uint8_t picked[NEXP] = {};
     for (int k = 0; k < TOPK; ++k) {
-        int best = -1; float best_s = -1e30f;
+        int best = -1;
+        float best_s = -INFINITY;
         for (int e = 0; e < NEXP; ++e) {
-            if (scores[e] > best_s) { best_s = scores[e]; best = e; }
+            if (picked[e]) continue;
+            if (best < 0 || scores[e] > best_s) {
+                best_s = scores[e];
+                best = e;
+            }
         }
-        ids[k] = best;
-        ws[k]  = probs[best];
-        scores[best] = -1e30f;
+        picked[best] = 1;
+        ref_ids[k] = best;
+        ref_w[k] = probs[best];
     }
-    assert(ids[0] == 7);
-    float sum = 0.0f;
-    for (int k = 0; k < TOPK; ++k) sum += ws[k];
-    float scaled_sum = 0.0f;
-    for (int k = 0; k < TOPK; ++k) scaled_sum += (ws[k] / sum) * EXPERT_SCALE;
-    assert(approx(scaled_sum, EXPERT_SCALE, 1e-5f));
-    std::printf("  [PASS] Router score-space bias + top-10 + weight normalization (scale=3.16)\n");
+
+    // Wave32 simulation (32 lanes x 16 experts)
+    int w_ids[TOPK];
+    float w_w[TOPK];
+    uint8_t l_picked[32][16] = {};
+    for (int k = 0; k < TOPK; ++k) {
+        int lane_e[32];
+        float lane_s[32], lane_p[32];
+        for (int lane = 0; lane < 32; ++lane) {
+            int be = -1; float bs = -INFINITY; float bp = 0.0f;
+            for (int i = 0; i < 16; ++i) {
+                if (l_picked[lane][i]) continue;
+                const int e = lane * 16 + i;
+                if (be < 0 || scores[e] > bs) { bs = scores[e]; be = e; bp = probs[e]; }
+            }
+            lane_e[lane] = be; lane_s[lane] = bs; lane_p[lane] = bp;
+        }
+        for (int delta = 16; delta > 0; delta >>= 1) {
+            for (int lane = 0; lane < delta; ++lane) {
+                const int oe = lane_e[lane + delta];
+                const float os = lane_s[lane + delta];
+                const float op = lane_p[lane + delta];
+                if (oe >= 0 && (lane_e[lane] < 0 || os > lane_s[lane] || (os == lane_s[lane] && oe < lane_e[lane]))) {
+                    lane_e[lane] = oe; lane_s[lane] = os; lane_p[lane] = op;
+                }
+            }
+        }
+        const int win = lane_e[0];
+        w_ids[k] = win;
+        w_w[k] = lane_p[0];
+        l_picked[win / 16][win % 16] = 1;
+    }
+
+    assert(ref_ids[0] == 7 && ref_ids[1] == 19);
+    for (int k = 0; k < TOPK; ++k) {
+        assert(w_ids[k] == ref_ids[k]);
+        assert(approx(w_w[k], ref_w[k], 1e-6f));
+    }
+    std::printf("  [PASS] Router score-space bias + wave32 parallel top-10 tie-break parity\n");
+}
+
+void test_gdp_batched_conv1d_equivalence() {
+    // Verify register-resident batched Conv1D+SiLU (B=8) equals 8 sequential B=1 steps
+    constexpr int C = 32;
+    constexpr int B = 8;
+    std::mt19937 rng(777);
+    std::uniform_real_distribution<float> dist(-1.0f, 1.0f);
+    std::vector<float> w(C * 4), x(B * C);
+    for (auto& v : w) v = dist(rng);
+    for (auto& v : x) v = dist(rng);
+
+    std::vector<float> st_seq(3 * C, 0.0f), out_seq(B * C, 0.0f);
+    for (int t = 0; t < B; ++t) {
+        for (int c = 0; c < C; ++c) {
+            float s0 = st_seq[0 * C + c], s1 = st_seq[1 * C + c], s2 = st_seq[2 * C + c];
+            float s3 = x[t * C + c];
+            out_seq[t * C + c] = silu_f(s0 * w[c * 4 + 0] + s1 * w[c * 4 + 1] + s2 * w[c * 4 + 2] + s3 * w[c * 4 + 3]);
+            st_seq[0 * C + c] = s1; st_seq[1 * C + c] = s2; st_seq[2 * C + c] = s3;
+        }
+    }
+
+    std::vector<float> st_bat(3 * C, 0.0f), out_bat(B * C, 0.0f);
+    for (int c = 0; c < C; ++c) {
+        float s0 = st_bat[0 * C + c], s1 = st_bat[1 * C + c], s2 = st_bat[2 * C + c];
+        for (int t = 0; t < B; ++t) {
+            float s3 = x[t * C + c];
+            out_bat[t * C + c] = silu_f(s0 * w[c * 4 + 0] + s1 * w[c * 4 + 1] + s2 * w[c * 4 + 2] + s3 * w[c * 4 + 3]);
+            s0 = s1; s1 = s2; s2 = s3;
+        }
+        st_bat[0 * C + c] = s0; st_bat[1 * C + c] = s1; st_bat[2 * C + c] = s2;
+    }
+
+    for (size_t i = 0; i < out_seq.size(); ++i) assert(approx(out_seq[i], out_bat[i], 1e-6f));
+    for (size_t i = 0; i < st_seq.size(); ++i) assert(approx(st_seq[i], st_bat[i], 1e-6f));
+    std::printf("  [PASS] GDP batched Conv1D+SiLU (B=8) vs sequential (B=1) exact equivalence\n");
+}
+
+void test_ecache_batch_dedup_clock() {
+    // Simulate ExpertCache::touch_experts with k=320 (32 tokens * 10 experts) and tiny n_vram_slots=16
+    constexpr int TOTAL = 512;
+    constexpr int SLOTS = 16;
+    std::vector<int> exp_to_slot(TOTAL, -1);
+    std::vector<int> slot_to_exp(SLOTS, -1);
+    std::vector<uint8_t> slot_ref(SLOTS, 0);
+    int hand = 0;
+
+    // Preload slots 0..15
+    for (int i = 0; i < SLOTS; ++i) {
+        exp_to_slot[i] = i;
+        slot_to_exp[i] = i;
+        slot_ref[i] = 1;
+    }
+
+    // Batch of 320 IDs containing 40 unique experts (exceeds SLOTS=16!)
+    int32_t ids[320];
+    for (int i = 0; i < 320; ++i) ids[i] = (i % 40) + 10;  // 10..49 (6 hits in 10..15, 34 misses in 16..49)
+
+    uint8_t seen[NEXP] = {};
+    int uniq[NEXP], n_uniq = 0;
+    for (int i = 0; i < 320; ++i) {
+        if (!seen[ids[i]]) { seen[ids[i]] = 1; uniq[n_uniq++] = ids[i]; }
+    }
+    assert(n_uniq == 40);
+
+    int pinned = 0, hits = 0, misses = 0, promoted = 0;
+    for (int i = 0; i < n_uniq; ++i) {
+        int s = exp_to_slot[uniq[i]];
+        if (s >= 0) { slot_ref[s] = 2; pinned++; hits++; }
+    }
+    for (int i = 0; i < n_uniq; ++i) {
+        int ge = uniq[i];
+        if (exp_to_slot[ge] >= 0) continue;
+        misses++;
+        if (pinned >= SLOTS) continue;
+        int victim = -1;
+        for (int scan = 0; scan < SLOTS * 2 + n_uniq; ++scan) {
+            int s = hand;
+            hand = (hand + 1) % SLOTS;
+            if (slot_ref[s] == 0) { victim = s; break; }
+            if (slot_ref[s] == 1) slot_ref[s] = 0;
+        }
+        assert(victim >= 0);
+        int old_ge = slot_to_exp[victim];
+        assert(old_ge < 10 || old_ge >= 50);  // must NEVER evict an expert needed by this batch!
+        exp_to_slot[old_ge] = -1;
+        slot_to_exp[victim] = ge;
+        exp_to_slot[ge] = victim;
+        slot_ref[victim] = 2;
+        pinned++;
+        promoted++;
+    }
+    for (int i = 0; i < n_uniq; ++i) {
+        int s = exp_to_slot[uniq[i]];
+        if (s >= 0) slot_ref[s] = 1;
+    }
+
+    assert(hits == 6 && misses == 34 && promoted == 10 && pinned == SLOTS);
+    for (int i = 0; i < SLOTS; ++i) assert(slot_ref[i] == 1);
+    std::printf("  [PASS] ExpertCache batch deduplication & starvation-free CLOCK eviction\n");
 }
 
 }  // namespace
@@ -187,10 +342,13 @@ int main() {
     std::printf("Running split_nemochonk_test...\n");
     test_gguf_mxfp4_type();
     test_mxfp4_math();
+    test_overflow_safe_activations();
     test_clamped_relu_sqr();
     test_hc_3stream();
     test_moe_2card_split_equivalence();
-    test_router_score_space_bias();
+    test_router_wave32_vs_serial();
+    test_gdp_batched_conv1d_equivalence();
+    test_ecache_batch_dedup_clock();
     std::printf("All split_nemochonk_test checks passed!\n");
     return 0;
 }

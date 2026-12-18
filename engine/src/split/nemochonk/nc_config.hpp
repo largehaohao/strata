@@ -116,9 +116,13 @@ struct NcArch {
 
 NC_HD float e8m0_to_fp32_half(uint8_t x) {
     const uint32_t bits = (x < 2) ? (0x00200000u << x) : (uint32_t(x - 1) << 23);
+#if defined(__CUDA_ARCH__) || defined(__HIP_DEVICE_COMPILE__)
+    return __uint_as_float(bits);
+#else
     float f;
     std::memcpy(&f, &bits, sizeof(f));
     return f;
+#endif
 }
 
 NC_HD int8_t mxfp4_kval(uint8_t nibble) {
@@ -135,12 +139,16 @@ NC_HD float clamped_relu_sqr(float x) {
     return a * a;
 }
 
-NC_HD float silu_f(float x) {
-    return x / (1.0f + expf(-x));
+NC_HD float sigmoid_f(float x) {
+    if (x >= 0.0f) {
+        return 1.0f / (1.0f + expf(-x));
+    }
+    const float e = expf(x);
+    return e / (1.0f + e);
 }
 
-NC_HD float sigmoid_f(float x) {
-    return 1.0f / (1.0f + expf(-x));
+NC_HD float silu_f(float x) {
+    return x * sigmoid_f(x);
 }
 
 NC_HD float softplus_f(float x) {

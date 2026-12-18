@@ -1,6 +1,7 @@
 // strata-split-nemochonk-N: dual-GPU split engine entrypoint speaking Strata's --serve stdin/stdout line protocol.
 #include <atomic>
 #include <chrono>
+#include <csignal>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -59,27 +60,50 @@ CliArgs parse_cli(int argc, char** argv) {
                 if (!tok.empty()) a.eos_ids.push_back(std::stoi(tok));
             }
         } else if (k == "--mtp" || k == "--draft-vocab" || k == "--draft" || k == "--draft-model" ||
-                   k == "--draft-tap" || k == "--spec" || k == "--lookup" || k == "--conversation-cache-mib" ||
-                   k == "--spec-long-ctx") {
+                   k == "--draft-tap" || k == "--spec" || k == "--spec-min-p" || k == "--lookup" ||
+                   k == "--conversation-cache-mib" || k == "--spec-long-ctx") {
             (void) val();  // accepted for launcher compatibility; NemoChonk MXFP4_MOE runs without MTP
-        } else if (k == "--vision" || k == "--help" || k == "-h") {
-            if (k == "--help" || k == "-h") {
-                std::fprintf(stderr, "Usage: strata-split-nemochonk-%d --serve --native MODEL.gguf [--max-context N] [--eos-ids 2]\n", fnx::nc::NCARD);
-                std::exit(0);
-            }
+        } else if (k == "--vision") {
+            continue;
+        } else if (k == "--help" || k == "-h") {
+            std::fprintf(stderr, "Usage: strata-split-nemochonk-%d --serve --native MODEL.gguf [--max-context N] [--eos-ids 2]\n", fnx::nc::NCARD);
+            std::exit(0);
         }
     }
     if (a.gguf.empty()) {
         throw std::runtime_error("strata-split-nemochonk: --native <model-00001-of-00002.gguf> is required");
+    }
+    if (a.max_ctx <= 0) {
+        throw std::runtime_error("strata-split-nemochonk: --max-context must be > 0");
     }
     return a;
 }
 
 struct GenReq {
     int max_new = 512;
+    bool prefill_only = false;
     fnx::nc::SampleParams sp;
     std::vector<int> ids;
 };
+
+void parse_id_token(const std::string& tok, std::vector<int>& out) {
+    // Strata's server.py sends comma-separated token IDs ("1,234,567"); also accept space-separated IDs.
+    size_t start = 0;
+    while (start <= tok.size()) {
+        const size_t comma = tok.find(',', start);
+        const std::string part = (comma == std::string::npos) ? tok.substr(start) : tok.substr(start, comma - start);
+        if (!part.empty()) {
+            size_t pos = 0;
+            const int id = std::stoi(part, &pos);
+            if (pos != part.size()) {
+                throw std::runtime_error("GEN: invalid token id '" + part + "'");
+            }
+            out.push_back(id);
+        }
+        if (comma == std::string::npos) break;
+        start = comma + 1;
+    }
+}
 
 GenReq parse_gen(const std::string& line) {
     std::istringstream ss(line);
@@ -87,6 +111,7 @@ GenReq parse_gen(const std::string& line) {
     ss >> cmd;
     GenReq r;
     if (!(ss >> r.max_new)) throw std::runtime_error("GEN: missing max_new");
+    if (r.max_new < 0) throw std::runtime_error("GEN: max_new must be >= 0");
     std::string tok;
     while (ss >> tok) {
         const size_t eq = tok.find('=');
@@ -97,22 +122,35 @@ GenReq parse_gen(const std::string& line) {
             else if (k == "top_p") r.sp.top_p = std::stof(v);
             else if (k == "min_p") r.sp.min_p = std::stof(v);
             else if (k == "top_k") r.sp.top_k = std::stoi(v);
-            else if (k == "repeat_penalty" || k == "rep_pen") r.sp.repeat_penalty = std::stof(v);
-            else if (k == "presence_penalty" || k == "pres_pen") r.sp.presence_penalty = std::stof(v);
-            else if (k == "frequency_penalty" || k == "freq_pen") r.sp.frequency_penalty = std::stof(v);
-            else if (k == "repeat_last_n" || k == "rep_last_n") r.sp.repeat_last_n = std::stoi(v);
+            else if (k == "penalty_repeat" || k == "repeat_penalty" || k == "rep_pen") r.sp.repeat_penalty = std::stof(v);
+            else if (k == "penalty_present" || k == "presence_penalty" || k == "pres_pen") r.sp.presence_penalty = std::stof(v);
+            else if (k == "penalty_freq" || k == "frequency_penalty" || k == "freq_pen") r.sp.frequency_penalty = std::stof(v);
+            else if (k == "penalty_last_n" || k == "repeat_last_n" || k == "rep_last_n") r.sp.repeat_last_n = std::stoi(v);
             else if (k == "seed") r.sp.seed = std::stoull(v);
-            // Ignore unknown optional keys gracefully
+            else if (k == "prefill") r.prefill_only = (v != "0" && v != "false");
+            // Ignore unknown optional keys (e.g., keep=, ckpt=, hold=) gracefully
         } else {
-            r.ids.push_back(std::stoi(tok));
+            parse_id_token(tok, r.ids);
         }
     }
+    if (r.max_new == 0) r.prefill_only = true;
     return r;
+}
+
+std::string format_done(int generated, int prompt_tokens, double prompt_ms, double decode_ms,
+                        const std::string& finish, int reused) {
+    char buf[256];
+    std::snprintf(buf, sizeof(buf), "DONE %d %d %.1f %.1f %s 0 0 %d",
+                  generated, prompt_tokens, prompt_ms, decode_ms, finish.c_str(), reused);
+    return std::string(buf);
 }
 
 }  // namespace
 
 int main(int argc, char** argv) {
+#if !defined(_WIN32)
+    std::signal(SIGPIPE, SIG_IGN);
+#endif
     try {
         const CliArgs args = parse_cli(argc, argv);
 
@@ -134,11 +172,12 @@ int main(int argc, char** argv) {
             return false;
         };
 
-        say("INFO arch=nemochonk cards=" + std::to_string(fnx::nc::NCARD) +
+        // Match Strata server.py's INFO + READY <max_context> stop handshake
+        say("INFO engine=sfnx version=0.2 spec=0 arch=nemochonk cards=" + std::to_string(fnx::nc::NCARD) +
             " max_context=" + std::to_string(args.max_ctx) +
             " batch_slots=1 vocab=" + std::to_string(model.vocab_size()) +
             " eos=" + std::to_string(model.eos_id()));
-        say("READY");
+        say("READY " + std::to_string(args.max_ctx) + " stop");
 
         std::atomic<bool> cancel{false};
         std::thread gen_thread;
@@ -174,6 +213,10 @@ int main(int argc, char** argv) {
                        << "(ec_hit=" << v.ec_hits << ",miss=" << v.ec_miss << ")";
                 }
                 say(os.str());
+            } else if (line.rfind("BGEN ", 0) == 0 || line.rfind("BGENI ", 0) == 0) {
+                say("ERR BGEN: strata-split-nemochonk runs without --batch");
+            } else if (line.rfind("GENI ", 0) == 0) {
+                say("ERR GENI: strata-split-nemochonk runs without --vision");
             } else if (line.rfind("GEN ", 0) == 0) {
                 cancel.store(true, std::memory_order_release);
                 join_gen();
@@ -185,6 +228,11 @@ int main(int argc, char** argv) {
                         const GenReq req = parse_gen(req_line);
                         if (req.ids.empty()) {
                             say("ERR empty prompt");
+                            return;
+                        }
+                        if ((int) req.ids.size() > engine.max_ctx()) {
+                            say("ERR prompt length " + std::to_string(req.ids.size()) +
+                                " exceeds max_context=" + std::to_string(engine.max_ctx()));
                             return;
                         }
                         const auto t0 = std::chrono::steady_clock::now();
@@ -202,7 +250,11 @@ int main(int argc, char** argv) {
                         const double prompt_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
 
                         if (cancel.load(std::memory_order_acquire) || processed < (int) req.ids.size()) {
-                            say("DONE 0 " + std::to_string(processed) + " " + std::to_string((int) prompt_ms) + " 0 cancel 0 0 " + std::to_string(reused));
+                            say(format_done(0, processed, prompt_ms, 0.0, "cancel", reused));
+                            return;
+                        }
+                        if (req.prefill_only || req.max_new == 0) {
+                            say(format_done(0, processed, prompt_ms, 0.0, "stop", reused));
                             return;
                         }
 
@@ -234,9 +286,7 @@ int main(int argc, char** argv) {
 
                         const auto td1 = std::chrono::steady_clock::now();
                         const double decode_ms = std::chrono::duration<double, std::milli>(td1 - td0).count();
-                        say("DONE " + std::to_string(generated) + " " + std::to_string(processed) + " " +
-                            std::to_string((int) prompt_ms) + " " + std::to_string((int) decode_ms) + " " +
-                            finish + " 0 0 " + std::to_string(reused));
+                        say(format_done(generated, processed, prompt_ms, decode_ms, finish, reused));
                     } catch (const std::exception& ex) {
                         say(std::string("ERR ") + ex.what());
                     }
@@ -250,7 +300,7 @@ int main(int argc, char** argv) {
         return 0;
     } catch (const std::exception& ex) {
         std::fprintf(stderr, "strata-split-nemochonk fatal: %s\n", ex.what());
-        say(std::string("ERR ") + ex.what());
+        say(std::string("ERR FATAL: ") + ex.what());
         return 1;
     }
 }
