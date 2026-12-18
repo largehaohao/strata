@@ -66,6 +66,7 @@ TypeInfo type_info(uint32_t t) {
         case T_IQ2_S: return {256, 82};
         case T_IQ2_XXS: return {256, 66};
         case T_IQ4_XS: return {256, 136};
+        case T_MXFP4: return {32, 17};
         case T_Q2_0: return {64, 18};
     }
     throw std::runtime_error("gguf: unknown ggml type " + std::to_string(t));

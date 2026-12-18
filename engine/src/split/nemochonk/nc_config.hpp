@@ -1,0 +1,227 @@
+// NemoChonk-Nano-95B-A7B (Mistral 5 Nano Preview, MXFP4_MOE) dual-GPU split configuration and shared math helpers.
+// No peer-to-peer GPU access is used anywhere: all cross-card reductions go through page-locked host memory.
+#pragma once
+
+#include <algorithm>
+#include <cmath>
+#include <cstdint>
+#include <cstring>
+#include <stdexcept>
+#include <string>
+#include <vector>
+
+#ifndef FNX_NCARD
+#define FNX_NCARD 2
+#endif
+
+namespace fnx::nc {
+
+constexpr int NCARD = FNX_NCARD;
+static_assert(NCARD == 2 || NCARD == 4, "strata-split-nemochonk supports 2 or 4 cards");
+
+// NemoChonk-Nano-95B-A7B canonical geometry (verified against AtomicChat MXFP4_MOE GGUF & llama.cpp PR #35028)
+constexpr int N           = 3072;    // embedding_length
+constexpr int HC          = 3;       // hyper_connection.count (wide residual streams)
+constexpr int NL          = 40;      // block_count
+constexpr int VOCAB       = 262144;  // Tekken vocabulary size
+constexpr int BOS_ID      = 1;       // <s>
+constexpr int EOS_ID      = 2;       // </s>
+
+// MQA + Lightning Indexer (DSA) layers: 8 layers (3, 7, 12, 17, 22, 27, 32, 36)
+constexpr int N_HEAD      = 16;
+constexpr int N_KV        = 1;
+constexpr int HD          = 256;     // key_length = value_length = 256
+constexpr int N_HEAD_CARD = N_HEAD / NCARD;
+static_assert(N_HEAD % NCARD == 0, "N_HEAD must divide evenly across NCARD");
+constexpr int IDX_HEADS   = 4;
+constexpr int IDX_DIM     = 128;
+constexpr int IDX_TOP_K   = 2048;
+
+// GDP (Gated Delta Product, Householder r=3) recurrent layers: 32 layers
+constexpr int GDP_H       = 24;      // ssm.group_count = ssm.time_step_rank
+constexpr int GDP_D       = 128;     // ssm.state_size (key/query dim)
+constexpr int GDP_V       = 64;      // ssm.inner_size / GDP_H = 1536 / 24
+constexpr int GDP_R       = 3;       // ssm_householder_count
+constexpr int GDP_K       = 4;       // ssm.conv_kernel
+constexpr int GDP_H_CARD  = GDP_H / NCARD;
+static_assert(GDP_H % NCARD == 0, "GDP_H must divide evenly across NCARD");
+constexpr int GDP_C_CARD  = GDP_H_CARD * (GDP_D + GDP_R * (GDP_D + GDP_V));  // 12 * (128 + 3*192) = 8448
+
+// FFN & Latent MoE geometry
+constexpr int NEXP          = 512;
+constexpr int TOPK          = 10;
+constexpr int MOE_LATENT    = 768;
+constexpr int FF_EXP        = 4096;
+constexpr int FF_EXP_CARD   = FF_EXP / NCARD;
+static_assert(FF_EXP % NCARD == 0 && (FF_EXP_CARD % 32) == 0, "FF_EXP_CARD must be a multiple of 32");
+constexpr int FF_SH         = 4096;
+constexpr int FF_SH_CARD    = FF_SH / NCARD;
+static_assert(FF_SH % NCARD == 0 && (FF_SH_CARD % 32) == 0, "FF_SH_CARD must be a multiple of 32");
+constexpr int FF_DENSE      = 12288;
+constexpr int FF_DENSE_CARD = FF_DENSE / NCARD;
+static_assert(FF_DENSE % NCARD == 0 && (FF_DENSE_CARD % 32) == 0, "FF_DENSE_CARD must be a multiple of 32");
+constexpr int VOCAB_CARD    = VOCAB / NCARD;
+static_assert(VOCAB % NCARD == 0, "VOCAB must divide evenly across NCARD");
+
+// Constants from llama.cpp nemochonk.cpp
+constexpr float RELU_CLAMP   = 16.0f;
+constexpr float RMS_EPS      = 1e-5f;
+constexpr float LN_EPS       = 1e-6f;
+constexpr float GDP_L2_EPS   = 1e-6f;
+constexpr float EXPERT_SCALE = 3.16f;
+
+// MXFP4 block format: 1 byte E8M0 exponent + 16 bytes packed 4-bit nibbles (32 elements per 17-byte block)
+constexpr int QK_MXFP4_NC      = 32;
+constexpr int MXFP4_BLOCK_SIZE = 17;
+constexpr int QK_Q8_0_NC       = 32;
+constexpr int Q8_0_BLOCK_SIZE  = 34;
+
+// Per-expert byte sizes on a single card
+constexpr size_t EXP_UP_ROW_BYTES = (MOE_LATENT / QK_MXFP4_NC) * MXFP4_BLOCK_SIZE;     // 24 * 17 = 408 B
+constexpr size_t EXP_UP_BYTES     = (size_t) FF_EXP_CARD * EXP_UP_ROW_BYTES;           // 2048 * 408 = 835,584 B
+constexpr size_t EXP_DN_ROW_BYTES = (FF_EXP_CARD / QK_MXFP4_NC) * MXFP4_BLOCK_SIZE;    // 64 * 17 = 1,088 B
+constexpr size_t EXP_DN_BYTES     = (size_t) MOE_LATENT * EXP_DN_ROW_BYTES;            // 768 * 1088 = 835,584 B
+constexpr size_t EXP_SLOT_BYTES   = EXP_UP_BYTES + EXP_DN_BYTES;                       // 1,671,168 B (~1.594 MiB)
+
+// Layer topology loaded from GGUF metadata
+struct NcLayerMeta {
+    bool is_attn      = false;   // head_count_kv[l] == 1 (MQA + Lightning Indexer); else GDP recurrent
+    int  ffn_dense    = 0;       // feed_forward_length[l] (12288 for dense FFN layers, else 0)
+    int  ffn_exp      = 0;       // expert_feed_forward_length[l] (4096 for MoE layers, else 0)
+    int  attn_idx     = -1;      // 0..7 index into KV/indexer cache arrays if is_attn
+    int  gdp_idx      = -1;      // 0..31 index into GDP recurrent state arrays if !is_attn
+    int  moe_idx      = -1;      // 0..27 index into MoE expert cache layers if ffn_exp > 0
+};
+
+struct NcArch {
+    int n_layers      = NL;
+    int n_attn_layers = 0;
+    int n_gdp_layers  = 0;
+    int n_moe_layers  = 0;
+    float rms_eps     = RMS_EPS;
+    float ln_eps      = LN_EPS;
+    float expert_scale = EXPERT_SCALE;
+    bool expert_norm  = true;
+    bool router_bias_on_logits = false;  // "score" => false, "logit" => true
+    float ssm_decay_min = 0.0f;
+    NcLayerMeta layers[NL];
+};
+
+// Shared host/device helpers
+#if defined(__CUDACC__) || defined(__HIPCC__)
+#define NC_HD __host__ __device__ __forceinline__
+#else
+#define NC_HD inline
+#endif
+
+NC_HD float e8m0_to_fp32_half(uint8_t x) {
+    const uint32_t bits = (x < 2) ? (0x00200000u << x) : (uint32_t(x - 1) << 23);
+    float f;
+    std::memcpy(&f, &bits, sizeof(f));
+    return f;
+}
+
+NC_HD int8_t mxfp4_kval(uint8_t nibble) {
+    static constexpr int8_t LUT[16] = {
+        0, 1, 2, 3, 4, 6, 8, 12,
+        0, -1, -2, -3, -4, -6, -8, -12
+    };
+    return LUT[nibble & 0x0Fu];
+}
+
+NC_HD float clamped_relu_sqr(float x) {
+    if (x <= 0.0f) return 0.0f;
+    const float a = RELU_CLAMP * tanhf(x * (1.0f / RELU_CLAMP));
+    return a * a;
+}
+
+NC_HD float silu_f(float x) {
+    return x / (1.0f + expf(-x));
+}
+
+NC_HD float sigmoid_f(float x) {
+    return 1.0f / (1.0f + expf(-x));
+}
+
+NC_HD float softplus_f(float x) {
+    if (x > 20.0f) return x;
+    if (x < -20.0f) return expf(x);
+    return log1pf(expf(x));
+}
+
+// IEEE-754 half-precision (uint16_t) to float32 conversion (host-safe)
+inline float fp16_to_fp32_host(uint16_t h) {
+    const uint32_t sign = (uint32_t(h & 0x8000u)) << 16;
+    const uint32_t exp  = (h >> 10) & 0x1Fu;
+    const uint32_t mant = h & 0x03FFu;
+    uint32_t bits = 0;
+    if (exp == 0) {
+        if (mant == 0) {
+            bits = sign;
+        } else {
+            uint32_t m = mant;
+            uint32_t e = 127 - 14;
+            while ((m & 0x0400u) == 0) { m <<= 1; --e; }
+            m &= 0x03FFu;
+            bits = sign | (e << 23) | (m << 13);
+        }
+    } else if (exp == 31) {
+        bits = sign | 0x7F800000u | (mant << 13);
+    } else {
+        bits = sign | ((exp + (127 - 15)) << 23) | (mant << 13);
+    }
+    float f;
+    std::memcpy(&f, &bits, sizeof(f));
+    return f;
+}
+
+// Host reference dequantization for MXFP4 (used in unit tests)
+inline void dequant_mxfp4_row_host(const uint8_t* src, float* dst, int n) {
+    const int nb = n / QK_MXFP4_NC;
+    for (int b = 0; b < nb; ++b) {
+        const uint8_t* blk = src + (size_t) b * MXFP4_BLOCK_SIZE;
+        const float d = e8m0_to_fp32_half(blk[0]);
+        for (int j = 0; j < 16; ++j) {
+            const uint8_t q = blk[1 + j];
+            dst[b * 32 + j]      = d * (float) mxfp4_kval(q & 0x0Fu);
+            dst[b * 32 + j + 16] = d * (float) mxfp4_kval(q >> 4);
+        }
+    }
+}
+
+// Host reference dot product for MXFP4 x FP32
+inline float dot_mxfp4_f32_host(const uint8_t* src, const float* x, int n) {
+    const int nb = n / QK_MXFP4_NC;
+    float sum = 0.0f;
+    for (int b = 0; b < nb; ++b) {
+        const uint8_t* blk = src + (size_t) b * MXFP4_BLOCK_SIZE;
+        const float d = e8m0_to_fp32_half(blk[0]);
+        float acc = 0.0f;
+        for (int j = 0; j < 16; ++j) {
+            const uint8_t q = blk[1 + j];
+            acc += (float) mxfp4_kval(q & 0x0Fu) * x[b * 32 + j];
+            acc += (float) mxfp4_kval(q >> 4)    * x[b * 32 + j + 16];
+        }
+        sum += d * acc;
+    }
+    return sum;
+}
+
+// Host reference dot product for Q8_0 x FP32
+inline float dot_q8_0_f32_host(const uint8_t* src, const float* x, int n) {
+    const int nb = n / QK_Q8_0_NC;
+    float sum = 0.0f;
+    for (int b = 0; b < nb; ++b) {
+        const uint8_t* blk = src + (size_t) b * Q8_0_BLOCK_SIZE;
+        uint16_t d16;
+        std::memcpy(&d16, blk, 2);
+        const float d = fp16_to_fp32_host(d16);
+        const int8_t* qs = reinterpret_cast<const int8_t*>(blk + 2);
+        float acc = 0.0f;
+        for (int j = 0; j < 32; ++j) acc += (float) qs[j] * x[b * 32 + j];
+        sum += d * acc;
+    }
+    return sum;
+}
+
+}  // namespace fnx::nc
