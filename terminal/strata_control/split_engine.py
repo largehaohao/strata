@@ -56,14 +56,15 @@ AUTO_SPLIT_AMD_ARCHS: tuple = ("gfx1201",)
 AUTO_SPLIT_AMD_CARD_COUNTS: tuple = (4,)
 #: routed-expert types for which mode "auto" starts it on AMD: the UD-Q4_K_XL family and the IQ3_S set (i-quant and Q2_0 experts). With the shared expert fused into the routed launches
 #: (round 0212) the split beats the layer split on 4 x R9700 with the IQ3_S set: 1 user 187 against 104 tok/s, 8 users 365 against 321 (phaseA-tests/round0212/RESULTS-AMDSPLIT.md).
-AUTO_SPLIT_AMD_EXPERT_TYPES: frozenset = frozenset({"Q4_K", "Q5_K", "Q6_K", "Q5_1", "Q8_0", "Q2_0", "IQ2_S", "IQ3_XXS", "IQ3_S", "IQ4_XS", "IQ4_NL"})
+AUTO_SPLIT_AMD_EXPERT_TYPES: frozenset = frozenset({"Q4_K", "Q5_K", "Q6_K", "Q5_1", "Q8_0", "Q2_0", "IQ2_S", "IQ3_XXS", "IQ3_S", "IQ4_XS", "IQ4_NL", "MXFP4"})
 TESTED_CONTEXT = 131072
 MAX_CARDS = 4
 LAYERS, EXPERTS = 48, 512          # Qwen3.8-Flash-Next
 QWEN4_35B_SHAPES = {(40, 256), (41, 256)}   # Qwen4-35B-A3B (40 trunk layers, +1 optional built-in nextn MTP layer)
+NEMOCHONK_SHAPES = {(40, 512)}              # Mistral 5 NemoChonk-Nano-95B-A7B (40 layers, 512 MXFP4 routed experts)
 EXPERT_TYPES = {"Q4_K", "Q5_K", "Q6_K", "Q5_1", "Q8_0", "Q4_0",   # the routed-expert kernels (decode and prompt)
                 "IQ2_S", "IQ3_XXS", "IQ3_S", "IQ4_XS", "IQ4_NL",  # ggml's i-quant vec_dots; prompt tiles in src/moe_mma_iq.cuh
-                "Q2_0"}                                           # Strata's 2-bit type: the loader repacks it to Q4_0 blocks (twice the bytes)
+                "Q2_0", "MXFP4"}                                  # Strata's 2-bit type & native MXFP4 routed experts (NemoChonk)
 # the loader (Gguf::convert_small_tensors) converts the dense tensors to Q8_0/F32 only when the file has one of these routed types
 CONVERT_TRIGGERS = {"IQ2_S", "IQ3_XXS", "IQ3_S", "Q2_0"}
 # and can read these types to do it
@@ -240,6 +241,7 @@ def decide(*, enabled: bool, system: str, cards: list[Card], ram_total_gib: floa
     elif bad:
         why.append("the model's routed experts use " + "/".join(bad) + ", which it does not read")
     is_qwen4_35b = (model.layers, model.experts) in QWEN4_35B_SHAPES
+    is_nemochonk = (model.layers, model.experts) in NEMOCHONK_SHAPES and "MXFP4" in set(model.routed_types)
     converts = bool(CONVERT_TRIGGERS & set(model.routed_types)) or is_qwen4_35b  # the loader converts dense tensors to Q8_0/F32
     readable = CONVERTED_FROM if converts else {"Q8_0"}
     if model.embd_type not in readable:
@@ -251,10 +253,15 @@ def decide(*, enabled: bool, system: str, cards: list[Card], ram_total_gib: floa
         why.append(f"the output head is {model.output_type}, which it cannot read" + ("" if converts else " (it needs Q8_0)"))
     if model.ple_type is not None and model.ple_type not in PLE_TYPES:
         why.append(f"the per-layer embedding table is {model.ple_type}, it needs IQ4_NL or Q8_0")
-    if (model.layers, model.experts) != (LAYERS, EXPERTS) and not is_qwen4_35b:
-        why.append("it only knows Qwen3.8-Flash-Next (48 layers, 512 experts) and Qwen4-35B-A3B (40/41 layers, 256 experts)")
-    need_vram = model.routed_bytes / GIB / max(n, 1) + CARD_OVERHEAD_GIB
-    need_ram = model.embd_ram_bytes / GIB + RAM_PINNED_BUFFERS_GIB + cache_mib / 1024
+    if (model.layers, model.experts) != (LAYERS, EXPERTS) and not is_qwen4_35b and not is_nemochonk:
+        why.append("it only knows Qwen3.8-Flash-Next (48 layers, 512 experts), Qwen4-35B-A3B (40/41 layers, 256 experts) and NemoChonk-Nano-95B (40 layers, 512 MXFP4 experts)")
+    if is_nemochonk:
+        # Hybrid VRAM + pinned host RAM ExpertCache: each card only needs static dense/KV weights (~6 GiB) + cache slots
+        need_vram = 12.0
+        need_ram = model.routed_bytes / GIB + model.embd_ram_bytes / GIB
+    else:
+        need_vram = model.routed_bytes / GIB / max(n, 1) + CARD_OVERHEAD_GIB
+        need_ram = model.embd_ram_bytes / GIB + RAM_PINNED_BUFFERS_GIB + cache_mib / 1024
     if cards and n >= 2 and min(c.room_mib for c in cards) / 1024 < need_vram:
         has = f"{min(c.room_mib for c in cards) / 1024:.0f} GiB" + (" free" if any(c.free_mib is not None for c in cards) else "")   # free memory when it was read, else the size
         why.append(f"all the experts do not fit in the cards' memory (each card needs about {need_vram:.0f} GiB, has {has})")
@@ -276,8 +283,9 @@ def split_config(base: dict, decision: Decision, *, exe: str, native: str, mtp_d
     cfg["exe"] = exe
     # the drafter: the model's draft layer (--mtp), or, when the person chose DFlash2 by name, DFlash2's pack (--draft dflash2 --draft-model PACK; one drafter a lane on the
     # first card, the MTP layer is not loaded)
-    drafter = ["--draft", "dflash2", "--draft-model", dflash2_pack] if dflash2_pack else ["--mtp", mtp_dir]
-    cfg["args"] = ["--native", native, *drafter, "--draft-vocab", draft_vocab, "--max-context", str(context),
+    drafter = ["--draft", "dflash2", "--draft-model", dflash2_pack] if dflash2_pack else (["--mtp", mtp_dir] if mtp_dir else [])
+    vocab_arg = ["--draft-vocab", draft_vocab] if draft_vocab else []
+    cfg["args"] = ["--native", native, *drafter, *vocab_arg, "--max-context", str(context),
                    "--spec", "6", "--lookup", "15", "--conversation-cache-mib", str(cache_mib), "--batch", str(min(MAX_LANES, max(lanes, 1)))]
     if vision:
         cfg["args"].append("--vision")
@@ -288,7 +296,7 @@ def split_config(base: dict, decision: Decision, *, exe: str, native: str, mtp_d
     # drafter step, which resolves Auto to DFlash2 where the engine has it, from adding DFlash2 flags to the split engine's arguments (it would refuse them
     # and every start would fall back to the layer split). The fallback keeps the person's own choice (or none: Auto), so the layer split that starts
     # instead gets DFlash2 as usual.
-    cfg["drafting"] = "dflash2" if dflash2_pack else "mtp"   # (drafting.apply leaves a split run config with --draft dflash2 as it is)
+    cfg["drafting"] = "dflash2" if dflash2_pack else ("mtp" if mtp_dir else "off")   # (drafting.apply leaves a split run config with --draft dflash2 as it is)
     cfg["split_engine_note"] = decision.line
     return cfg
 
@@ -611,13 +619,16 @@ def _apply(cfg: dict, *, exe_for_cards, system, allow_untested, probe, ram, scan
         return gate
     amd = cards[0].vendor == "amd"
     is_qwen4_35b = (model.layers, model.experts) in QWEN4_35B_SHAPES
+    is_nemochonk = (model.layers, model.experts) in NEMOCHONK_SHAPES and "MXFP4" in set(model.routed_types)
     # NVIDIA: strata-split-N-sm<cc> or strata-split-N; AMD: strata-split-N-<arch> (gfx1201), the third argument
-    if is_qwen4_35b:
+    if is_nemochonk:
+        exe = exe_finder(cfg, prefix="strata-split-nemochonk")(d.cards, cards[0].cc, cards[0].arch_name if amd else None)
+    elif is_qwen4_35b:
         exe = exe_finder(cfg, prefix="strata-split-qwen4-35b")(d.cards, cards[0].cc, cards[0].arch_name if amd else None)
     else:
         exe = exe_for_cards(d.cards, cards[0].cc, cards[0].arch_name) if amd else exe_for_cards(d.cards, cards[0].cc)
     if not exe:
-        bin_prefix = "strata-split-qwen4-35b" if is_qwen4_35b else "strata-split"
+        bin_prefix = "strata-split-nemochonk" if is_nemochonk else ("strata-split-qwen4-35b" if is_qwen4_35b else "strata-split")
         return Decision(False, [f"this engine package has no {bin_prefix}-{d.cards}" + (f"-{cards[0].arch_name}" if amd else "")], d.cards)
     df2_pack = None
     mtp = _flag(args, "--mtp")
@@ -631,7 +642,7 @@ def _apply(cfg: dict, *, exe_for_cards, system, allow_untested, probe, ram, scan
         if not folder or not drafting.pack_ready(folder):
             return Decision(False, [NO_DF2_PACK], d.cards)
         df2_pack = str(drafting.pack_path(folder))
-    elif not mtp:
+    elif not mtp and not is_nemochonk:
         return Decision(False, ["the model has no draft layer files (--mtp)"], d.cards)
     vocab = None
     for folder in (pathlib.Path(exe).parent, pathlib.Path(data_dir) if data_dir else None, pathlib.Path(cfg.get("cwd") or ".") / "data"):

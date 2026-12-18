@@ -1,0 +1,37 @@
+{
+  "exe": "/home/john/Strata/engine/build/src/split/strata-split-nemochonk-2",
+  "args": [
+    "--native",
+    "/home/data/models/NemoChonk-Nano-95B-A7B-Preview-Uncensored-GGUF/NemoChonk-Nano-95B-A7B-Preview-Uncensored-MXFP4_MOE/NemoChonk-Nano-95B-A7B-Preview-Uncensored-MXFP4_MOE-00001-of-00002.gguf",
+    "--max-context",
+    "32768",
+    "--eos-ids",
+    "2"
+  ],
+  "cwd": "/home/john/Strata",
+  "gpu": [
+    0,
+    1
+  ],
+  "port": 8082,
+  "host": "0.0.0.0",
+  "api_key": "strata-key-100",
+  "model": "NemoChonk-Nano-95B-A7B-Preview-Uncensored-MXFP4_MOE",
+  "model_name": "nemochonk-nano-95b-a7b-mxfp4-moe",
+  "arch": "nemochonk",
+  "backend": "hip",
+  "tokenizer": "/home/john/Strata/configs/nemochonk-95b-rx7900xtx/tokenizer",
+  "log": "/home/john/Strata/configs/nemochonk-95b-rx7900xtx/strata-nemochonk-95b-mxfp4_moe.log",
+  "lib_dirs": [
+    "/home/john/Strata/rocm-10.1/_rocm_sdk_core/lib",
+    "/home/john/Strata/rocm-10.1/_rocm_sdk_libraries/lib"
+  ],
+  "env": {
+    "HIP_VISIBLE_DEVICES": "0,1",
+    "HSA_OVERRIDE_CPU_AFFINITY_DEBUG": "0",
+    "HSA_ENABLE_INTERRUPT": "0",
+    "HSA_FORCE_FINE_GRAIN_PCIE": "1",
+    "FNX_EXPERT_RESERVE_MIB": "1536",
+    "STRATA_ENGINE_NICE": "0"
+  }
+}
