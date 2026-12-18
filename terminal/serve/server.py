@@ -345,6 +345,7 @@ from serve import hy4_dialect  # noqa: E402
 from serve import inkling_kind  # noqa: E402
 from serve import inkling_dialect  # noqa: E402
 from serve import qwen4_dialect  # noqa: E402
+from serve import nemochonk_dialect  # noqa: E402
 from serve.webfiles import subtree_file as web_subtree_file  # noqa: E402
 from strata_control import engine_component  # noqa: E402
 from strata_control import tls  # noqa: E402
@@ -3583,6 +3584,18 @@ def _is_qwen4_cfg(cfg: dict) -> bool:
     return False
 
 
+
+def _is_nemochonk_cfg(cfg: dict) -> bool:
+    """True when the run config is for Mistral 5 NemoChonk-Nano-95B-A7B."""
+    if not isinstance(cfg, dict):
+        return False
+    if cfg.get("arch") == "nemochonk":
+        return True
+    for k in ("model_name", "model", "exe"):
+        if "nemochonk" in str(cfg.get(k) or "").lower():
+            return True
+    return False
+
 def effort_end_args(cfg: dict, exe: str, tok) -> list[str] | None:
     """#458 (opt-in): the engine arguments for "effort_position": "end" - the id of "system" as --tail-role-token, so
     the engine checkpoints in front of the trailing effort turn - or None when the config leaves it at the top (the
@@ -3593,7 +3606,7 @@ def effort_end_args(cfg: dict, exe: str, tok) -> list[str] | None:
         raise ValueError(f'"effort_position" must be "start" (the default) or "end", not {pos!r}')
     if pos == "start":
         return None
-    if _is_qwen4_cfg(cfg):                     # Qwen4-35B-A3B: its template writes the level as the first system turn (`Reasoning effort is set to X.`, every level, default high), so the level never moves to the end
+    if _is_qwen4_cfg(cfg) or _is_nemochonk_cfg(cfg):                     # Qwen4-35B-A3B: its template writes the level as the first system turn (`Reasoning effort is set to X.`, every level, default high), so the level never moves to the end
         return None
     try:
         with open(engine_binary(exe, cfg), "rb") as f:
@@ -4385,6 +4398,8 @@ class Service:
         self.family = family
         if family == "qwen4":                                 # <|im_end|> 248046 and <|endoftext|> 248044 end a turn (serve/qwen4_dialect.py)
             self.stop_ids = set(self.stop_ids) | set(qwen4_dialect.EOS_IDS)
+        elif family == "nemochonk":                           # </s> (id 2) ends a turn (serve/nemochonk_dialect.py)
+            self.stop_ids = set(self.stop_ids) | set(nemochonk_dialect.EOS_IDS)
         import serve.frontend as _frontend
         _frontend.use_family(family)
 
@@ -5507,6 +5522,8 @@ class Service:
             return inkling_dialect.finish_prompt(rendered, has_tools=bool(tools), thinking=on)
         if getattr(self, "family", None) == "qwen4":   # Qwen4-35B-A3B: its own levels (serve/qwen4_dialect.py); the history is at the request's level, no effort-end rewrite
             return self.template.render(messages, tools=tools, **qwen4_dialect.template_kwargs(kwargs))
+        if getattr(self, "family", None) == "nemochonk":  # NemoChonk-Nano-95B-A7B: [MODEL_SETTINGS]{"reasoning_effort": "low|high|max"}
+            return self.template.render(messages, tools=tools, **nemochonk_dialect.template_kwargs(kwargs))
         effort = kwargs.get("reasoning_effort")
         off = kwargs.get("enable_thinking") is False
         if not self.effort_end or (not off and effort in (None, "", "xhigh", "high")):
@@ -5827,6 +5844,8 @@ class Service:
                 kw = inkling_dialect.template_kwargs(kw)
             elif getattr(self, "family", None) == "qwen4":
                 kw = qwen4_dialect.template_kwargs(kw)
+            elif getattr(self, "family", None) == "nemochonk":
+                kw = nemochonk_dialect.template_kwargs(kw)
             text = self.template.render(marked, tools=marked_tools, **kw)
             cut = text.find(self.PREFIX_END)
             if cut >= 0:
@@ -9618,7 +9637,7 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
     svc.queue_timeout_s = float(queue_timeout) if queue_timeout is not None else None
     if a.engine == "strata":                            # the model card's sampling when nothing else is said (see MODEL_CARD_SAMPLING)
         svc.model_arch = cfg.get("arch") or "qwen4exp"
-        svc.set_family("hy4" if svc.hy4 else "inkling2" if svc.inkling else "qwen4" if (_is_qwen4_cfg(cfg) or getattr(svc.template, "_is_qwen4", False)) else None)
+        svc.set_family("hy4" if svc.hy4 else "inkling2" if svc.inkling else "nemochonk" if (_is_nemochonk_cfg(cfg) or nemochonk_dialect.is_nemochonk_template(str(getattr(svc.template, "source", "") or ""))) else "qwen4" if (_is_qwen4_cfg(cfg) or getattr(svc.template, "_is_qwen4", False)) else None)
         if svc.hy4:
             svc._force_text = hy4_dialect.force_text
         elif svc.inkling:

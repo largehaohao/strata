@@ -204,6 +204,10 @@ def use_family(family: str | None) -> None:
         from serve import inkling_dialect
         EFFORT.update(inkling_dialect.EFFORT)
         return
+    if family == "nemochonk":
+        from serve import nemochonk_dialect
+        EFFORT.update(nemochonk_dialect.EFFORT)
+        return
     if family == "qwen4":                                    # Qwen4-35B-A3B: high is high (not xhigh), medium is high, max is xhigh
         from serve import qwen4_dialect
         EFFORT.update(qwen4_dialect.EFFORT)
