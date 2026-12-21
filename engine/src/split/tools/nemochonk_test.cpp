@@ -16,6 +16,9 @@
 
 #include "gguf.hpp"
 #include "nc_config.hpp"
+#include "nc_cpu_mxfp4.hpp"
+#include "nc_prefix_cache.hpp"
+#include "nc_spec_policy.hpp"
 
 using namespace fnx::nc;
 
@@ -358,6 +361,212 @@ void test_ecache_batch_dedup_clock() {
     std::printf("  [PASS] ExpertCache batch deduplication & starvation-free CLOCK eviction\n");
 }
 
+void test_spec_policy_and_drafters() {
+    // 1. NcSuffixDrafter: 3-gram, 8-gram disambiguation, live cursor, propose_after_chain
+    NcSuffixDrafter sfx;
+    std::vector<int> prompt = {10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21,
+                               99, 15, 16, 17, 18, 19, 20, 21, 50, 51, 52,
+                               10, 11, 12, 13, 14, 15, 16, 17};
+    sfx.reset(prompt, 3);
+    int mlen = 0;
+    auto d1 = sfx.propose(4, 1000, &mlen);
+    assert(d1.size() >= 3 && d1[0] == 18 && d1[1] == 19 && mlen >= 8);
+    auto tail = sfx.propose_after_chain({18, 19}, 2, 1000);
+    assert(tail.size() == 2 && tail[0] == 20 && tail[1] == 21);
+
+    // 2. NcPredCursor: exact follow + mismatch 3-gram realignment
+    NcPredCursor pred;
+    pred.set_prediction({1, 2, 3, 4, 5, 6, 7, 8, 9, 10});
+    pred.begin(1);
+    auto p1 = pred.propose(3, 1000);
+    assert(p1.size() == 3 && p1[0] == 2 && p1[1] == 3 && p1[2] == 4);
+    pred.note_token(99);
+    assert(pred.pcur == -1);
+    std::vector<int> hist = {100, 1, 99, 5, 6, 7};
+    pred.realign(hist, 1);
+    auto p2 = pred.propose(2, 1000);
+    assert(p2.size() == 2 && p2[0] == 8 && p2[1] == 9);
+
+    // 3. NcSpecPolicy: cost interpolation, 8-bin updates, renewal-reward stop gating
+    NcSpecPolicy pol;
+    std::vector<float> probs = {0.95f, 0.20f};
+    pol.record_verify(1, 10.0, NcSpecPolicy::SRC_NONE, 0, 0, 0, {});
+    pol.record_verify(1, 10.0, NcSpecPolicy::SRC_NONE, 0, 0, 0, {});
+    pol.record_verify(3, 12.0, NcSpecPolicy::SRC_MTP, 0, 2, 1, probs);
+    pol.record_verify(3, 12.0, NcSpecPolicy::SRC_MTP, 0, 2, 1, probs);
+    assert(pol.cost(1) > 9.9 && pol.cost(1) < 10.1);
+    assert(pol.cost(2) > 10.5 && pol.cost(2) < 11.5);
+    assert(pol.should_skip_mtp_for_lookup(4, 10, 3, true));
+    assert(!pol.should_skip_mtp_for_lookup(1, 3, 3, true));
+    double ec = 1.0, rc = 1.0;
+    assert(!pol.should_stop_mtp_chain(0, 0.95f, 3, ec, rc, 0.5));
+    assert(pol.should_stop_mtp_chain(1, 0.05f, 3, ec, rc, 1.0));
+    std::printf("  [PASS] NcSuffixDrafter, NcPredCursor & NcSpecPolicy renewal-reward tests\n");
+}
+
+void test_cpu_mxfp4_avx512_vnni() {
+    auto chk = [](bool c, const char* msg) {
+        if (!c) {
+            std::fprintf(stderr, "  [FAIL] %s\n", msg);
+            std::exit(1);
+        }
+    };
+    std::mt19937 rng(4242);
+    std::uniform_real_distribution<float> dist(-0.8f, 0.8f);
+
+    std::vector<uint8_t> up(EXP_UP_BYTES), dn(EXP_DN_BYTES);
+    for (size_t i = 0; i < EXP_UP_QS_BYTES; ++i) up[i] = (uint8_t) (rng() & 0xFFu);
+    for (size_t i = EXP_UP_QS_BYTES; i < EXP_UP_BYTES; ++i) up[i] = (uint8_t) (123 + (rng() % 4));
+    for (size_t i = 0; i < EXP_DN_QS_BYTES; ++i) dn[i] = (uint8_t) (rng() & 0xFFu);
+    for (size_t i = EXP_DN_QS_BYTES; i < EXP_DN_BYTES; ++i) dn[i] = (uint8_t) (123 + (rng() % 4));
+
+    std::vector<float> lat(MOE_LATENT);
+    std::vector<int8_t> lat_q(MOE_LATENT);
+    std::vector<float> lat_d(EXP_UP_NB);
+    for (auto& v : lat) v = dist(rng);
+    for (int b = 0; b < EXP_UP_NB; ++b) {
+        float amax = 0.0f;
+        for (int j = 0; j < 32; ++j) amax = std::fmax(amax, std::fabs(lat[b * 32 + j]));
+        const float d = amax / 127.0f;
+        const float inv = (amax > 0.0f) ? (127.0f / amax) : 0.0f;
+        lat_d[b] = d;
+        for (int j = 0; j < 32; ++j) lat_q[b * 32 + j] = (int8_t) std::lrintf(lat[b * 32 + j] * inv);
+    }
+
+    std::vector<uint8_t> h_u8_a(FF_EXP_CARD), h_u8_b(FF_EXP_CARD);
+    std::vector<float> h_d_a(EXP_DN_NB), h_d_b(EXP_DN_NB);
+    std::vector<float> y_vnni(MOE_LATENT), y_scalar(MOE_LATENT);
+    compute_mxfp4_expert_cpu(up.data(), dn.data(), lat_q.data(), lat_d.data(), 0.75f, y_vnni.data(),
+                             h_u8_a.data(), h_d_a.data(), true);
+    compute_mxfp4_expert_cpu(up.data(), dn.data(), lat_q.data(), lat_d.data(), 0.75f, y_scalar.data(),
+                             h_u8_b.data(), h_d_b.data(), false);
+
+    float max_diff = 0.0f;
+    int wi = -1;
+    for (int i = 0; i < MOE_LATENT; ++i) {
+        const float d = std::fabs(y_vnni[i] - y_scalar[i]) / (1.0f + std::fabs(y_scalar[i]));
+        if (d > max_diff) { max_diff = d; wi = i; }
+    }
+    int n_u8_diff = 0;
+    for (int i = 0; i < FF_EXP_CARD; ++i) if (h_u8_a[i] != h_u8_b[i]) ++n_u8_diff;
+    float max_hd = 0.0f;
+    for (int i = 0; i < EXP_DN_NB; ++i) max_hd = std::fmax(max_hd, std::fabs(h_d_a[i] - h_d_b[i]));
+    float max_dn_same = 0.0f;
+    for (int r = 0; r < MOE_LATENT; ++r) {
+        const float ds = cpu_mxfp4_detail::dot_mxfp4_u8_scalar(
+            dn.data() + (size_t) r * EXP_DN_QS_ROW_BYTES,
+            dn.data() + EXP_DN_QS_BYTES + (size_t) r * EXP_DN_NB,
+            h_u8_a.data(), h_d_a.data(), EXP_DN_NB);
+        const float dv = y_vnni[r] / 0.75f;
+        max_dn_same = std::fmax(max_dn_same, std::fabs(dv - ds) / (1.0f + std::fabs(ds)));
+    }
+    std::printf("  [CPU-DIAG] max_diff=%.6f at %d (vnni=%.5f scalar=%.5f) u8_diff=%d max_hd=%.2e dn_same=%.2e\n",
+                max_diff, wi, wi >= 0 ? y_vnni[wi] : 0.0f, wi >= 0 ? y_scalar[wi] : 0.0f,
+                n_u8_diff, max_hd, max_dn_same);
+    // Verify EXACT integer equality of AVX-512 VNNI vs scalar dot products on a single row
+    const int64_t up_i_ok = [&]() -> int {
+        const uint8_t* qs = up.data();
+        const uint8_t* sc = up.data() + EXP_UP_QS_BYTES;
+        alignas(64) int8_t lat_sw[MOE_LATENT];
+        alignas(64) int32_t s12[EXP_UP_NB];
+        std::vector<uint8_t> sc_one(EXP_UP_NB, 128);  // e8m0_to_fp32_half(128) = 1.0f exactly
+        std::vector<float> xd_one(EXP_UP_NB, 1.0f);
+        cpu_mxfp4_detail::swizzle_q8_pairs(lat_q.data(), EXP_UP_NB, lat_sw);
+        cpu_mxfp4_detail::precompute_sum_x12(lat_q.data(), EXP_UP_NB, s12);
+        const float vs = cpu_mxfp4_detail::dot_mxfp4_q8_scalar(qs, sc_one.data(), lat_q.data(), xd_one.data(), EXP_UP_NB);
+#if (defined(__x86_64__) || defined(_M_X64)) && (defined(__GNUC__) || defined(__clang__))
+        const float vv = cpu_mxfp4_detail::cpu_has_avx512_vnni()
+            ? cpu_mxfp4_detail::dot_mxfp4_q8_avx512vnni(qs, sc_one.data(), lat_sw, xd_one.data(), s12, EXP_UP_NB)
+            : vs;
+#else
+        const float vv = vs;
+#endif
+        (void) sc;
+        return (vs == vv) ? 1 : 0;
+    }();
+    chk(up_i_ok == 1, "AVX-512 VNNI Up integer dot != scalar exact");
+    chk(n_u8_diff == 0 && max_dn_same < 1e-3f && max_diff < 1e-3f, "CPU AVX-512 VNNI vs scalar MXFP4 mismatch");
+
+    // Cross-check vs unquantized FP64 reference (RMS rel < 0.015)
+    auto dot_fp64 = [](const uint8_t* qs, const uint8_t* sc, const float* x, int nb) -> double {
+        double acc = 0.0;
+        for (int b = 0; b < nb; ++b) {
+            double bs = 0.0;
+            const uint8_t* q = qs + b * 16;
+            for (int j = 0; j < 16; ++j) {
+                bs += (double) mxfp4_kval(q[j] & 0x0Fu) * (double) x[b * 32 + j];
+                bs += (double) mxfp4_kval(q[j] >> 4)    * (double) x[b * 32 + j + 16];
+            }
+            acc += bs * (double) e8m0_to_fp32_half(sc[b]);
+        }
+        return acc;
+    };
+    std::vector<float> mid(FF_EXP_CARD);
+    for (int r = 0; r < FF_EXP_CARD; ++r) {
+        mid[r] = clamped_relu_sqr((float) dot_fp64(up.data() + (size_t) r * EXP_UP_QS_ROW_BYTES,
+                                                   up.data() + EXP_UP_QS_BYTES + (size_t) r * EXP_UP_NB,
+                                                   lat.data(), EXP_UP_NB));
+    }
+    double e2 = 0.0, r2 = 0.0;
+    for (int r = 0; r < MOE_LATENT; ++r) {
+        const double rf = 0.75 * dot_fp64(dn.data() + (size_t) r * EXP_DN_QS_ROW_BYTES,
+                                          dn.data() + EXP_DN_QS_BYTES + (size_t) r * EXP_DN_NB,
+                                          mid.data(), EXP_DN_NB);
+        const double err = (double) y_vnni[r] - rf;
+        e2 += err * err;
+        r2 += rf * rf;
+    }
+    const double rms = std::sqrt(e2 / (r2 + 1e-12));
+    chk(rms < 0.015, "CPU MXFP4 RMS rel vs FP64 exceeded 0.015");
+    std::printf("  [PASS] CPU Split-MXFP4 (avx512_vnni=%d, vnni_vs_scalar=%.6f, rms_vs_fp64=%.5f)\n",
+                cpu_mxfp4_detail::cpu_has_avx512_vnni() ? 1 : 0, max_diff, rms);
+}
+
+void test_prefix_cache() {
+    auto chk = [](bool c, const char* msg) {
+        if (!c) {
+            std::fprintf(stderr, "  [FAIL] %s\n", msg);
+            std::exit(1);
+        }
+    };
+    // Budget for ~10 pages (1024 B each) + 2 checkpoints (2048 B each)
+    NcPrefixCache cache(16384);
+    std::vector<int32_t> p1(256);
+    std::iota(p1.begin(), p1.end(), 100);
+    auto h1 = NcPrefixCache::compute_page_hashes(p1.data(), (int) p1.size());
+    chk(h1.size() == 4, "expected 4 pages");
+    for (int i = 0; i < 4; ++i) cache.put_page(h1[i], std::vector<uint8_t>(1024, (uint8_t) i));
+    cache.put_checkpoint(h1[2], 192, std::vector<uint8_t>(2048, 0xAB));
+
+    // Shared 192-tok prefix with different suffix must hit 192 tokens!
+    std::vector<int32_t> p2 = p1;
+    for (int i = 192; i < 256; ++i) p2[i] = 9000 + i;
+    auto hit = cache.lookup(p2.data(), (int) p2.size());
+    chk(hit.matched_tokens == 192 && hit.pages.size() == 3 && hit.checkpoint != nullptr, "branching CoW prefix hit failed");
+
+    // Exact prompt of length 192 must leave at least 1 token -> matches 0 (no ckpt at 64/128)
+    auto hit_exact = cache.lookup(p1.data(), 192);
+    chk(hit_exact.matched_tokens == 0, "exact length lookup must leave >=1 suffix token");
+
+    // Diverging at token 10 must miss
+    std::vector<int32_t> p3 = p1;
+    p3[10] = 77777;
+    auto miss = cache.lookup(p3.data(), (int) p3.size());
+    chk(miss.matched_tokens == 0, "diverged prefix must miss");
+
+    // BF16 round-trip check
+    const float vals[3] = {0.0f, 1.25f, -3.5f};
+    for (float v : vals) chk(std::fabs(nc_bf16_to_f32(nc_f32_to_bf16(v)) - v) < 0.02f, "bf16 roundtrip failed");
+
+    // LRU eviction respects byte cap
+    for (int k = 0; k < 40; ++k) {
+        std::vector<uint8_t> dummy(1024, (uint8_t) k);
+        cache.put_page(0xDEAD0000ULL + (uint64_t) k, std::move(dummy));
+    }
+    chk(cache.used_bytes() <= cache.max_bytes(), "prefix cache exceeded max_bytes");
+    std::printf("  [PASS] NcPrefixCache (64-tok rolling hash, branching CoW, BF16, LRU cap)\n");
+}
+
 }  // namespace
 
 int main() {
@@ -372,6 +581,9 @@ int main() {
     test_router_wave32_vs_serial();
     test_gdp_batched_conv1d_equivalence();
     test_ecache_batch_dedup_clock();
+    test_spec_policy_and_drafters();
+    test_cpu_mxfp4_avx512_vnni();
+    test_prefix_cache();
     std::printf("All split_nemochonk_test checks passed!\n");
     return 0;
 }

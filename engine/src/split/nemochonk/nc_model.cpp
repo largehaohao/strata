@@ -461,7 +461,7 @@ void NcModel::load_card(int c, const fnx::Gguf& g, int max_ctx, const fnx::Gguf*
                                 ((size_t) (2 * HD + IDX_DIM) + (size_t) (2 * (HD / 32) + (IDX_DIM / 32)) * sizeof(uint16_t));
     const size_t gdp_est_bytes = (size_t) arch_.n_gdp_layers *
                                  ((size_t) 3 * GDP_C_CARD + (size_t) GDP_H_CARD * GDP_D * GDP_V) * sizeof(float);
-    const size_t scratch_est_bytes = (size_t) 320 << 20;  // Safe VRAM headroom margin (>=105 MiB free at 256K K=4)
+    const size_t scratch_est_bytes = (size_t) 324 << 20;  // 308 MiB (136 MiB arena, in-place GDP, IDX_SUB_B=64) + 16 MiB idx page envelopes
     const size_t reserve_mib  = (size_t) std::max<long>(128, env_long("FNX_EXPERT_RESERVE_MIB", 256));
     const size_t base_reserve_b = kv_est_bytes + gdp_est_bytes + scratch_est_bytes + (reserve_mib << 20);
     size_t mtp_reserve_b = 0;

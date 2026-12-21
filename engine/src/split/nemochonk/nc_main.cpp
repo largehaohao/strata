@@ -21,6 +21,7 @@
 #include "nc_config.hpp"
 #include "nc_engine.hpp"
 #include "nc_model.hpp"
+#include "nc_spec_policy.hpp"
 #include "lookup_v3.hpp"
 
 namespace {
@@ -47,6 +48,7 @@ struct CliArgs {
     bool lookup_bigram = false;
     int lookup_bigram_k = 2;
     bool spec_sampled = false;
+    bool spec_policy  = true;
     std::vector<int> eos_ids;
 };
 
@@ -233,6 +235,7 @@ CliArgs parse_cli(int argc, char** argv) {
         }
     }
     a.spec_sampled    = (read_env_int_clamped("FNX_SPEC_SAMPLED", 0, 0, 1) != 0);
+    a.spec_policy     = (read_env_int_clamped("FNX_SPEC_POLICY", 1, 0, 1) != 0);
     if (a.gguf.empty()) {
         throw std::runtime_error("strata-split-nemochonk: --native <model-00001-of-00002.gguf> is required");
     }
@@ -363,6 +366,10 @@ int main(int argc, char** argv) {
         // session_drafter_hist records the exact token sequence committed into session_v3/session_bigram.
         std::optional<fnx::LookupV3> session_v3;
         std::optional<BigramFallbackDrafter> session_bigram;
+        fnx::nc::NcSuffixDrafter session_sfx;
+        fnx::nc::NcPredCursor pred_cursor;
+        fnx::nc::NcSpecPolicy spec_policy;
+        std::vector<int> pending_pred;
         std::vector<int> session_drafter_hist;
 
         std::atomic<bool> cancel{false};
@@ -389,6 +396,23 @@ int main(int argc, char** argv) {
                 join_gen();
                 engine.reset();
                 session_drafter_hist.clear();
+                pending_pred.clear();
+                pred_cursor.clear();
+                say("OK");
+            } else if (line == "CACHE_CLEAR") {
+                join_gen();
+                engine.clear_prefix_cache();
+                say("OK");
+            } else if (line == "PRED" || line.rfind("PRED ", 0) == 0) {
+                join_gen();
+                pending_pred.clear();
+                if (line.size() > 5) {
+                    std::istringstream pss(line.substr(5));
+                    std::string ptok;
+                    while (pss >> ptok) {
+                        parse_id_token(ptok, pending_pred);
+                    }
+                }
                 say("OK");
             } else if (line == "VRAM" || line.rfind("VRAM ", 0) == 0) {
                 // Non-blocking telemetry: NcExpertCache hit/miss/swap counters are atomic and safe to read during GEN
@@ -490,25 +514,40 @@ int main(int argc, char** argv) {
                             if (!exact_prefix) {
                                 session_v3->sync_prompt(req.ids, fnx::nc::VOCAB);
                                 if (session_bigram) session_bigram->reset(req.ids);
+                                if (args.spec_policy) session_sfx.reset(req.ids, 3);
                                 session_drafter_hist = req.ids;
                             } else if (session_drafter_hist.size() < req.ids.size()) {
                                 const size_t off = session_drafter_hist.size();
                                 const int delta = (int) (req.ids.size() - off);
                                 session_v3->append_committed(req.ids.data() + off, delta, fnx::nc::VOCAB);
                                 if (session_bigram) session_bigram->append(req.ids.data() + off, delta);
+                                if (args.spec_policy) session_sfx.append(req.ids.data() + off, delta);
                                 session_drafter_hist.insert(session_drafter_hist.end(),
                                                             req.ids.begin() + (ptrdiff_t) off, req.ids.end());
                             }
                         } else {
                             session_drafter_hist.clear();
                         }
+                        if (!pending_pred.empty()) {
+                            pred_cursor.set_prediction(pending_pred);
+                            pending_pred.clear();
+                        } else {
+                            pred_cursor.clear();
+                        }
+                        const size_t gen_hist_start = req.ids.size();
                         auto* v3 = (allow_spec && session_v3) ? &(*session_v3) : nullptr;
                         auto* bigram = (allow_spec && session_bigram) ? &(*session_bigram) : nullptr;
+                        auto* sfx = (allow_spec && args.spec_policy) ? &session_sfx : nullptr;
                         auto commit_drafter_tok = [&](int tok) {
                             if (engine.has_mtp() && args.mtp_draft_vocab > 0) engine.register_draft_tokens(&tok, 1);
+                            if (pred_cursor.active()) pred_cursor.note_token(tok);
                             if (v3) {
                                 v3->append_committed(&tok, 1, fnx::nc::VOCAB);
                                 if (bigram) bigram->append(&tok, 1);
+                                if (sfx) {
+                                    sfx->append(&tok, 1);
+                                    sfx->on_cursor_observe(tok);
+                                }
                                 session_drafter_hist.push_back(tok);
                             }
                         };
@@ -518,6 +557,7 @@ int main(int argc, char** argv) {
                         int x = engine.sample(req.sp, engine.history(), rng);
                         say("T " + std::to_string(x));
                         generated++;
+                        if (pred_cursor.active()) pred_cursor.begin(x);
                         commit_drafter_tok(x);
                         if (is_eos(x)) {
                             finish = "stop";
@@ -539,24 +579,69 @@ int main(int argc, char** argv) {
                                     engine.max_ctx() - engine.pos() - 1
                                 });
                                 std::vector<int> drafts;
+                                std::vector<float> mtp_probs;
+                                auto draft_src = fnx::nc::NcSpecPolicy::SRC_NONE;
+                                int draft_bin = 0;
                                 bool used_bigram = false;
                                 bool used_mtp    = false;
-                                if (allow_spec && v3 && args.lookup_k > 0 && max_k >= 1) {
-                                    const int lk = std::min(max_k, args.lookup_k);
-                                    drafts = v3->propose(lk, -1, fnx::nc::VOCAB);
+                                int look_match_len = 0;
+                                // 1. Predicted Outputs (PRED) cursor takes priority when active
+                                if (allow_spec && pred_cursor.active() && max_k >= 1) {
+                                    pred_cursor.realign(engine.history(), gen_hist_start);
+                                    int prun = 0;
+                                    drafts = pred_cursor.propose(max_k, fnx::nc::VOCAB, &prun);
+                                    if (!drafts.empty()) {
+                                        draft_src = fnx::nc::NcSpecPolicy::SRC_PRED;
+                                        draft_bin = fnx::nc::NcSpecPolicy::pred_bin(prun);
+                                    }
                                 }
-                                if (allow_spec && engine.has_mtp() && (int) drafts.size() < args.mtp_skip_lookup && max_k >= 1) {
+                                // 2. Prompt/history lookup (dual-order NcSuffixDrafter when spec_policy is on)
+                                if (allow_spec && drafts.empty() && args.lookup_k > 0 && max_k >= 1) {
+                                    const int lk = std::min(max_k, args.lookup_k);
+                                    if (sfx) {
+                                        drafts = sfx->propose(lk, fnx::nc::VOCAB, &look_match_len);
+                                    } else if (v3) {
+                                        drafts = v3->propose(lk, -1, fnx::nc::VOCAB);
+                                        look_match_len = (int) drafts.size();
+                                    }
+                                    if (!drafts.empty()) {
+                                        draft_src = fnx::nc::NcSpecPolicy::SRC_LOOK;
+                                        draft_bin = fnx::nc::NcSpecPolicy::look_bin(look_match_len);
+                                    }
+                                }
+                                // 3. Native MTP with optional renewal-reward depth gating
+                                const bool skip_mtp_for_look = args.spec_policy
+                                    ? spec_policy.should_skip_mtp_for_lookup((int) drafts.size(), look_match_len, args.mtp_skip_lookup, engine.has_mtp())
+                                    : ((int) drafts.size() >= args.mtp_skip_lookup);
+                                if (allow_spec && engine.has_mtp() && draft_src != fnx::nc::NcSpecPolicy::SRC_PRED && !skip_mtp_for_look && max_k >= 1) {
                                     const int mk = std::min(max_k, args.mtp_k);
                                     if (mk >= 1) {
                                         drafts.clear();
                                         const auto tp0 = std::chrono::steady_clock::now();
-                                        engine.mtp_draft(x, mk, drafts);
-                                        prof_draft_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tp0).count();
+                                        if (args.spec_policy) {
+                                            double e_cur = 1.0, run_cur = 1.0;
+                                            auto stop_cb = [&](int depth_idx, int tok_d, float prob_d) -> bool {
+                                                if (is_eos(tok_d)) return true;
+                                                const double spent = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tp0).count();
+                                                return spec_policy.should_stop_mtp_chain(depth_idx, prob_d, mk, e_cur, run_cur, spent);
+                                            };
+                                            engine.mtp_draft(x, mk, drafts, nullptr, &mtp_probs, stop_cb);
+                                        } else {
+                                            engine.mtp_draft(x, mk, drafts);
+                                        }
+                                        const double d_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tp0).count();
+                                        prof_draft_ms += d_ms;
+                                        if (args.spec_policy && !drafts.empty()) {
+                                            spec_policy.record_draft_step_ms(d_ms / (double) drafts.size());
+                                        }
                                         used_mtp = !drafts.empty();
                                         used_bigram = false;
-                                        if (used_mtp && v3 && args.lookup_k > 0 && (int) drafts.size() < max_k) {
+                                        if (used_mtp) draft_src = fnx::nc::NcSpecPolicy::SRC_MTP;
+                                        if (used_mtp && args.lookup_k > 0 && (int) drafts.size() < max_k) {
                                             const int lk_tail = std::min(max_k - (int) drafts.size(), args.lookup_k);
-                                            auto tail = v3->propose_after_chain(drafts, lk_tail, fnx::nc::VOCAB);
+                                            auto tail = sfx
+                                                ? sfx->propose_after_chain(drafts, lk_tail, fnx::nc::VOCAB)
+                                                : (v3 ? v3->propose_after_chain(drafts, lk_tail, fnx::nc::VOCAB) : std::vector<int>{});
                                             drafts.insert(drafts.end(), tail.begin(), tail.end());
                                         }
                                     }
@@ -566,6 +651,7 @@ int main(int argc, char** argv) {
                                     if (bk >= 1) {
                                         drafts = bigram->propose(bk, fnx::nc::VOCAB);
                                         used_bigram = !drafts.empty();
+                                        if (used_bigram) draft_src = fnx::nc::NcSpecPolicy::SRC_BIGRAM;
                                     }
                                 }
                                 if (drafts.empty()) {
@@ -595,7 +681,8 @@ int main(int argc, char** argv) {
                                 const int base_hist_len = (int) engine.history().size();
                                 const auto tv0 = std::chrono::steady_clock::now();
                                 engine.verify_batch(verify_toks, B, !fast_greedy);
-                                prof_verify_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tv0).count();
+                                const double v_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tv0).count();
+                                prof_verify_ms += v_ms;
                                 prof_rounds++;
 
                                 int accepted     = 0;
@@ -665,6 +752,9 @@ int main(int argc, char** argv) {
 
                                 drafts_offered  += K;
                                 drafts_accepted += accepted;
+                                if (args.spec_policy) {
+                                    spec_policy.record_verify(B, v_ms, draft_src, draft_bin, K, accepted, mtp_probs);
+                                }
                                 if (used_bigram && bigram) {
                                     bigram->observe(accepted);
                                 } else if (!used_mtp && v3) {

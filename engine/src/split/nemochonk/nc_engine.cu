@@ -19,6 +19,8 @@
 #include <cublas_v2.h>
 #endif
 #include "nc_kernels.cuh"
+#include "nc_elastic_hip.hpp"
+#include "nc_prefix_cache.hpp"
 
 namespace fnx::nc {
 
@@ -102,13 +104,19 @@ struct NcEngine::CardState {
     uint32_t* v_idx_meta     = nullptr; // [MAX_VERIFY_B, 4]
     int32_t*  v_idx_cand_i   = nullptr; // [MAX_VERIFY_B, IDX_CAND_CAP]
     uint32_t* v_idx_cand_u   = nullptr; // [MAX_VERIFY_B, IDX_CAND_CAP]
+    float*    v_idx_page_ub  = nullptr; // [MAX_VERIFY_B, max_pages]
+    float*    v_idx_tau_lb   = nullptr; // [MAX_VERIFY_B]
+    int32_t*  moe_b_n3       = nullptr; // [3]
+    int       max_idx_pages  = 0;
+    std::vector<uint16_t*> idx_env_min;
+    std::vector<uint16_t*> idx_env_max;
 
     // Unified branch scratch arena (aliased across MQA / GDP / Dense FFN / MoE)
     uint8_t* branch_arena = nullptr;
 
     // GDP scratch (inside branch_arena)
     float* gdp_qkv    = nullptr;  // [PREFILL_MAX_B, GDP_C_CARD]
-    float* gdp_mixed  = nullptr;  // [PREFILL_MAX_B, GDP_C_CARD]
+    float* gdp_halo   = nullptr;  // [ceil(PREFILL_MAX_B/GDP_CONV_BT), 3, GDP_C_CARD]
     float* gdp_alpha  = nullptr;  // [PREFILL_MAX_B, GDP_H_CARD]
     float* gdp_beta   = nullptr;  // [PREFILL_MAX_B, GDP_R * GDP_H_CARD]
     float* gdp_gate   = nullptr;  // [PREFILL_MAX_B, GDP_H_CARD * GDP_V]
@@ -184,13 +192,21 @@ struct NcEngine::CardState {
     uint32_t* h_ar_err      = nullptr;  // mapped host uint32 error word
     uint32_t* d_ar_err      = nullptr;  // device pointer to h_ar_err
 
-    // Persistent Split-Q8 KV + Indexer K caches per MQA layer
+    // Persistent Split-Q8 KV + Indexer K caches per MQA layer (backed by ElasticBuf when elastic_kv_)
     std::vector<int8_t*>   k_cache_q;
     std::vector<uint16_t*> k_cache_d;
     std::vector<int8_t*>   v_cache_q;
     std::vector<uint16_t*> v_cache_d;
     std::vector<int8_t*>   k_idx_cache_q;
     std::vector<uint16_t*> k_idx_cache_d;
+    std::vector<ElasticBuf> kv_elastic;
+
+    // Phase 3: Lock-free coherent mailbox + AVX-512 VNNI CPU expert worker pool
+    CpuMoeMailbox* h_cpu_mb      = nullptr;
+    CpuMoeMailbox* d_cpu_mb      = nullptr;
+    uint64_t*      d_cpu_seq     = nullptr;
+    int32_t*       d_cpu_n_miss  = nullptr;
+    CpuMoeWorker   cpu_worker;
 
     // Persistent GDP recurrent states per GDP layer + verify snapshot/replay buffers
     float*              gdp_conv_state_buf = nullptr; // [n_gdp, 3, GDP_C_CARD]
@@ -246,6 +262,7 @@ struct NcEngine::CardState {
     }
 
     ~CardState() {
+        cpu_worker.stop();
         (void) cudaSetDevice(dev);
         if (dec_graph_short) (void) cudaGraphExecDestroy(dec_graph_short);
         if (dec_graph_long)  (void) cudaGraphExecDestroy(dec_graph_long);
@@ -268,6 +285,8 @@ struct NcEngine::CardState {
             if (prof_ev[i]) { (void) cudaEventDestroy(prof_ev[i]); prof_ev[i] = nullptr; }
         }
         for (void* p : dev_allocs) (void) cudaFree(p);
+        for (auto& eb : kv_elastic) eb.release();
+        if (h_cpu_mb) (void) cudaFreeHost(h_cpu_mb);
         if (h_tokens) (void) cudaFreeHost(h_tokens);
         if (h_pos)    (void) cudaFreeHost(h_pos);
         if (h_dec_args) (void) cudaFreeHost(h_dec_args);
@@ -297,6 +316,27 @@ NcEngine::NcEngine(NcModel& model, int max_ctx) : model_(model), max_ctx_(max_ct
     }
     prefill_chunk_ = env_int_clamped("FNX_PREFILL_CHUNK", PREFILL_MAX_B, 1, PREFILL_MAX_B);
     verify_prof_   = (env_int_clamped("FNX_VERIFY_PROF", 0, 0, 1) != 0);
+    two_stage_idx_ = (env_int_clamped("FNX_IDX_TWO_STAGE", 0, 0, 1) != 0);
+    moe_pf_i8_     = (env_int_clamped("FNX_MOE_PF_I8", 0, 0, 1) != 0);
+    cpu_experts_   = (env_int_clamped("FNX_CPU_EXPERTS", 1, 0, 1) != 0);
+    cpu_threads_per_card_ = std::max(1, env_int_clamped("FNX_CPU_THREADS", 12, 2, 32) / NCARD);
+    prefix_cache_on_ = (env_int_clamped("FNX_PREFIX_CACHE", 1, 0, 1) != 0);
+    if (prefix_cache_on_) {
+        const size_t pc_mib = (size_t) env_int_clamped("FNX_PREFIX_CACHE_MIB", 6144, 64, 65536);
+        prefix_cache_ = std::make_unique<NcPrefixCache>(pc_mib << 20);
+    }
+#if defined(__HIP_PLATFORM_AMD__) || defined(FNX_HIP)
+    {
+        const bool req_ekv = (env_int_clamped("FNX_ELASTIC_KV", 1, 0, 1) != 0);
+        if (req_ekv) {
+            bool all_ok = true;
+            for (int c = 0; c < NCARD; ++c) {
+                if (!ElasticBuf::supported(model_.card(c).dev)) { all_ok = false; break; }
+            }
+            elastic_kv_ = all_ok;
+        }
+    }
+#endif
     const auto& arch = model_.arch();
 
     // Allocate host-pinned AllReduce buffers & logits buffer
@@ -374,8 +414,8 @@ NcEngine::NcEngine(NcModel& model, int max_ctx) : model_(model), max_ctx_(max_ct
         st.shortcut_xd = st.alloc<float>((size_t) MAX_VERIFY_B * (N / 32));
         st.w_f16       = nullptr;  // lazy-allocated only if Q8 WMMA fallback runs
 
-        // Unified branch scratch arena (~148 MiB branch + xf16 at PREFILL_MAX_B=2048)
-        constexpr size_t ARENA_BRANCH_BYTES = (size_t) 148 << 20;
+        // Unified branch scratch arena (136 MiB: in-place GDP Conv1D + IDX_SUB_B=64 idx_scores 64 MiB)
+        constexpr size_t ARENA_BRANCH_BYTES = (size_t) 136 << 20;
         constexpr size_t XF16_BYTES         = (size_t) PREFILL_MAX_B * FF_DENSE_CARD * sizeof(__half);
         constexpr size_t ARENA_BYTES        = ARENA_BRANCH_BYTES + XF16_BYTES;
         st.branch_arena = st.alloc<uint8_t>(ARENA_BYTES);
@@ -411,6 +451,10 @@ NcEngine::NcEngine(NcModel& model, int max_ctx) : model_(model), max_ctx_(max_ct
             st.v_idx_meta     = static_cast<uint32_t*>(arena_take(off, (size_t) MAX_VERIFY_B * 4, sizeof(uint32_t)));
             st.v_idx_cand_i   = static_cast<int32_t*>(arena_take(off, (size_t) MAX_VERIFY_B * IDX_CAND_CAP, sizeof(int32_t)));
             st.v_idx_cand_u   = static_cast<uint32_t*>(arena_take(off, (size_t) MAX_VERIFY_B * IDX_CAND_CAP, sizeof(uint32_t)));
+            st.max_idx_pages  = (max_ctx_ + IDX_ENV_PAGE - 1) / IDX_ENV_PAGE;
+            st.v_idx_page_ub  = static_cast<float*>(arena_take(off, (size_t) MAX_VERIFY_B * (size_t) st.max_idx_pages, sizeof(float)));
+            st.v_idx_tau_lb   = static_cast<float*>(arena_take(off, MAX_VERIFY_B, sizeof(float)));
+            st.moe_b_n3       = st.alloc<int32_t>(3);
             const size_t idx_sc_elems = (size_t) IDX_SUB_B * (size_t) max_ctx_;
             const size_t idx_sc_off   = (off + 255u) & ~size_t(255u);
             if (idx_sc_off + idx_sc_elems * sizeof(float) <= ARENA_BRANCH_BYTES) {
@@ -419,11 +463,12 @@ NcEngine::NcEngine(NcModel& model, int max_ctx) : model_(model), max_ctx_(max_ct
                 st.idx_scores = st.alloc<float>(idx_sc_elems);
             }
         }
-        // Layout B: GDP (~145 MiB)
+        // Layout B: GDP (~80 MiB with in-place tiled Conv1D)
         {
             size_t off = 0;
+            constexpr size_t GDP_MAX_TILES = (PREFILL_MAX_B + GDP_CONV_BT - 1) / GDP_CONV_BT;
             st.gdp_qkv   = static_cast<float*>(arena_take(off, (size_t) PREFILL_MAX_B * GDP_C_CARD, sizeof(float)));
-            st.gdp_mixed = static_cast<float*>(arena_take(off, (size_t) PREFILL_MAX_B * GDP_C_CARD, sizeof(float)));
+            st.gdp_halo  = static_cast<float*>(arena_take(off, GDP_MAX_TILES * 3 * GDP_C_CARD, sizeof(float)));
             st.gdp_alpha = static_cast<float*>(arena_take(off, (size_t) PREFILL_MAX_B * GDP_H_CARD, sizeof(float)));
             st.gdp_beta  = static_cast<float*>(arena_take(off, (size_t) PREFILL_MAX_B * GDP_R * GDP_H_CARD, sizeof(float)));
             st.gdp_gate  = static_cast<float*>(arena_take(off, (size_t) PREFILL_MAX_B * GDP_H_CARD * GDP_V, sizeof(float)));
@@ -505,13 +550,66 @@ NcEngine::NcEngine(NcModel& model, int max_ctx) : model_(model), max_ctx_(max_ct
         st.v_cache_d.resize((size_t) arch.n_attn_layers);
         st.k_idx_cache_q.resize((size_t) arch.n_attn_layers);
         st.k_idx_cache_d.resize((size_t) arch.n_attn_layers);
+        if (elastic_kv_) {
+            st.kv_elastic.reserve((size_t) arch.n_attn_layers * 6);
+            auto ereserve = [&](size_t bytes) -> uint8_t* {
+                ElasticBuf eb;
+                if (!eb.reserve(st.dev, bytes)) {
+                    throw std::runtime_error("nemochonk: ElasticBuf::reserve failed for " + std::to_string(bytes) + " bytes");
+                }
+                uint8_t* p = eb.base();
+                st.kv_elastic.push_back(std::move(eb));
+                return p;
+            };
+            for (int a = 0; a < arch.n_attn_layers; ++a) {
+                st.k_cache_q[(size_t) a]     = reinterpret_cast<int8_t*>(ereserve((size_t) max_ctx_ * HD));
+                st.k_cache_d[(size_t) a]     = reinterpret_cast<uint16_t*>(ereserve((size_t) max_ctx_ * (HD / 32) * sizeof(uint16_t)));
+                st.v_cache_q[(size_t) a]     = reinterpret_cast<int8_t*>(ereserve((size_t) max_ctx_ * HD));
+                st.v_cache_d[(size_t) a]     = reinterpret_cast<uint16_t*>(ereserve((size_t) max_ctx_ * (HD / 32) * sizeof(uint16_t)));
+                st.k_idx_cache_q[(size_t) a] = reinterpret_cast<int8_t*>(ereserve((size_t) max_ctx_ * IDX_DIM));
+                st.k_idx_cache_d[(size_t) a] = reinterpret_cast<uint16_t*>(ereserve((size_t) max_ctx_ * (IDX_DIM / 32) * sizeof(uint16_t)));
+            }
+        } else {
+            for (int a = 0; a < arch.n_attn_layers; ++a) {
+                st.k_cache_q[(size_t) a]     = st.alloc<int8_t>((size_t) max_ctx_ * HD);
+                st.k_cache_d[(size_t) a]     = st.alloc<uint16_t>((size_t) max_ctx_ * (HD / 32));
+                st.v_cache_q[(size_t) a]     = st.alloc<int8_t>((size_t) max_ctx_ * HD);
+                st.v_cache_d[(size_t) a]     = st.alloc<uint16_t>((size_t) max_ctx_ * (HD / 32));
+                st.k_idx_cache_q[(size_t) a] = st.alloc<int8_t>((size_t) max_ctx_ * IDX_DIM);
+                st.k_idx_cache_d[(size_t) a] = st.alloc<uint16_t>((size_t) max_ctx_ * (IDX_DIM / 32));
+            }
+        }
+
+        // Phase 3: Optional coherent pinned mailbox + AVX-512 VNNI CPU expert pool
+        if (cpu_experts_) {
+            const NcExpertCache& ec = model_.card(c).ecache;
+            if (ec.h_pool && ec.h_pool_dev && ec.n_host_slots > 0) {
+#if defined(__HIP_PLATFORM_AMD__) || defined(FNX_HIP)
+                if (hipHostMalloc((void**) &st.h_cpu_mb, sizeof(CpuMoeMailbox),
+                                  hipHostMallocMapped | hipHostMallocCoherent) != hipSuccess) {
+                    throw std::runtime_error("nemochonk: hipHostMalloc(CpuMoeMailbox) failed");
+                }
+#else
+                ck(cudaHostAlloc((void**) &st.h_cpu_mb, sizeof(CpuMoeMailbox),
+                                 cudaHostAllocMapped | cudaHostAllocPortable), "cudaHostAlloc(CpuMoeMailbox)");
+#endif
+                std::memset(st.h_cpu_mb, 0, sizeof(CpuMoeMailbox));
+                ck(cudaHostGetDevicePointer((void**) &st.d_cpu_mb, st.h_cpu_mb, 0), "cudaHostGetDevicePointer(CpuMoeMailbox)");
+                st.d_cpu_seq    = st.alloc<uint64_t>(1);
+                st.d_cpu_n_miss = st.alloc<int32_t>(1);
+                ck(cudaMemset(st.d_cpu_seq, 0, sizeof(uint64_t)), "zero d_cpu_seq");
+                ck(cudaMemset(st.d_cpu_n_miss, 0, sizeof(int32_t)), "zero d_cpu_n_miss");
+                st.cpu_worker.start(st.h_cpu_mb,
+                                    reinterpret_cast<const uint8_t*>(ec.h_pool),
+                                    (size_t) ec.n_host_slots * EXP_SLOT_BYTES,
+                                    cpu_threads_per_card_);
+            }
+        }
+        st.idx_env_min.resize((size_t) arch.n_attn_layers);
+        st.idx_env_max.resize((size_t) arch.n_attn_layers);
         for (int a = 0; a < arch.n_attn_layers; ++a) {
-            st.k_cache_q[(size_t) a]     = st.alloc<int8_t>((size_t) max_ctx_ * HD);
-            st.k_cache_d[(size_t) a]     = st.alloc<uint16_t>((size_t) max_ctx_ * (HD / 32));
-            st.v_cache_q[(size_t) a]     = st.alloc<int8_t>((size_t) max_ctx_ * HD);
-            st.v_cache_d[(size_t) a]     = st.alloc<uint16_t>((size_t) max_ctx_ * (HD / 32));
-            st.k_idx_cache_q[(size_t) a] = st.alloc<int8_t>((size_t) max_ctx_ * IDX_DIM);
-            st.k_idx_cache_d[(size_t) a] = st.alloc<uint16_t>((size_t) max_ctx_ * (IDX_DIM / 32));
+            st.idx_env_min[(size_t) a] = st.alloc<uint16_t>((size_t) st.max_idx_pages * IDX_DIM);
+            st.idx_env_max[(size_t) a] = st.alloc<uint16_t>((size_t) st.max_idx_pages * IDX_DIM);
         }
 
         const size_t conv_per_g  = (size_t) 3 * GDP_C_CARD;
@@ -656,6 +754,9 @@ void NcEngine::worker_loop(int c) {
                 ck(cudaMemsetAsync(st.d_hc_ss, 0, 2 * MAX_VERIFY_B * sizeof(float), st.stream), "reset hc_ss");
                 ck(cudaMemsetAsync(st.d_mqa_done, 0, sizeof(uint32_t), st.stream), "reset mqa_done");
                 ck(cudaStreamSynchronize(st.stream), "reset sync");
+                if (elastic_kv_) {
+                    for (auto& eb : st.kv_elastic) eb.trim(0);
+                }
             } else if (cmd == Cmd::RollbackVerify) {
                 rollback_gdp_card(c, cur_rollback_keep_);
             } else if (cmd == Cmd::PromotePrefill) {
@@ -1033,17 +1134,42 @@ void NcEngine::run_forward_decode_body(int c, bool long_ctx, bool need_logits) {
                     st.v_cache_q[(size_t) ai], st.v_cache_d[(size_t) ai],
                     st.k_idx_cache_q[(size_t) ai], st.k_idx_cache_d[(size_t) ai], st.d_dec_args + 1,
                     st.cur, lw.idx_q_norm, lw.idx_q_norm_b, arch.ln_eps, st.sh_xq, st.sh_xd,
-                    st.idx_hist, st.idx_meta);
+                    two_stage_idx_ ? st.v_idx_hist : st.idx_hist,
+                    two_stage_idx_ ? st.v_idx_meta : st.idx_meta);
                 gemm_q8s(st, lw.idx_wq_b, st.idx_q_in, st.idx_q, N, IDX_HEADS * IDX_DIM, 1, IDX_HEADS * IDX_DIM, 0, 1.0f, false, false, true, false, st.sh_xq, st.sh_xd);
 
-                k_indexer_scores_and_hist_q8_decode<<<512, 128, 0, s>>>(
-                    st.idx_q, st.idx_w, st.k_idx_cache_q[(size_t) ai], st.k_idx_cache_d[(size_t) ai],
-                    st.idx_scores, st.d_dec_args + 1, st.idx_hist);
-                k_indexer_hist_thresh_decode<<<1, 1024, 0, s>>>(st.idx_hist, st.d_dec_args + 1, st.idx_meta);
-                k_indexer_filter_decode<<<64, 256, 0, s>>>(
-                    st.idx_scores, st.d_dec_args + 1, st.idx_meta, st.idx_topk, st.idx_cand_i, st.idx_cand_u);
-                k_indexer_finish_decode<<<1, 1024, 0, s>>>(
-                    st.idx_scores, st.d_dec_args + 1, st.idx_meta, st.idx_cand_i, st.idx_cand_u, st.idx_topk);
+                if (two_stage_idx_) {
+                    k_idx_env_update_dpos<1><<<2, 128, 0, s>>>(
+                        st.k_idx_cache_q[(size_t) ai], st.k_idx_cache_d[(size_t) ai],
+                        st.idx_env_min[(size_t) ai], st.idx_env_max[(size_t) ai], st.d_dec_args + 1);
+                    k_idx_page_ub_batch<1><<<dim3((unsigned) ((st.max_idx_pages + 7) / 8), 1), 256, 0, s>>>(
+                        st.idx_q, st.idx_w, st.idx_env_min[(size_t) ai], st.idx_env_max[(size_t) ai],
+                        st.d_dec_args + 1, st.max_idx_pages, st.v_idx_page_ub);
+                    k_idx_seed_tau_batch<1><<<1, 256, 0, s>>>(
+                        st.idx_q, st.idx_w, st.k_idx_cache_q[(size_t) ai], st.k_idx_cache_d[(size_t) ai],
+                        st.d_dec_args + 1, st.max_idx_pages, st.v_idx_page_ub, st.v_idx_tau_lb);
+                    k_idx_scores_pruned_and_hist_q8_batch<1><<<256, 256, 0, s>>>(
+                        st.idx_q, st.idx_w, st.k_idx_cache_q[(size_t) ai], st.k_idx_cache_d[(size_t) ai],
+                        st.v_idx_page_ub, st.v_idx_tau_lb, st.max_idx_pages,
+                        st.idx_scores, max_ctx_, st.d_dec_args + 1, st.v_idx_hist);
+                    k_indexer_hist_thresh_batch<<<1, 512, 0, s>>>(
+                        st.v_idx_hist, st.d_dec_args + 1, st.v_idx_meta);
+                    k_idx_filter_pruned_batch<<<dim3(64, 1), 256, 0, s>>>(
+                        st.idx_scores, st.v_idx_page_ub, st.v_idx_tau_lb, st.max_idx_pages, max_ctx_,
+                        st.d_dec_args + 1, st.v_idx_meta, st.idx_topk, st.v_idx_cand_i, st.v_idx_cand_u);
+                    k_indexer_finish_batch<<<1, 1024, 0, s>>>(
+                        st.idx_scores, max_ctx_, st.d_dec_args + 1, st.v_idx_meta,
+                        st.v_idx_cand_i, st.v_idx_cand_u, st.idx_topk);
+                } else {
+                    k_indexer_scores_and_hist_q8_decode<<<512, 128, 0, s>>>(
+                        st.idx_q, st.idx_w, st.k_idx_cache_q[(size_t) ai], st.k_idx_cache_d[(size_t) ai],
+                        st.idx_scores, st.d_dec_args + 1, st.idx_hist);
+                    k_indexer_hist_thresh_decode<<<1, 1024, 0, s>>>(st.idx_hist, st.d_dec_args + 1, st.idx_meta);
+                    k_indexer_filter_decode<<<64, 256, 0, s>>>(
+                        st.idx_scores, st.d_dec_args + 1, st.idx_meta, st.idx_topk, st.idx_cand_i, st.idx_cand_u);
+                    k_indexer_finish_decode<<<1, 1024, 0, s>>>(
+                        st.idx_scores, st.d_dec_args + 1, st.idx_meta, st.idx_cand_i, st.idx_cand_u, st.idx_topk);
+                }
 
                 k_mqa_split_kv_shared_q8_decode<true><<<MQA_SPLIT_K, 256, 0, s>>>(
                     st.mqa_q,
@@ -1130,10 +1256,25 @@ void NcEngine::run_forward_decode_body(int c, bool long_ctx, bool need_logits) {
                 st.router_lg, st.router_prob, arch.expert_norm, arch.expert_scale, topk_id_ptr, st.d_topk_w,
                 lw.ffn_down_shexp.q, lw.ffn_down_shexp.d, st.sh_xq, st.sh_xd, st.upd);
 
-            k_mxfp4_moe_up_relu2_q8_out_decode<<<dim3((unsigned) (FF_EXP_CARD / 32), TOPK), 256, 0, s>>>(
-                lw.d_ep_up, topk_id_ptr, st.moe_lat_xq, st.moe_lat_xd, st.moe_h_xq, st.moe_h_xd);
-            k_mxfp4_moe_down_q8_decode_10<<<dim3((unsigned) ((MOE_LATENT + 7) / 8), TOPK), 128, 0, s>>>(
-                lw.d_ep_dn, topk_id_ptr, st.d_topk_w, st.moe_h_xq, st.moe_h_xd, st.moe_dn_part);
+            if (cpu_experts_ && st.h_cpu_mb) {
+                const NcExpertCache& ec = model_.card(c).ecache;
+                const uintptr_t hpd = (uintptr_t) ec.h_pool_dev;
+                const size_t hpb    = (size_t) ec.n_host_slots * EXP_SLOT_BYTES;
+                k_cpu_moe_kick<1><<<1, 128, 0, s>>>(
+                    lw.d_ep_up, topk_id_ptr, st.d_topk_w, st.moe_lat_xq, st.moe_lat_xd,
+                    hpd, hpb, st.d_cpu_mb, st.d_cpu_seq, st.d_cpu_n_miss);
+                k_mxfp4_moe_up_relu2_q8_out_decode<<<dim3((unsigned) (FF_EXP_CARD / 32), TOPK), 256, 0, s>>>(
+                    lw.d_ep_up, topk_id_ptr, st.moe_lat_xq, st.moe_lat_xd, st.moe_h_xq, st.moe_h_xd, hpd, hpb);
+                k_mxfp4_moe_down_q8_decode_10<<<dim3((unsigned) ((MOE_LATENT + 7) / 8), TOPK), 128, 0, s>>>(
+                    lw.d_ep_dn, topk_id_ptr, st.d_topk_w, st.moe_h_xq, st.moe_h_xd, st.moe_dn_part, hpd + EXP_UP_BYTES, hpb);
+                k_cpu_moe_wait_accum<<<1, 256, 0, s>>>(
+                    st.d_cpu_mb, st.d_cpu_seq, st.d_cpu_n_miss, st.moe_dn_part);
+            } else {
+                k_mxfp4_moe_up_relu2_q8_out_decode<<<dim3((unsigned) (FF_EXP_CARD / 32), TOPK), 256, 0, s>>>(
+                    lw.d_ep_up, topk_id_ptr, st.moe_lat_xq, st.moe_lat_xd, st.moe_h_xq, st.moe_h_xd);
+                k_mxfp4_moe_down_q8_decode_10<<<dim3((unsigned) ((MOE_LATENT + 7) / 8), TOPK), 128, 0, s>>>(
+                    lw.d_ep_dn, topk_id_ptr, st.d_topk_w, st.moe_h_xq, st.moe_h_xd, st.moe_dn_part);
+            }
 
             k_p2p_allreduce_f32_moe_latent_q8_decode<TOPK><<<1, 1024, 0, s>>>(
                 st.upd, st.moe_dn_part, lw.ffn_routed_norm, arch.rms_eps, st.moe_lat_xq, st.moe_lat_xd, c,
@@ -1311,18 +1452,44 @@ void NcEngine::run_forward_verify_body(int c, bool long_ctx, bool full_logits) {
                 gemm_q8s(st, lw.idx_wq_b, st.idx_q_in, st.idx_q, N, IDX_HEADS * IDX_DIM, B_VAL, IDX_HEADS * IDX_DIM, 0, 1.0f, false, false, true, false, st.sh_xq, st.sh_xd);
 
                 prof_mark(2);
-                k_indexer_scores_and_hist_q8_batch<B_VAL><<<512, 256, 0, s>>>(
-                    st.idx_q, st.idx_w, st.k_idx_cache_q[(size_t) ai], st.k_idx_cache_d[(size_t) ai],
-                    st.idx_scores, max_ctx_, st.d_verify_args + MAX_VERIFY_B, st.v_idx_hist);
-                prof_mark(3);
-                k_indexer_hist_thresh_batch<<<B_VAL, 512, 0, s>>>(
-                    st.v_idx_hist, st.d_verify_args + MAX_VERIFY_B, st.v_idx_meta);
-                k_indexer_filter_batch<<<dim3(64, B_VAL), 256, 0, s>>>(
-                    st.idx_scores, max_ctx_, st.d_verify_args + MAX_VERIFY_B, st.v_idx_meta,
-                    st.idx_topk, st.v_idx_cand_i, st.v_idx_cand_u);
-                k_indexer_finish_batch<<<B_VAL, 1024, 0, s>>>(
-                    st.idx_scores, max_ctx_, st.d_verify_args + MAX_VERIFY_B, st.v_idx_meta,
-                    st.v_idx_cand_i, st.v_idx_cand_u, st.idx_topk);
+                if (two_stage_idx_) {
+                    k_idx_env_update_dpos<B_VAL><<<2, 128, 0, s>>>(
+                        st.k_idx_cache_q[(size_t) ai], st.k_idx_cache_d[(size_t) ai],
+                        st.idx_env_min[(size_t) ai], st.idx_env_max[(size_t) ai], st.d_verify_args + MAX_VERIFY_B);
+                    k_idx_page_ub_batch<B_VAL><<<dim3((unsigned) ((st.max_idx_pages + 7) / 8), (unsigned) B_VAL), 256, 0, s>>>(
+                        st.idx_q, st.idx_w, st.idx_env_min[(size_t) ai], st.idx_env_max[(size_t) ai],
+                        st.d_verify_args + MAX_VERIFY_B, st.max_idx_pages, st.v_idx_page_ub);
+                    k_idx_seed_tau_batch<B_VAL><<<B_VAL, 256, 0, s>>>(
+                        st.idx_q, st.idx_w, st.k_idx_cache_q[(size_t) ai], st.k_idx_cache_d[(size_t) ai],
+                        st.d_verify_args + MAX_VERIFY_B, st.max_idx_pages, st.v_idx_page_ub, st.v_idx_tau_lb);
+                    k_idx_scores_pruned_and_hist_q8_batch<B_VAL><<<256, 256, 0, s>>>(
+                        st.idx_q, st.idx_w, st.k_idx_cache_q[(size_t) ai], st.k_idx_cache_d[(size_t) ai],
+                        st.v_idx_page_ub, st.v_idx_tau_lb, st.max_idx_pages,
+                        st.idx_scores, max_ctx_, st.d_verify_args + MAX_VERIFY_B, st.v_idx_hist);
+                    prof_mark(3);
+                    k_indexer_hist_thresh_batch<<<B_VAL, 512, 0, s>>>(
+                        st.v_idx_hist, st.d_verify_args + MAX_VERIFY_B, st.v_idx_meta);
+                    k_idx_filter_pruned_batch<<<dim3(64, B_VAL), 256, 0, s>>>(
+                        st.idx_scores, st.v_idx_page_ub, st.v_idx_tau_lb, st.max_idx_pages, max_ctx_,
+                        st.d_verify_args + MAX_VERIFY_B, st.v_idx_meta,
+                        st.idx_topk, st.v_idx_cand_i, st.v_idx_cand_u);
+                    k_indexer_finish_batch<<<B_VAL, 1024, 0, s>>>(
+                        st.idx_scores, max_ctx_, st.d_verify_args + MAX_VERIFY_B, st.v_idx_meta,
+                        st.v_idx_cand_i, st.v_idx_cand_u, st.idx_topk);
+                } else {
+                    k_indexer_scores_and_hist_q8_batch<B_VAL><<<512, 256, 0, s>>>(
+                        st.idx_q, st.idx_w, st.k_idx_cache_q[(size_t) ai], st.k_idx_cache_d[(size_t) ai],
+                        st.idx_scores, max_ctx_, st.d_verify_args + MAX_VERIFY_B, st.v_idx_hist);
+                    prof_mark(3);
+                    k_indexer_hist_thresh_batch<<<B_VAL, 512, 0, s>>>(
+                        st.v_idx_hist, st.d_verify_args + MAX_VERIFY_B, st.v_idx_meta);
+                    k_indexer_filter_batch<<<dim3(64, B_VAL), 256, 0, s>>>(
+                        st.idx_scores, max_ctx_, st.d_verify_args + MAX_VERIFY_B, st.v_idx_meta,
+                        st.idx_topk, st.v_idx_cand_i, st.v_idx_cand_u);
+                    k_indexer_finish_batch<<<B_VAL, 1024, 0, s>>>(
+                        st.idx_scores, max_ctx_, st.d_verify_args + MAX_VERIFY_B, st.v_idx_meta,
+                        st.v_idx_cand_i, st.v_idx_cand_u, st.idx_topk);
+                }
 
                 prof_mark(4);
                 k_mqa_split_kv_shared_q8_batch<true><<<dim3(MQA_SPLIT_K_V, B_VAL), 256, 0, s>>>(
@@ -1439,10 +1606,25 @@ void NcEngine::run_forward_verify_body(int c, bool long_ctx, bool full_logits) {
                 st.d_step_topk + (size_t) lm.moe_idx * B_VAL * TOPK);
             float* v_part_dn = reinterpret_cast<float*>(reinterpret_cast<uint8_t*>(st.moe_h_f16) + ((size_t) 48 << 20));
             prof_mark(11);
-            k_mxfp4_moe_up_relu2_q8_out_batch<B_VAL><<<dim3((unsigned) (FF_EXP_CARD / 32), (unsigned) (B_VAL * TOPK)), 256, 0, s>>>(
-                lw.d_ep_up, st.d_topk_id, st.moe_lat_xq, st.moe_lat_xd, st.moe_h_xq, st.moe_h_xd);
-            k_mxfp4_moe_down_q8_batch_10<B_VAL><<<dim3((unsigned) (MOE_LATENT / 8), (unsigned) (B_VAL * TOPK)), 128, 0, s>>>(
-                lw.d_ep_dn, st.d_topk_id, st.d_topk_w, st.moe_h_xq, st.moe_h_xd, v_part_dn);
+            if (cpu_experts_ && st.h_cpu_mb) {
+                const NcExpertCache& ec = model_.card(c).ecache;
+                const uintptr_t hpd = (uintptr_t) ec.h_pool_dev;
+                const size_t hpb    = (size_t) ec.n_host_slots * EXP_SLOT_BYTES;
+                k_cpu_moe_kick<B_VAL><<<1, 128, 0, s>>>(
+                    lw.d_ep_up, st.d_topk_id, st.d_topk_w, st.moe_lat_xq, st.moe_lat_xd,
+                    hpd, hpb, st.d_cpu_mb, st.d_cpu_seq, st.d_cpu_n_miss);
+                k_mxfp4_moe_up_relu2_q8_out_batch<B_VAL><<<dim3((unsigned) (FF_EXP_CARD / 32), (unsigned) (B_VAL * TOPK)), 256, 0, s>>>(
+                    lw.d_ep_up, st.d_topk_id, st.moe_lat_xq, st.moe_lat_xd, st.moe_h_xq, st.moe_h_xd, hpd, hpb);
+                k_mxfp4_moe_down_q8_batch_10<B_VAL><<<dim3((unsigned) (MOE_LATENT / 8), (unsigned) (B_VAL * TOPK)), 128, 0, s>>>(
+                    lw.d_ep_dn, st.d_topk_id, st.d_topk_w, st.moe_h_xq, st.moe_h_xd, v_part_dn, hpd + EXP_UP_BYTES, hpb);
+                k_cpu_moe_wait_accum<<<1, 256, 0, s>>>(
+                    st.d_cpu_mb, st.d_cpu_seq, st.d_cpu_n_miss, v_part_dn);
+            } else {
+                k_mxfp4_moe_up_relu2_q8_out_batch<B_VAL><<<dim3((unsigned) (FF_EXP_CARD / 32), (unsigned) (B_VAL * TOPK)), 256, 0, s>>>(
+                    lw.d_ep_up, st.d_topk_id, st.moe_lat_xq, st.moe_lat_xd, st.moe_h_xq, st.moe_h_xd);
+                k_mxfp4_moe_down_q8_batch_10<B_VAL><<<dim3((unsigned) (MOE_LATENT / 8), (unsigned) (B_VAL * TOPK)), 128, 0, s>>>(
+                    lw.d_ep_dn, st.d_topk_id, st.d_topk_w, st.moe_h_xq, st.moe_h_xd, v_part_dn);
+            }
 
             prof_mark(12);
             if (peer_on_) {
@@ -1716,6 +1898,13 @@ void NcEngine::run_forward_card(int c, const int32_t* tokens, int B, int pos0, b
                 st.k_cache_q[(size_t) ai], st.k_cache_d[(size_t) ai],
                 st.v_cache_q[(size_t) ai], st.v_cache_d[(size_t) ai],
                 st.k_idx_cache_q[(size_t) ai], st.k_idx_cache_d[(size_t) ai], pos0);
+            if (two_stage_idx_) {
+                const int p0 = pos0 / IDX_ENV_PAGE;
+                const int p1 = (pos0 + B - 1) / IDX_ENV_PAGE;
+                k_idx_env_update_range<<<p1 - p0 + 1, 128, 0, s>>>(
+                    st.k_idx_cache_q[(size_t) ai], st.k_idx_cache_d[(size_t) ai],
+                    st.idx_env_min[(size_t) ai], st.idx_env_max[(size_t) ai], p0, pos0 + B);
+            }
 
             if (pos0 + B <= IDX_TOP_K) {
                 if (B == 1 && (pos0 + 1) >= 128) {
@@ -1763,7 +1952,7 @@ void NcEngine::run_forward_card(int c, const int32_t* tokens, int B, int pos0, b
                             st.k_idx_cache_q[(size_t) ai], st.k_idx_cache_d[(size_t) ai],
                             st.idx_scores, pos0 + t0, max_nkv);
                     }
-                    k_indexer_topk_batch<<<sub, 512, 0, s>>>(
+                    k_indexer_topk_det_fast<<<sub, 256, 0, s>>>(
                         st.idx_scores, pos0 + t0, max_nkv, st.idx_topk + (size_t) t0 * IDX_TOP_K);
                 }
 
@@ -1824,19 +2013,15 @@ void NcEngine::run_forward_card(int c, const int32_t* tokens, int B, int pos0, b
                 gemm_q8s(st, lw.gdp_wg, st.cur, st.gdp_gate, N, GDP_H_CARD * GDP_V, B, GDP_H_CARD * GDP_V, 0, 1.0f, false, false, q8_ready, f16);
             }
 
-            if (B >= 32) {
-                k_gdp_conv1d_silu_par<<<dim3((unsigned) grid_256(GDP_C_CARD), (unsigned) ((B + 31) / 32)), 256, 0, s>>>(
-                    st.gdp_conv_state[(size_t) gi], lw.gdp_conv1d, qkv_buf, st.gdp_mixed, GDP_C_CARD, B);
-                k_gdp_conv_state_update<<<grid_256(GDP_C_CARD), 256, 0, s>>>(
-                    st.gdp_conv_state[(size_t) gi], qkv_buf, GDP_C_CARD, B);
-            } else {
-                k_gdp_conv1d_silu_batch<<<grid_256(GDP_C_CARD), 256, 0, s>>>(
-                    st.gdp_conv_state[(size_t) gi], lw.gdp_conv1d, qkv_buf, st.gdp_mixed, GDP_C_CARD, B);
-            }
+            const int n_tiles = (B + GDP_CONV_BT - 1) / GDP_CONV_BT;
+            k_gdp_save_halos<<<grid_256(GDP_C_CARD), 256, 0, s>>>(
+                qkv_buf, B, n_tiles, st.gdp_conv_state[(size_t) gi], st.gdp_halo, GDP_C_CARD);
+            k_gdp_conv1d_silu_tiled_inplace<<<dim3((unsigned) ((GDP_C_CARD + 127) / 128), (unsigned) n_tiles), 128, 0, s>>>(
+                qkv_buf, lw.gdp_conv1d, st.gdp_halo, GDP_C_CARD, B);
             k_gdp_l2norm_batch<<<dim3((unsigned) (GDP_H_CARD * 4), (unsigned) B), 128, 0, s>>>(
-                st.gdp_mixed, B);
+                qkv_buf, B);
             k_gdp_scan_wave32<<<dim3((unsigned) GDP_H_CARD, (unsigned) (GDP_V / 4)), 128, 0, s>>>(
-                st.gdp_mixed, alpha_buf, beta_buf, lw.gdp_ssm_a, lw.gdp_dt_b,
+                qkv_buf, alpha_buf, beta_buf, lw.gdp_ssm_a, lw.gdp_dt_b,
                 arch.ssm_decay_min, st.gdp_state[(size_t) gi], st.gdp_out, B);
             k_gdp_out_norm_silu_batch<<<dim3((unsigned) GDP_H_CARD, (unsigned) B), GDP_V, 0, s>>>(
                 st.gdp_out, st.gdp_gate, lw.gdp_ssm_norm, arch.rms_eps);
@@ -1917,7 +2102,39 @@ void NcEngine::run_forward_card(int c, const int32_t* tokens, int B, int pos0, b
             } else {
                 bool ran_wmma_moe = false;
 #if defined(__HIP_PLATFORM_AMD__) || defined(FNX_HIP)
-                if (B >= 16 && strata_wmma_gfx11_device()) {
+                if (B >= 16 && strata_wmma_gfx11_device() && moe_pf_i8_) {
+                    constexpr int TILE_STRIDE = MOE_MAX_TILES / 3;
+                    const int max_tb = std::min(TILE_STRIDE, (B * TOPK + 15) / 16 + 1);
+                    const int max_tb1 = std::min(TILE_STRIDE, (B * TOPK + 16) / 17 + 1);
+                    const int max_tb2 = std::min(TILE_STRIDE, (B * TOPK + 32) / 33 + 1);
+                    k_quantize_q8_1_batch<<<dim3((unsigned) ((EXP_UP_NB + 3) / 4), (unsigned) B), 128, 0, s>>>(
+                        st.latent_in, st.moe_lat_xq, st.moe_lat_xd, MOE_LATENT, EXP_UP_NB);
+                    k_moe_group_tokens_bucket<<<1, NEXP, 0, s>>>(
+                        topk_id_ptr, st.d_topk_w, B * TOPK, TILE_STRIDE,
+                        st.moe_b_n3, st.moe_tile_exp, st.moe_tile_off, st.moe_tile_cnt,
+                        st.moe_grp_tk, st.moe_grp_w, st.moe_pf_hist + (size_t) lm.moe_idx * NEXP);
+                    k_mxfp4_moe_up_wmma_i8_bucket<16><<<dim3((unsigned) (FF_EXP_CARD / 64), (unsigned) max_tb), 256, 0, s>>>(
+                        lw.d_ep_up, st.moe_b_n3 + 0, st.moe_tile_exp + 0 * TILE_STRIDE, st.moe_tile_off + 0 * TILE_STRIDE, st.moe_tile_cnt + 0 * TILE_STRIDE,
+                        st.moe_grp_tk, st.moe_lat_xq, st.moe_lat_xd, st.moe_h_xq, st.moe_h_xd);
+                    k_mxfp4_moe_up_wmma_i8_bucket<32><<<dim3((unsigned) (FF_EXP_CARD / 64), (unsigned) max_tb1), 256, 0, s>>>(
+                        lw.d_ep_up, st.moe_b_n3 + 1, st.moe_tile_exp + 1 * TILE_STRIDE, st.moe_tile_off + 1 * TILE_STRIDE, st.moe_tile_cnt + 1 * TILE_STRIDE,
+                        st.moe_grp_tk, st.moe_lat_xq, st.moe_lat_xd, st.moe_h_xq, st.moe_h_xd);
+                    k_mxfp4_moe_up_wmma_i8_bucket<64><<<dim3((unsigned) (FF_EXP_CARD / 64), (unsigned) max_tb2), 256, 0, s>>>(
+                        lw.d_ep_up, st.moe_b_n3 + 2, st.moe_tile_exp + 2 * TILE_STRIDE, st.moe_tile_off + 2 * TILE_STRIDE, st.moe_tile_cnt + 2 * TILE_STRIDE,
+                        st.moe_grp_tk, st.moe_lat_xq, st.moe_lat_xd, st.moe_h_xq, st.moe_h_xd);
+                    k_zero_moe_upd<<<dim3((unsigned) ((MOE_LATENT + 255) / 256), (unsigned) B), 256, 0, s>>>(
+                        st.upd, MOE_UPD_STRIDE);
+                    k_mxfp4_moe_down_wmma_i8_bucket<16><<<dim3((unsigned) (MOE_LATENT / 64), (unsigned) max_tb), 256, 0, s>>>(
+                        lw.d_ep_dn, st.moe_b_n3 + 0, st.moe_tile_exp + 0 * TILE_STRIDE, st.moe_tile_off + 0 * TILE_STRIDE, st.moe_tile_cnt + 0 * TILE_STRIDE,
+                        st.moe_grp_tk, st.moe_grp_w, st.moe_h_xq, st.moe_h_xd, st.upd, MOE_UPD_STRIDE);
+                    k_mxfp4_moe_down_wmma_i8_bucket<32><<<dim3((unsigned) (MOE_LATENT / 64), (unsigned) max_tb1), 256, 0, s>>>(
+                        lw.d_ep_dn, st.moe_b_n3 + 1, st.moe_tile_exp + 1 * TILE_STRIDE, st.moe_tile_off + 1 * TILE_STRIDE, st.moe_tile_cnt + 1 * TILE_STRIDE,
+                        st.moe_grp_tk, st.moe_grp_w, st.moe_h_xq, st.moe_h_xd, st.upd, MOE_UPD_STRIDE);
+                    k_mxfp4_moe_down_wmma_i8_bucket<64><<<dim3((unsigned) (MOE_LATENT / 64), (unsigned) max_tb2), 256, 0, s>>>(
+                        lw.d_ep_dn, st.moe_b_n3 + 2, st.moe_tile_exp + 2 * TILE_STRIDE, st.moe_tile_off + 2 * TILE_STRIDE, st.moe_tile_cnt + 2 * TILE_STRIDE,
+                        st.moe_grp_tk, st.moe_grp_w, st.moe_h_xq, st.moe_h_xd, st.upd, MOE_UPD_STRIDE);
+                    ran_wmma_moe = true;
+                } else if (B >= 16 && strata_wmma_gfx11_device()) {
                     const int max_tiles = std::min(MOE_MAX_TILES, (B * TOPK + 63) / 64 + NEXP);
                     k_f32_to_f16_batch<<<grid_256(B * MOE_LATENT), 256, 0, s>>>(
                         st.latent_in, st.moe_lat_f16, B * MOE_LATENT);
@@ -2049,6 +2266,45 @@ void NcEngine::reset() {
     }
 }
 
+void NcEngine::ensure_kv_mapped(int min_tokens) {
+    if (!elastic_kv_ || min_tokens <= 0) return;
+    if (min_tokens > max_ctx_) min_tokens = max_ctx_;
+    const size_t n_t = (size_t) min_tokens;
+    const size_t bytes[6] = {
+        n_t * HD,
+        n_t * (HD / 32) * sizeof(uint16_t),
+        n_t * HD,
+        n_t * (HD / 32) * sizeof(uint16_t),
+        n_t * IDX_DIM,
+        n_t * (IDX_DIM / 32) * sizeof(uint16_t),
+    };
+    const int n_attn = model_.arch().n_attn_layers;
+    for (int c = 0; c < NCARD; ++c) {
+        CardState& st = *cs_[c];
+        for (int a = 0; a < n_attn; ++a) {
+            for (int k = 0; k < 6; ++k) {
+                if (!st.kv_elastic[(size_t) a * 6 + k].ensure(bytes[k])) {
+                    throw std::runtime_error("nemochonk: ElasticBuf::ensure failed at tokens=" + std::to_string(min_tokens));
+                }
+            }
+        }
+    }
+}
+
+uint64_t NcEngine::cpu_experts_done() const {
+    uint64_t total = 0;
+    for (int c = 0; c < NCARD; ++c) total += cs_[c]->cpu_worker.jobs_done();
+    return total;
+}
+
+size_t NcEngine::kv_mapped_bytes() const {
+    size_t total = 0;
+    for (int c = 0; c < NCARD; ++c) {
+        for (const auto& eb : cs_[c]->kv_elastic) total += eb.mapped_bytes();
+    }
+    return total;
+}
+
 const float* NcEngine::forward_batch(const int* token_ids, int B, bool compute_logits_last) {
     if (B <= 0 || B > PREFILL_MAX_B) {
         throw std::runtime_error("nemochonk: invalid batch size " + std::to_string(B));
@@ -2056,6 +2312,7 @@ const float* NcEngine::forward_batch(const int* token_ids, int B, bool compute_l
     if (pos_ + B > max_ctx_) {
         throw std::runtime_error("nemochonk: context length exceeded max_context=" + std::to_string(max_ctx_));
     }
+    ensure_kv_mapped(pos_ + B);
     for (int i = 0; i < B; ++i) {
         if (token_ids[i] < 0 || token_ids[i] >= VOCAB) {
             throw std::runtime_error("nemochonk: token id out of range: " + std::to_string(token_ids[i]));
@@ -2070,7 +2327,13 @@ const float* NcEngine::forward_batch(const int* token_ids, int B, bool compute_l
     cur_batch_       = B;
     cur_pos_         = pos_;
     cur_need_logits_ = compute_logits_last;
+    if (cpu_experts_ && B == 1) {
+        for (int c = 0; c < NCARD; ++c) cs_[c]->cpu_worker.set_active(true);
+    }
     dispatch_cmd(Cmd::Forward);
+    if (cpu_experts_ && B == 1) {
+        for (int c = 0; c < NCARD; ++c) cs_[c]->cpu_worker.set_active(false);
+    }
     if (worker_err_) {
         dirty_state_ = true;
         pos_ = 0;
@@ -2114,6 +2377,17 @@ void NcEngine::rollback_gdp_card(int c, int n_keep, bool sync_stream) {
         st.gdp_conv_state_buf, st.gdp_state_buf, st.gdp_conv_bak, st.gdp_state_bak, st.d_gdp_ptrs,
         st.gdp_qkv_save, st.gdp_alpha_save, st.gdp_beta_save,
         arch.ssm_decay_min, n_keep);
+    if (two_stage_idx_ && !st.idx_env_min.empty()) {
+        const int new_pos = verify_pos0_ + n_keep;
+        if (new_pos > 0 && (new_pos % IDX_ENV_PAGE) != 0) {
+            const int p_tail = new_pos / IDX_ENV_PAGE;
+            for (int a = 0; a < arch.n_attn_layers; ++a) {
+                k_idx_env_update_range<<<1, 128, 0, s>>>(
+                    st.k_idx_cache_q[(size_t) a], st.k_idx_cache_d[(size_t) a],
+                    st.idx_env_min[(size_t) a], st.idx_env_max[(size_t) a], p_tail, new_pos);
+            }
+        }
+    }
     if (sync_stream) {
         ck(cudaStreamSynchronize(s), "rollback gdp sync");
     }
@@ -2130,6 +2404,7 @@ void NcEngine::verify_batch(const int32_t* token_ids, int B, bool need_full_logi
         throw std::runtime_error("nemochonk: context length " + std::to_string(pos_ + B) +
                                  " exceeds max_context=" + std::to_string(max_ctx_));
     }
+    ensure_kv_mapped(pos_ + B);
     for (int i = 0; i < B; ++i) {
         if (token_ids[i] < 0 || token_ids[i] >= VOCAB) {
             throw std::runtime_error("nemochonk: token_id out of range: " + std::to_string(token_ids[i]));
@@ -2148,11 +2423,20 @@ void NcEngine::verify_batch(const int32_t* token_ids, int B, bool need_full_logi
     cur_need_logits_        = true;
     cur_verify_mode_        = true;
     cur_verify_full_logits_ = need_full_logits;
+    if (cpu_experts_) {
+        for (int c = 0; c < NCARD; ++c) cs_[c]->cpu_worker.set_active(true);
+    }
     try {
         dispatch_cmd(Cmd::Forward);
     } catch (...) {
+        if (cpu_experts_) {
+            for (int c = 0; c < NCARD; ++c) cs_[c]->cpu_worker.set_active(false);
+        }
         cur_verify_mode_ = false;
         throw;
+    }
+    if (cpu_experts_) {
+        for (int c = 0; c < NCARD; ++c) cs_[c]->cpu_worker.set_active(false);
     }
     cur_verify_mode_ = false;
     if (worker_err_) {
@@ -2219,22 +2503,45 @@ int NcEngine::eval_prompt(const std::vector<int>& tokens,
         }
         if (match) reused = (int) history_.size();
     }
+    if (reused == 0 && prefix_cache_ && (int) tokens.size() > NcPrefixCache::PAGE_TOKS) {
+        const auto hit = prefix_cache_->lookup(tokens.data(), (int) tokens.size());
+        if (hit.matched_tokens > 0 && hit.checkpoint != nullptr) {
+            std::vector<const void*> raw_pages;
+            raw_pages.reserve(hit.pages.size());
+            for (const auto* p : hit.pages) raw_pages.push_back(p);
+            restore_prefix_from_cache(tokens.data(), hit.matched_tokens, raw_pages, hit.checkpoint);
+            reused = hit.matched_tokens;
+        }
+    }
     if (reused == 0) {
         reset();
     }
 
     const int total = (int) tokens.size();
+    const int align_stop = (prefix_cache_ && total > NcPrefixCache::PAGE_TOKS)
+        ? (((total - 1) / NcPrefixCache::PAGE_TOKS) * NcPrefixCache::PAGE_TOKS)
+        : 0;
+    const int prev_stop = (align_stop >= 2 * NcPrefixCache::PAGE_TOKS)
+        ? (align_stop - NcPrefixCache::PAGE_TOKS)
+        : 0;
     int done = reused;
+    int cached_up_to = (reused / NcPrefixCache::PAGE_TOKS) * NcPrefixCache::PAGE_TOKS;
     bool promoted_early = false;
     int last_promote_done = reused;
     for (int i = reused; i < total; ) {
         if (cancel_flag.load(std::memory_order_acquire)) break;
         int B = std::min(prefill_chunk_, total - i);
         if (pos_ < IDX_TOP_K && pos_ + B > IDX_TOP_K) B = IDX_TOP_K - pos_;
+        if (prev_stop > pos_ && pos_ + B > prev_stop) B = prev_stop - pos_;
+        if (align_stop > pos_ && pos_ + B > align_stop) B = align_stop - pos_;
         const bool last = (i + B == total);
         forward_batch(tokens.data() + i, B, last);
         i += B;
         done = i;
+        if (prefix_cache_ && !cancel_flag.load(std::memory_order_acquire) && done > cached_up_to &&
+            (done == align_stop || done == prev_stop || (done % 8192 == 0))) {
+            save_prefix_pages_and_ckpt(tokens.data(), cached_up_to, done, false, true);
+        }
         if (on_progress) {
             on_progress(done, total);
         }
@@ -2246,6 +2553,11 @@ int NcEngine::eval_prompt(const std::vector<int>& tokens,
             promoted_early = true;
             last_promote_done = done;
         }
+    }
+    if (prefix_cache_ && align_stop > 0 && done == total && align_stop > cached_up_to &&
+        !cancel_flag.load(std::memory_order_acquire)) {
+        // Save KV pages after suffix [align_stop..total) finishes so MTP KV slot (align_stop - 1) is populated.
+        save_prefix_pages_and_ckpt(tokens.data(), cached_up_to, align_stop, true, false);
     }
     if (!cancel_flag.load(std::memory_order_acquire) && (done - last_promote_done) >= 64 && model_.arch().n_moe_layers > 0) {
         bar_.reset_abort();
@@ -3111,7 +3423,7 @@ void NcEngine::run_mtp_forward_batch_card(int c, const int32_t* d_toks, const fl
                         st.mtp_k_idx_q, st.mtp_k_idx_d,
                         st.idx_scores, mtp_p0 + t0, max_nkv);
                 }
-                k_indexer_topk_batch<<<sub, 512, 0, s>>>(
+                k_indexer_topk_det_fast<<<sub, 256, 0, s>>>(
                     st.idx_scores, mtp_p0 + t0, max_nkv, st.idx_topk + (size_t) t0 * IDX_TOP_K);
             }
             k_mqa_attn_shared_q8<<<B, 256, 0, s>>>(
@@ -3286,9 +3598,15 @@ void NcEngine::run_mtp_draft_card(int c) {
                 if (std::isfinite(v2) && v2 > best_val2) best_val2 = v2;
             }
             mtp_out_toks_[(size_t) k] = best_id;
+            const float margin = (has_finite && std::isfinite(best_val2)) ? (best_val - best_val2) : 20.0f;
+            const float clamped_m = std::max(-20.0f, std::min(20.0f, margin));
+            const float prob = 1.0f / (1.0f + std::exp(-clamped_m));
+            mtp_out_probs_[(size_t) k] = prob;
             mtp_actual_k_ = k + 1;
-            mtp_stop_early_ = (mtp_stop_margin_ > 0.0f && has_finite && std::isfinite(best_val2) &&
-                               (best_val - best_val2) < mtp_stop_margin_);
+            const bool margin_stop = (mtp_stop_margin_ > 0.0f && has_finite && std::isfinite(best_val2) &&
+                                      margin < mtp_stop_margin_);
+            const bool cb_stop = (mtp_stop_cb_ && (k + 1) < mtp_K_ && mtp_stop_cb_(k, best_id, prob));
+            mtp_stop_early_ = margin_stop || cb_stop;
         }
         if (!bar_.wait(NCARD)) {
             throw std::runtime_error("nemochonk: peer aborted after mtp_draft argmax");
@@ -3345,7 +3663,9 @@ void NcEngine::run_mtp_sync_one_card(int c) {
     ck(cudaStreamSynchronize(s), "mtp sync one");
 }
 
-void NcEngine::mtp_draft(int anchor_tok, int K, std::vector<int>& out_drafts, float* out_step0_hidden) {
+void NcEngine::mtp_draft(int anchor_tok, int K, std::vector<int>& out_drafts, float* out_step0_hidden,
+                         std::vector<float>* out_probs,
+                         std::function<bool(int depth, int tok, float prob)> stop_cb) {
     if (!model_.has_mtp()) {
         throw std::runtime_error("nemochonk: mtp_draft called without MTP weights");
     }
@@ -3357,6 +3677,7 @@ void NcEngine::mtp_draft(int anchor_tok, int K, std::vector<int>& out_drafts, fl
     }
     if (mtp_pos_ + K > max_ctx_) {
         out_drafts.clear();
+        if (out_probs) out_probs->clear();
         return;
     }
     {
@@ -3369,14 +3690,18 @@ void NcEngine::mtp_draft(int anchor_tok, int K, std::vector<int>& out_drafts, fl
     mtp_actual_k_ = 0;
     mtp_stop_early_ = false;
     mtp_out_toks_.assign((size_t) K, 0);
+    mtp_out_probs_.assign((size_t) K, 0.0f);
+    mtp_stop_cb_ = std::move(stop_cb);
     mtp_step0_hidden_out_ = out_step0_hidden;
     dispatch_cmd(Cmd::MtpDraft);
     mtp_step0_hidden_out_ = nullptr;
+    mtp_stop_cb_ = nullptr;
     if (worker_err_) {
         dirty_state_ = true;
         std::rethrow_exception(worker_err_);
     }
     out_drafts.assign(mtp_out_toks_.begin(), mtp_out_toks_.begin() + mtp_actual_k_);
+    if (out_probs) out_probs->assign(mtp_out_probs_.begin(), mtp_out_probs_.begin() + mtp_actual_k_);
 }
 
 void NcEngine::mtp_sync_after_verify(const int32_t* verify_toks, int n_matched_kv, bool used_mtp_step0) {
@@ -3572,6 +3897,276 @@ void NcEngine::dump_and_reset_prof(const char* tag) {
     for (int b = 0; b < PROF_BUCKETS; ++b) prof_ms_[b] = 0.0;
     prof_verify_calls_ = 0;
     prof_mtp_calls_ = 0;
+}
+
+void NcEngine::clear_prefix_cache() {
+    if (prefix_cache_) prefix_cache_->clear();
+}
+
+size_t NcEngine::prefix_cache_used_bytes() const {
+    return prefix_cache_ ? prefix_cache_->used_bytes() : 0;
+}
+
+size_t NcEngine::prefix_cache_pages() const {
+    return prefix_cache_ ? prefix_cache_->num_pages() : 0;
+}
+
+void NcEngine::save_prefix_pages_and_ckpt(const int* tokens, int p_start_tok, int p_end_tok, bool save_pages, bool save_ckpt) {
+    if (!prefix_cache_ || p_end_tok <= 0) return;
+    constexpr int P = NcPrefixCache::PAGE_TOKS;
+    const int n_pages_total = p_end_tok / P;
+    if (n_pages_total <= 0) return;
+    const auto hashes = NcPrefixCache::compute_page_hashes(tokens, p_end_tok);
+    const NcArch& arch = model_.arch();
+    const bool has_mtp = model_.has_mtp();
+    const int p0 = std::max(0, p_start_tok / P);
+
+    // Ensure GPU streams are idle before D2H snapshots
+    for (int c = 0; c < NCARD; ++c) {
+        ck(cudaSetDevice(cs_[c]->dev), "prefix save setDevice");
+        ck(cudaStreamSynchronize(cs_[c]->stream), "prefix save sync");
+    }
+
+    if (save_pages) {
+        const size_t kq_b   = (size_t) P * HD;
+        const size_t kd_b   = (size_t) P * (HD / 32) * sizeof(uint16_t);
+        const size_t kiq_b  = (size_t) P * IDX_DIM;
+        const size_t kid_b  = (size_t) P * (IDX_DIM / 32) * sizeof(uint16_t);
+        const size_t env_b  = two_stage_idx_ ? ((size_t) IDX_DIM * sizeof(uint16_t)) : 0;
+        const size_t layer_b = 2 * (kq_b + kd_b) + kiq_b + kid_b + 2 * env_b;
+        const size_t mtp_b   = has_mtp ? (2 * (kq_b + kd_b) + kiq_b + kid_b) : 0;
+        const size_t page_b  = (size_t) NCARD * ((size_t) arch.n_attn_layers * layer_b + mtp_b);
+
+        const int n_save = n_pages_total - p0;
+        if (n_save > 0) {
+            const size_t off0_t = (size_t) p0 * P;
+            const size_t ns = (size_t) n_save;
+            struct CardDump {
+                std::vector<uint8_t> kq, kd, vq, vd, kiq, kid, emin, emax;
+                std::vector<uint8_t> mkq, mkd, mvq, mvd, mkiq, mkid;
+            };
+            std::vector<CardDump> dumps((size_t) NCARD);
+            const size_t n_a = (size_t) arch.n_attn_layers;
+            for (int c = 0; c < NCARD; ++c) {
+                CardState& st = *cs_[c];
+                CardDump& d = dumps[(size_t) c];
+                ck(cudaSetDevice(st.dev), "prefix bulk setDevice");
+                d.kq.resize(n_a * ns * kq_b);   d.kd.resize(n_a * ns * kd_b);
+                d.vq.resize(n_a * ns * kq_b);   d.vd.resize(n_a * ns * kd_b);
+                d.kiq.resize(n_a * ns * kiq_b); d.kid.resize(n_a * ns * kid_b);
+                if (two_stage_idx_) { d.emin.resize(n_a * ns * env_b); d.emax.resize(n_a * ns * env_b); }
+                for (size_t a = 0; a < n_a; ++a) {
+                    ck(cudaMemcpyAsync(d.kq.data()  + a * ns * kq_b,  st.k_cache_q[a]     + off0_t * HD,       ns * kq_b,  cudaMemcpyDeviceToHost, st.stream), "pc b_kq");
+                    ck(cudaMemcpyAsync(d.kd.data()  + a * ns * kd_b,  st.k_cache_d[a]     + off0_t * (HD / 32), ns * kd_b, cudaMemcpyDeviceToHost, st.stream), "pc b_kd");
+                    ck(cudaMemcpyAsync(d.vq.data()  + a * ns * kq_b,  st.v_cache_q[a]     + off0_t * HD,       ns * kq_b,  cudaMemcpyDeviceToHost, st.stream), "pc b_vq");
+                    ck(cudaMemcpyAsync(d.vd.data()  + a * ns * kd_b,  st.v_cache_d[a]     + off0_t * (HD / 32), ns * kd_b, cudaMemcpyDeviceToHost, st.stream), "pc b_vd");
+                    ck(cudaMemcpyAsync(d.kiq.data() + a * ns * kiq_b, st.k_idx_cache_q[a] + off0_t * IDX_DIM,  ns * kiq_b, cudaMemcpyDeviceToHost, st.stream), "pc b_kiq");
+                    ck(cudaMemcpyAsync(d.kid.data() + a * ns * kid_b, st.k_idx_cache_d[a] + off0_t * (IDX_DIM / 32), ns * kid_b, cudaMemcpyDeviceToHost, st.stream), "pc b_kid");
+                    if (two_stage_idx_) {
+                        ck(cudaMemcpyAsync(d.emin.data() + a * ns * env_b, st.idx_env_min[a] + (size_t) p0 * IDX_DIM, ns * env_b, cudaMemcpyDeviceToHost, st.stream), "pc b_emin");
+                        ck(cudaMemcpyAsync(d.emax.data() + a * ns * env_b, st.idx_env_max[a] + (size_t) p0 * IDX_DIM, ns * env_b, cudaMemcpyDeviceToHost, st.stream), "pc b_emax");
+                    }
+                }
+                if (has_mtp) {
+                    d.mkq.resize(ns * kq_b); d.mkd.resize(ns * kd_b);
+                    d.mvq.resize(ns * kq_b); d.mvd.resize(ns * kd_b);
+                    d.mkiq.resize(ns * kiq_b); d.mkid.resize(ns * kid_b);
+                    ck(cudaMemcpyAsync(d.mkq.data(),  st.mtp_k_q     + off0_t * HD,       ns * kq_b,  cudaMemcpyDeviceToHost, st.stream), "pc b_mkq");
+                    ck(cudaMemcpyAsync(d.mkd.data(),  st.mtp_k_d     + off0_t * (HD / 32), ns * kd_b, cudaMemcpyDeviceToHost, st.stream), "pc b_mkd");
+                    ck(cudaMemcpyAsync(d.mvq.data(),  st.mtp_v_q     + off0_t * HD,       ns * kq_b,  cudaMemcpyDeviceToHost, st.stream), "pc b_mvq");
+                    ck(cudaMemcpyAsync(d.mvd.data(),  st.mtp_v_d     + off0_t * (HD / 32), ns * kd_b, cudaMemcpyDeviceToHost, st.stream), "pc b_mvd");
+                    ck(cudaMemcpyAsync(d.mkiq.data(), st.mtp_k_idx_q + off0_t * IDX_DIM,  ns * kiq_b, cudaMemcpyDeviceToHost, st.stream), "pc b_mkiq");
+                    ck(cudaMemcpyAsync(d.mkid.data(), st.mtp_k_idx_d + off0_t * (IDX_DIM / 32), ns * kid_b, cudaMemcpyDeviceToHost, st.stream), "pc b_mkid");
+                }
+            }
+            for (int c = 0; c < NCARD; ++c) {
+                ck(cudaSetDevice(cs_[c]->dev), "prefix bulk sync dev");
+                ck(cudaStreamSynchronize(cs_[c]->stream), "prefix bulk sync");
+            }
+            for (int p = p0; p < n_pages_total; ++p) {
+                const uint64_t h = hashes[(size_t) p];
+                if (prefix_cache_->has_page(h)) continue;
+                const size_t rel = (size_t) (p - p0);
+                std::vector<uint8_t> buf(page_b);
+                uint8_t* dst = buf.data();
+                for (int c = 0; c < NCARD; ++c) {
+                    const CardDump& d = dumps[(size_t) c];
+                    for (size_t a = 0; a < n_a; ++a) {
+                        std::memcpy(dst, d.kq.data()  + (a * ns + rel) * kq_b,  kq_b);  dst += kq_b;
+                        std::memcpy(dst, d.kd.data()  + (a * ns + rel) * kd_b,  kd_b);  dst += kd_b;
+                        std::memcpy(dst, d.vq.data()  + (a * ns + rel) * kq_b,  kq_b);  dst += kq_b;
+                        std::memcpy(dst, d.vd.data()  + (a * ns + rel) * kd_b,  kd_b);  dst += kd_b;
+                        std::memcpy(dst, d.kiq.data() + (a * ns + rel) * kiq_b, kiq_b); dst += kiq_b;
+                        std::memcpy(dst, d.kid.data() + (a * ns + rel) * kid_b, kid_b); dst += kid_b;
+                        if (two_stage_idx_) {
+                            std::memcpy(dst, d.emin.data() + (a * ns + rel) * env_b, env_b); dst += env_b;
+                            std::memcpy(dst, d.emax.data() + (a * ns + rel) * env_b, env_b); dst += env_b;
+                        }
+                    }
+                    if (has_mtp) {
+                        std::memcpy(dst, d.mkq.data()  + rel * kq_b,  kq_b);  dst += kq_b;
+                        std::memcpy(dst, d.mkd.data()  + rel * kd_b,  kd_b);  dst += kd_b;
+                        std::memcpy(dst, d.mvq.data()  + rel * kq_b,  kq_b);  dst += kq_b;
+                        std::memcpy(dst, d.mvd.data()  + rel * kd_b,  kd_b);  dst += kd_b;
+                        std::memcpy(dst, d.mkiq.data() + rel * kiq_b, kiq_b); dst += kiq_b;
+                        std::memcpy(dst, d.mkid.data() + rel * kid_b, kid_b); dst += kid_b;
+                    }
+                }
+                prefix_cache_->put_page(h, std::move(buf));
+            }
+        }
+    }
+
+    if (save_ckpt && n_pages_total > 0) {
+        const uint64_t ch = hashes[(size_t) (n_pages_total - 1)];
+        if (!prefix_cache_->has_checkpoint(ch)) {
+            const size_t conv_cnt  = (size_t) arch.n_gdp_layers * 3 * GDP_C_CARD;
+            const size_t state_cnt = (size_t) arch.n_gdp_layers * GDP_H_CARD * GDP_D * GDP_V;
+            const size_t mtp_h_b   = has_mtp ? ((size_t) N * sizeof(float)) : 0;
+            const size_t card_b    = conv_cnt * sizeof(float) + state_cnt * sizeof(uint16_t) + mtp_h_b;
+            std::vector<uint8_t> sbuf((size_t) NCARD * card_b);
+            std::vector<float> tmp_f(state_cnt);
+            uint8_t* dst = sbuf.data();
+            for (int c = 0; c < NCARD; ++c) {
+                CardState& st = *cs_[c];
+                ck(cudaSetDevice(st.dev), "prefix ckpt setDevice");
+                if (conv_cnt > 0) {
+                    ck(cudaMemcpy(dst, st.gdp_conv_state_buf, conv_cnt * sizeof(float), cudaMemcpyDeviceToHost), "pc conv");
+                    dst += conv_cnt * sizeof(float);
+                }
+                if (state_cnt > 0) {
+                    ck(cudaMemcpy(tmp_f.data(), st.gdp_state_buf, state_cnt * sizeof(float), cudaMemcpyDeviceToHost), "pc state");
+                    uint16_t* bf = reinterpret_cast<uint16_t*>(dst);
+                    for (size_t i = 0; i < state_cnt; ++i) bf[i] = nc_f32_to_bf16(tmp_f[i]);
+                    dst += state_cnt * sizeof(uint16_t);
+                }
+                if (has_mtp) {
+                    ck(cudaMemcpy(dst, st.mtp_h_cur, mtp_h_b, cudaMemcpyDeviceToHost), "pc mtp_h");
+                    dst += mtp_h_b;
+                }
+            }
+            prefix_cache_->put_checkpoint(ch, n_pages_total * P, std::move(sbuf));
+        }
+    }
+}
+
+void NcEngine::restore_prefix_from_cache(const int* tokens, int matched_tokens,
+                                         const std::vector<const void*>& pages, const void* ckpt_ptr) {
+    constexpr int P = NcPrefixCache::PAGE_TOKS;
+    const auto* ckpt = static_cast<const NcPrefixCache::Checkpoint*>(ckpt_ptr);
+    const NcArch& arch = model_.arch();
+    const bool has_mtp = model_.has_mtp();
+
+    reset();
+    ensure_kv_mapped(matched_tokens);
+
+    const size_t kq_b   = (size_t) P * HD;
+    const size_t kd_b   = (size_t) P * (HD / 32) * sizeof(uint16_t);
+    const size_t kiq_b  = (size_t) P * IDX_DIM;
+    const size_t kid_b  = (size_t) P * (IDX_DIM / 32) * sizeof(uint16_t);
+    const size_t env_b  = two_stage_idx_ ? ((size_t) IDX_DIM * sizeof(uint16_t)) : 0;
+
+    const size_t ns = pages.size();
+    const size_t n_a = (size_t) arch.n_attn_layers;
+    struct CardStage {
+        std::vector<uint8_t> kq, kd, vq, vd, kiq, kid, emin, emax;
+        std::vector<uint8_t> mkq, mkd, mvq, mvd, mkiq, mkid;
+    };
+    std::vector<CardStage> stage((size_t) NCARD);
+    for (int c = 0; c < NCARD; ++c) {
+        CardStage& d = stage[(size_t) c];
+        d.kq.resize(n_a * ns * kq_b);   d.kd.resize(n_a * ns * kd_b);
+        d.vq.resize(n_a * ns * kq_b);   d.vd.resize(n_a * ns * kd_b);
+        d.kiq.resize(n_a * ns * kiq_b); d.kid.resize(n_a * ns * kid_b);
+        if (two_stage_idx_) { d.emin.resize(n_a * ns * env_b); d.emax.resize(n_a * ns * env_b); }
+        if (has_mtp) {
+            d.mkq.resize(ns * kq_b); d.mkd.resize(ns * kd_b);
+            d.mvq.resize(ns * kq_b); d.mvd.resize(ns * kd_b);
+            d.mkiq.resize(ns * kiq_b); d.mkid.resize(ns * kid_b);
+        }
+    }
+    for (size_t p = 0; p < ns; ++p) {
+        const auto* pg = static_cast<const NcPrefixCache::KvPage*>(pages[p]);
+        const uint8_t* src = pg->bytes.data();
+        for (int c = 0; c < NCARD; ++c) {
+            CardStage& d = stage[(size_t) c];
+            for (size_t a = 0; a < n_a; ++a) {
+                std::memcpy(d.kq.data()  + (a * ns + p) * kq_b,  src, kq_b);  src += kq_b;
+                std::memcpy(d.kd.data()  + (a * ns + p) * kd_b,  src, kd_b);  src += kd_b;
+                std::memcpy(d.vq.data()  + (a * ns + p) * kq_b,  src, kq_b);  src += kq_b;
+                std::memcpy(d.vd.data()  + (a * ns + p) * kd_b,  src, kd_b);  src += kd_b;
+                std::memcpy(d.kiq.data() + (a * ns + p) * kiq_b, src, kiq_b); src += kiq_b;
+                std::memcpy(d.kid.data() + (a * ns + p) * kid_b, src, kid_b); src += kid_b;
+                if (two_stage_idx_) {
+                    std::memcpy(d.emin.data() + (a * ns + p) * env_b, src, env_b); src += env_b;
+                    std::memcpy(d.emax.data() + (a * ns + p) * env_b, src, env_b); src += env_b;
+                }
+            }
+            if (has_mtp) {
+                std::memcpy(d.mkq.data()  + p * kq_b,  src, kq_b);  src += kq_b;
+                std::memcpy(d.mkd.data()  + p * kd_b,  src, kd_b);  src += kd_b;
+                std::memcpy(d.mvq.data()  + p * kq_b,  src, kq_b);  src += kq_b;
+                std::memcpy(d.mvd.data()  + p * kd_b,  src, kd_b);  src += kd_b;
+                std::memcpy(d.mkiq.data() + p * kiq_b, src, kiq_b); src += kiq_b;
+                std::memcpy(d.mkid.data() + p * kid_b, src, kid_b); src += kid_b;
+            }
+        }
+    }
+    for (int c = 0; c < NCARD; ++c) {
+        CardState& st = *cs_[c];
+        const CardStage& d = stage[(size_t) c];
+        ck(cudaSetDevice(st.dev), "prefix bulk restore setDevice");
+        for (size_t a = 0; a < n_a; ++a) {
+            ck(cudaMemcpyAsync(st.k_cache_q[a],     d.kq.data()  + a * ns * kq_b,  ns * kq_b,  cudaMemcpyHostToDevice, st.stream), "pr b_kq");
+            ck(cudaMemcpyAsync(st.k_cache_d[a],     d.kd.data()  + a * ns * kd_b,  ns * kd_b,  cudaMemcpyHostToDevice, st.stream), "pr b_kd");
+            ck(cudaMemcpyAsync(st.v_cache_q[a],     d.vq.data()  + a * ns * kq_b,  ns * kq_b,  cudaMemcpyHostToDevice, st.stream), "pr b_vq");
+            ck(cudaMemcpyAsync(st.v_cache_d[a],     d.vd.data()  + a * ns * kd_b,  ns * kd_b,  cudaMemcpyHostToDevice, st.stream), "pr b_vd");
+            ck(cudaMemcpyAsync(st.k_idx_cache_q[a], d.kiq.data() + a * ns * kiq_b, ns * kiq_b, cudaMemcpyHostToDevice, st.stream), "pr b_kiq");
+            ck(cudaMemcpyAsync(st.k_idx_cache_d[a], d.kid.data() + a * ns * kid_b, ns * kid_b, cudaMemcpyHostToDevice, st.stream), "pr b_kid");
+            if (two_stage_idx_) {
+                ck(cudaMemcpyAsync(st.idx_env_min[a], d.emin.data() + a * ns * env_b, ns * env_b, cudaMemcpyHostToDevice, st.stream), "pr b_emin");
+                ck(cudaMemcpyAsync(st.idx_env_max[a], d.emax.data() + a * ns * env_b, ns * env_b, cudaMemcpyHostToDevice, st.stream), "pr b_emax");
+            }
+        }
+        if (has_mtp) {
+            ck(cudaMemcpyAsync(st.mtp_k_q,     d.mkq.data(),  ns * kq_b,  cudaMemcpyHostToDevice, st.stream), "pr b_mkq");
+            ck(cudaMemcpyAsync(st.mtp_k_d,     d.mkd.data(),  ns * kd_b,  cudaMemcpyHostToDevice, st.stream), "pr b_mkd");
+            ck(cudaMemcpyAsync(st.mtp_v_q,     d.mvq.data(),  ns * kq_b,  cudaMemcpyHostToDevice, st.stream), "pr b_mvq");
+            ck(cudaMemcpyAsync(st.mtp_v_d,     d.mvd.data(),  ns * kd_b,  cudaMemcpyHostToDevice, st.stream), "pr b_mvd");
+            ck(cudaMemcpyAsync(st.mtp_k_idx_q, d.mkiq.data(), ns * kiq_b, cudaMemcpyHostToDevice, st.stream), "pr b_mkiq");
+            ck(cudaMemcpyAsync(st.mtp_k_idx_d, d.mkid.data(), ns * kid_b, cudaMemcpyHostToDevice, st.stream), "pr b_mkid");
+        }
+    }
+
+    const size_t conv_cnt  = (size_t) arch.n_gdp_layers * 3 * GDP_C_CARD;
+    const size_t state_cnt = (size_t) arch.n_gdp_layers * GDP_H_CARD * GDP_D * GDP_V;
+    const size_t mtp_h_b   = has_mtp ? ((size_t) N * sizeof(float)) : 0;
+    std::vector<float> tmp_f(state_cnt);
+    const uint8_t* src = ckpt->state_bytes.data();
+    for (int c = 0; c < NCARD; ++c) {
+        CardState& st = *cs_[c];
+        ck(cudaSetDevice(st.dev), "prefix ckpt restore setDevice");
+        if (conv_cnt > 0) {
+            ck(cudaMemcpyAsync(st.gdp_conv_state_buf, src, conv_cnt * sizeof(float), cudaMemcpyHostToDevice, st.stream), "pr conv");
+            src += conv_cnt * sizeof(float);
+        }
+        if (state_cnt > 0) {
+            const uint16_t* bf = reinterpret_cast<const uint16_t*>(src);
+            for (size_t i = 0; i < state_cnt; ++i) tmp_f[i] = nc_bf16_to_f32(bf[i]);
+            ck(cudaMemcpy(st.gdp_state_buf, tmp_f.data(), state_cnt * sizeof(float), cudaMemcpyHostToDevice), "pr state");
+            src += state_cnt * sizeof(uint16_t);
+        }
+        if (has_mtp) {
+            ck(cudaMemcpyAsync(st.mtp_h_cur, src, mtp_h_b, cudaMemcpyHostToDevice, st.stream), "pr mtp_h");
+            src += mtp_h_b;
+        }
+        ck(cudaStreamSynchronize(st.stream), "prefix restore sync");
+    }
+
+    pos_ = matched_tokens;
+    mtp_pos_ = has_mtp ? std::max(0, matched_tokens - 1) : 0;
+    dirty_state_ = false;
+    history_.assign(tokens, tokens + matched_tokens);
 }
 
 }  // namespace fnx::nc

@@ -9225,8 +9225,9 @@ def _ensure_shape_tokenizer(cfg: dict, tpath: Path) -> bool:
             pass
     if model_path is not None and model_path.is_file() and model_path.suffix.lower() == ".gguf":
         try:
+            import strata_tokenizer as _strata_tok
             extract_out = tpath.parent if tpath.name == "tokenizer" else tpath
-            tok_mod.extract(model_path, extract_out)
+            _strata_tok.extract(model_path, extract_out)
             if tpath.name != "tokenizer" and (extract_out / "tokenizer" / "vocab.json").is_file():
                 tpath.mkdir(parents=True, exist_ok=True)
                 for fn in ("vocab.json", "merges.txt", "token_type.json", "tokenizer.json", "chat_template.jinja"):

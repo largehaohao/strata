@@ -52,7 +52,7 @@ class NemoChonkDialectTests(unittest.TestCase):
         self.assertTrue(tags["enable_thinking_switch"])
 
         kw = nemochonk_dialect.template_kwargs({"enable_thinking": False})
-        self.assertEqual(kw["reasoning_effort"], "low")
+        self.assertIsNone(kw["reasoning_effort"])
         self.assertEqual(kw["bos_token"], "<s>")
         self.assertEqual(kw["eos_token"], "</s>")
 
@@ -74,8 +74,8 @@ class NemoChonkDialectTests(unittest.TestCase):
 
     def test_effort_kwargs_and_sampling_defaults(self):
         frontend.use_family("nemochonk")
-        self.assertEqual(frontend.effort_kwargs(False), {"reasoning_effort": "low"})
-        self.assertEqual(frontend.effort_kwargs("none"), {"reasoning_effort": "low"})
+        self.assertEqual(frontend.effort_kwargs(False), {"enable_thinking": False})
+        self.assertEqual(frontend.effort_kwargs("none"), {"enable_thinking": False})
         self.assertEqual(frontend.effort_kwargs("medium"), {"reasoning_effort": "high"})
         self.assertEqual(frontend.effort_kwargs("xhigh"), {"reasoning_effort": "max"})
 
@@ -118,20 +118,19 @@ class NemoChonkDialectTests(unittest.TestCase):
         self.assertEqual(calls[1].arguments, {"x": 42})
 
     def test_truncated_and_malformed_tool_calls_close_cleanly(self):
-        # 1. Truncated mid-JSON args at final=True must close XML tags cleanly
+        # 1. Truncated mid-JSON args at final=True emit raw text (never executes a half-written call)
         d = nemochonk_dialect.NemoChonkDialect()
         out = d.feed("[TOOL_CALLS]read_file[ARGS]{\"path\": \"unclosed", final=True)
-        self.assertIn("<tool_call>\n<function=read_file>\n<arguments>{\"path\": \"unclosed", out)
-        self.assertTrue(out.endswith("</arguments>\n</function>\n</tool_call>"))
+        self.assertEqual(out, "[TOOL_CALLS]read_file[ARGS]{\"path\": \"unclosed")
         self.assertEqual(d.state, "text")
 
-        # 2. Truncated mid-name at final=True emits well-formed closed tool_call XML
+        # 2. Truncated mid-name at final=True emits raw text (never runs an incomplete call)
         d2 = nemochonk_dialect.NemoChonkDialect()
         out2 = d2.feed("[TOOL_CALLS]ping", final=True)
-        self.assertEqual(out2, "<tool_call>\n<function=ping>\n<arguments>{}</arguments>\n</function>\n</tool_call>")
+        self.assertEqual(out2, "[TOOL_CALLS]ping")
         self.assertEqual(d2.state, "text")
 
-        # 3. Non-JSON args followed by a valid tool call keep raw args inside <arguments> without leaking
+        # 3. Non-JSON args followed by a valid tool call emit raw malformed text and still parse the valid call
         d3 = nemochonk_dialect.NemoChonkDialect()
         raw = "[TOOL_CALLS]bad[ARGS]not_json_value[TOOL_CALLS]calc[ARGS]{\"x\": 7}"
         parts = []
@@ -139,7 +138,7 @@ class NemoChonkDialectTests(unittest.TestCase):
             parts.append(d3.feed(raw[i:i + 4]))
         parts.append(d3.feed("", final=True))
         translated = "".join(parts)
-        self.assertIn("<function=bad>\n<arguments>not_json_value</arguments>\n</function>\n</tool_call>", translated)
+        self.assertIn("not_json_value", translated)
         self.assertIn("<function=calc>\n<arguments>{\"x\": 7}</arguments>\n</function>\n</tool_call>", translated)
 
 

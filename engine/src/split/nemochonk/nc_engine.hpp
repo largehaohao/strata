@@ -83,12 +83,21 @@ public:
 
     int pos() const { return pos_; }
     int max_ctx() const { return max_ctx_; }
+    bool elastic_kv() const { return elastic_kv_; }
+    bool cpu_experts() const { return cpu_experts_; }
+    uint64_t cpu_experts_done() const;
+    size_t kv_mapped_bytes() const;
+    void clear_prefix_cache();
+    size_t prefix_cache_used_bytes() const;
+    size_t prefix_cache_pages() const;
     const std::vector<int>& history() const { return history_; }
 
     // Native NemoChonk MTP (MistralLarge5MTP) speculative drafting & state sync
     bool has_mtp() const { return model_.has_mtp(); }
     int  mtp_pos() const { return mtp_pos_; }
-    void mtp_draft(int anchor_tok, int K, std::vector<int>& out_drafts, float* out_step0_hidden = nullptr);
+    void mtp_draft(int anchor_tok, int K, std::vector<int>& out_drafts, float* out_step0_hidden = nullptr,
+                   std::vector<float>* out_probs = nullptr,
+                   std::function<bool(int depth, int tok, float prob)> stop_cb = nullptr);
     void mtp_sync_after_verify(const int32_t* verify_toks, int n_matched_kv, bool used_mtp_step0);
     void mtp_sync_after_one(int tok);
     void rollback_and_mtp_sync(int n_keep, const int32_t* verify_toks, int n_matched_kv, bool used_mtp_step0);
@@ -182,11 +191,20 @@ private:
     int     mtp_actual_k_           = 0;
     bool    mtp_stop_early_         = false;
     bool    verify_prof_            = false;
+    bool    two_stage_idx_          = false;
+    bool    moe_pf_i8_              = false;
+    bool    elastic_kv_             = false;
+    bool    cpu_experts_            = false;
+    int     cpu_threads_per_card_   = 6;
+    bool    prefix_cache_on_        = false;
+    std::unique_ptr<class NcPrefixCache> prefix_cache_;
     static constexpr int PROF_BUCKETS = 19;
     double  prof_ms_[PROF_BUCKETS]{};
     int     prof_verify_calls_      = 0;
     int     prof_mtp_calls_         = 0;
     std::vector<int32_t> mtp_out_toks_;
+    std::vector<float>   mtp_out_probs_;
+    std::function<bool(int, int, float)> mtp_stop_cb_;
     float*  mtp_step0_hidden_out_   = nullptr;
     std::mutex worker_err_mu_;
     std::exception_ptr worker_err_;
@@ -219,6 +237,10 @@ private:
     void allreduce_card(int c, float* d_buf, int count, int& call_id);
     void allreduce_hc_write_card(int c, const HcMix9& mix, const HcVec3& hw, int B, int upd_stride, int& call_id);
     void dump_and_reset_prof(const char* tag);
+    void ensure_kv_mapped(int min_tokens);
+    void save_prefix_pages_and_ckpt(const int* tokens, int p_start_tok, int p_end_tok, bool save_pages, bool save_ckpt);
+    void restore_prefix_from_cache(const int* tokens, int matched_tokens,
+                                   const std::vector<const void*>& pages, const void* ckpt);
 };
 
 }  // namespace fnx::nc

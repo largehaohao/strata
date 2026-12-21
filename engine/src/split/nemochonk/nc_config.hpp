@@ -19,8 +19,10 @@ namespace fnx::nc {
 constexpr int NCARD = FNX_NCARD;
 static_assert(NCARD == 2 || NCARD == 4, "strata-split-nemochonk supports 2 or 4 cards");
 constexpr int PREFILL_MAX_B = 2048;
+constexpr int GDP_CONV_BT   = 256;
 constexpr int MAX_VERIFY_B    = 8;
 constexpr int IDX_SUB_B       = 64;
+constexpr int IDX_ENV_PAGE    = 64;
 constexpr int MQA_SPLIT_K_V   = 32;
 constexpr int IDX_VERIFY_HIST_BINS = 1024;
 constexpr uint64_t P2P_AR_TAG_STRIDE = 1024ULL;

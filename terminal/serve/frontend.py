@@ -69,17 +69,19 @@ class ChatTemplate:
         self._is_qwen4 = _qwen4_dialect.is_qwen4_template(self.source)           # Qwen4-35B-A3B (serve/qwen4_dialect.py): `Reasoning effort is set to X.`, levels off / low / high / xhigh
         from serve import nemochonk_dialect as _nemochonk_dialect
         self._is_nemochonk = _nemochonk_dialect.is_nemochonk_template(self.source)
-        self.template = env.from_string(self.source)
+        self._nemochonk_pinned = _nemochonk_dialect.pinned_template(self.source)
+        self.template = env.from_string(self._nemochonk_pinned or self.source)
         self.caps = self._detect_caps()
 
     def render(self, messages: list[dict], tools: list[dict] | None = None, add_generation_prompt: bool = True,
                **kwargs) -> str:
         # Do not use completed empty assistant turns as examples for the next reply. Keep the final message.
         # (#843.  STRATA_KEEP_EMPTY_TURNS=1 renders them as before.)
-        messages = [m for i, m in enumerate(messages)
-                    if i == len(messages) - 1 or os.environ.get("STRATA_KEEP_EMPTY_TURNS") == "1" or not (isinstance(m, dict) and m.get("role") == "assistant"
-                                                      and not _text_of(m.get("content")).strip()
-                                                      and not _has_image(m.get("content")) and not m.get("tool_calls"))]
+        if self._nemochonk_pinned is None:
+            messages = [m for i, m in enumerate(messages)
+                        if i == len(messages) - 1 or os.environ.get("STRATA_KEEP_EMPTY_TURNS") == "1" or not (isinstance(m, dict) and m.get("role") == "assistant"
+                                                          and not _text_of(m.get("content")).strip()
+                                                          and not _has_image(m.get("content")) and not m.get("tool_calls"))]
         if self._is_hy4 and kwargs:
             from serve import hy4_dialect
             kwargs = hy4_dialect.template_kwargs(kwargs)
@@ -92,7 +94,15 @@ class ChatTemplate:
             kwargs = qwen4_dialect.template_kwargs(kwargs)
         elif self._is_nemochonk:
             from serve import nemochonk_dialect
+            if self._nemochonk_pinned is not None:
+                messages = nemochonk_dialect.prepare_messages(messages)
+                tools = nemochonk_dialect.canonical_tools(tools)
             kwargs = nemochonk_dialect.template_kwargs(kwargs)
+            text = self.template.render(messages=messages, tools=tools, add_generation_prompt=add_generation_prompt,
+                                        **kwargs)
+            if self._nemochonk_pinned is not None:
+                text = nemochonk_dialect.finish_prompt(text, messages, kwargs, add_generation_prompt=add_generation_prompt)
+            return text
         return self.template.render(messages=messages, tools=tools, add_generation_prompt=add_generation_prompt,
                                     **kwargs)
 
@@ -3186,6 +3196,9 @@ class NemoChonkOutputParser(JsonOutputParser):
     def finish(self, reason: str | None = None) -> list[Event]:
         out = self._dispatch(self._dialect.feed_channels("", final=True))
         return out + super().finish(reason)
+
+
+NemochonkOutputParser = NemoChonkOutputParser
 
 
 def parser_for_template(source: str | None):
