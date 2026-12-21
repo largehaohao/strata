@@ -129,6 +129,34 @@ void GlModel::parse_target_arch(const fnx::Gguf& g) {
         arch_.head_dim = (int) g.i("muse-glimmer.attention.key_length");
     if (g.has("muse-glimmer.attention.sliding_window"))
         arch_.sliding_window = (int) g.i("muse-glimmer.attention.sliding_window");
+    if (g.has("muse-glimmer.attention.sliding_window_pattern")) {
+        // Scalar period P (default 4): l % P < P - 1 is SWA, else full attention (NoPE).
+        try {
+            const int period = (int) g.i("muse-glimmer.attention.sliding_window_pattern");
+            if (period > 0) {
+                arch_.n_sw_layers = 0;
+                arch_.n_full_layers = 0;
+                for (int l = 0; l < NL; ++l) {
+                    const uint8_t sw = (l % period < period - 1) ? 1 : 0;
+                    arch_.sw_pattern[l] = sw;
+                    if (sw) ++arch_.n_sw_layers; else ++arch_.n_full_layers;
+                }
+            }
+        } catch (...) {
+            try {
+                auto pat = g.ia("muse-glimmer.attention.sliding_window_pattern");
+                if ((int) pat.size() == NL) {
+                    arch_.n_sw_layers = 0;
+                    arch_.n_full_layers = 0;
+                    for (int l = 0; l < NL; ++l) {
+                        const uint8_t sw = (pat[l] != 0) ? 1 : 0;
+                        arch_.sw_pattern[l] = sw;
+                        if (sw) ++arch_.n_sw_layers; else ++arch_.n_full_layers;
+                    }
+                }
+            } catch (...) {}
+        }
+    }
     if (g.has("muse-glimmer.attention.layer_norm_rms_epsilon"))
         arch_.rms_eps = (float) g.num("muse-glimmer.attention.layer_norm_rms_epsilon");
     if (g.has("muse-glimmer.rope.freq_base"))
@@ -144,8 +172,8 @@ void GlModel::parse_target_arch(const fnx::Gguf& g) {
     if (g.has("tokenizer.ggml.eot_token_id"))
         arch_.eot_id = (int) g.i("tokenizer.ggml.eot_token_id");
 
-    // Check vocab_size from output.weight
-    const auto& t_out = g.t("output.weight");
+    // Check vocab_size from output.weight (or tied token_embd.weight)
+    const auto& t_out = g.find("output.weight") ? g.t("output.weight") : g.t("token_embd.weight");
     arch_.vocab_size = (int) t_out.nrows();
 
     if (arch_.n_layers != NL || arch_.n_embd != N || arch_.n_ff != FF ||
@@ -235,19 +263,36 @@ void GlModel::load_card(int c, const fnx::Gguf& g, const fnx::Gguf* df_g) {
         const size_t off = plan.reserve(v.size() * sizeof(float));
         vjobs.push_back(VecJob{&ptr, off, std::move(v)});
     };
+    auto validate_mat = [](const fnx::Tensor& t) {
+        if (!is_supported_mat_type(t.type)) {
+            throw std::runtime_error("gl_model: unsupported matrix ggml_type=" + std::to_string(t.type) + " for " + t.name);
+        }
+    };
     auto add_mat_full = [&](GlMatrix& dst, const fnx::Tensor& t, int n_in, int n_out) {
+        validate_mat(t);
+        if ((int) t.ne[0] != n_in || (int) t.nrows() != n_out) {
+            throw std::runtime_error("gl_model: bad full matrix shape for " + t.name);
+        }
         const size_t bytes = (size_t) n_out * row_bytes_for(t.type, n_in);
         const size_t off = plan.reserve(bytes);
         dst.ggml_type = t.type; dst.n_in = n_in; dst.n_out = n_out; dst.bytes = bytes;
         mjobs.push_back(MatJob{&dst, off, &t, 0, 0, n_out, n_in, n_out});
     };
     auto add_mat_rows = [&](GlMatrix& dst, const fnx::Tensor& t, int row0, int n_rows, int n_in) {
+        validate_mat(t);
+        if ((int) t.ne[0] != n_in || row0 + n_rows > (int) t.nrows()) {
+            throw std::runtime_error("gl_model: bad row-sharded shape for " + t.name);
+        }
         const size_t bytes = (size_t) n_rows * row_bytes_for(t.type, n_in);
         const size_t off = plan.reserve(bytes);
         dst.ggml_type = t.type; dst.n_in = n_in; dst.n_out = n_rows; dst.bytes = bytes;
         mjobs.push_back(MatJob{&dst, off, &t, 1, row0, n_rows, n_in, n_rows});
     };
     auto add_mat_cols = [&](GlMatrix& dst, const fnx::Tensor& t, int col0, int n_cols, int n_out) {
+        validate_mat(t);
+        if ((int) t.nrows() != n_out || col0 + n_cols > (int) t.ne[0]) {
+            throw std::runtime_error("gl_model: bad col-sharded shape for " + t.name);
+        }
         const size_t bytes = (size_t) n_out * row_bytes_for(t.type, n_cols);
         const size_t off = plan.reserve(bytes);
         dst.ggml_type = t.type; dst.n_in = n_cols; dst.n_out = n_out; dst.bytes = bytes;
@@ -281,7 +326,8 @@ void GlModel::load_card(int c, const fnx::Gguf& g, const fnx::Gguf* df_g) {
     }
 
     add_vec(cw.output_norm, g.t("output_norm.weight"), N);
-    add_mat_rows(cw.output_weight, g.t("output.weight"), c * VOCAB_CARD, VOCAB_CARD, N);
+    const auto& t_out_w = g.find("output.weight") ? g.t("output.weight") : g.t("token_embd.weight");
+    add_mat_rows(cw.output_weight, t_out_w, c * VOCAB_CARD, VOCAB_CARD, N);
 
     // Optional DFlash-2 drafter weights
     size_t sel_pred_off = 0, sel_succ_off = 0;
@@ -385,6 +431,9 @@ GlModel::GlModel(const std::string& gguf_path, const int devs[NCARD],
     // Copy token_embd.weight to host RAM (~755 MiB for Q4_K) for fast CPU lookup
     const auto& t_emb = g.t("token_embd.weight");
     tok_embd_type_      = t_emb.type;
+    if (!is_supported_dequant_type(tok_embd_type_)) {
+        throw std::runtime_error("gl_model: unsupported token_embd.weight ggml_type=" + std::to_string(tok_embd_type_));
+    }
     tok_embd_row_bytes_ = t_emb.row_bytes();
     tok_embd_raw_.resize(t_emb.nbytes);
     std::memcpy(tok_embd_raw_.data(), t_emb.data, t_emb.nbytes);
@@ -412,7 +461,16 @@ GlModel::GlModel(const std::string& gguf_path, const int devs[NCARD],
         });
     }
     for (auto& th : threads) th.join();
-    if (eptr) std::rethrow_exception(eptr);
+    if (eptr) {
+        for (int c = 0; c < NCARD; ++c) {
+            if (cards_[c].vram_pool) {
+                cudaSetDevice(cards_[c].dev);
+                cudaFree(cards_[c].vram_pool);
+                cards_[c].vram_pool = nullptr;
+            }
+        }
+        std::rethrow_exception(eptr);
+    }
 }
 
 GlModel::~GlModel() {
@@ -430,7 +488,10 @@ void GlModel::lookup_embeddings(const int* token_ids, int B, float* dst) const {
         int id = token_ids[b];
         if (id < 0 || id >= arch_.vocab_size) id = 0;
         const uint8_t* row = tok_embd_raw_.data() + (size_t) id * tok_embd_row_bytes_;
-        dequant_row_generic(tok_embd_type_, row, dst + (size_t) b * N, N);
+        float* out = dst + (size_t) b * N;
+        dequant_row_generic(tok_embd_type_, row, out, N);
+        // Muse-Glimmer applies weightless RMSNorm directly to input token embeddings.
+        apply_rms_norm_unit(out, N, arch_.rms_eps);
     }
 }
 

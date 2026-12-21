@@ -1,5 +1,7 @@
 // strata-split-glimmer: Dual-GPU tensor-parallel Muse-Glimmer-1.5-30B (+ DFlash-2) --serve driver.
-// Compatible with Strata terminal/serve/server.py wire protocol (INFO / READY / GEN / PP / RESUME / TOK / DONE / VRAM / RESET / STOP / PING / QUIT).
+// Compatible with Strata terminal/serve/server.py wire protocol (INFO / READY / GEN / PP / RESUME / T / DONE / VRAM / RESET / STOP / PING / QUIT).
+// Incorporates Meta muse-inference ROCm controls: --kv fp16|q8 (hybrid Q8 on full-attention layers only),
+// --dflash-n-draft <1..15>, and --dflash-stats telemetry.
 #include <cuda_runtime.h>
 
 #include <algorithm>
@@ -35,9 +37,12 @@ void say(const std::string& line) {
 struct CliArgs {
     std::string gguf;
     std::string dflash_gguf;
-    int  max_ctx    = 131072;
-    bool serve      = false;
-    bool no_dflash  = false;
+    int  max_ctx        = 131072;
+    int  dflash_n_draft = fnx::gl::DF_DRAFT_K; // 1..15 (default 15)
+    bool serve          = false;
+    bool no_dflash      = false;
+    bool dflash_stats   = false;
+    fnx::gl::KvMode kv_mode = fnx::gl::KvMode::Fp16;
     std::vector<int> eos_ids;
 };
 
@@ -68,8 +73,25 @@ CliArgs parse_cli(int argc, char** argv) {
             a.dflash_gguf = need(k.c_str());
         } else if (k == "--no-dflash") {
             a.no_dflash = true;
+        } else if (k == "--dflash-n-draft") {
+            a.dflash_n_draft = std::stoi(need("--dflash-n-draft"));
+            if (a.dflash_n_draft < 1 || a.dflash_n_draft > fnx::gl::DF_DRAFT_K) {
+                throw std::runtime_error("--dflash-n-draft must be in [1, 15]");
+            }
+        } else if (k == "--dflash-stats") {
+            a.dflash_stats = true;
+        } else if (k == "--kv" || k == "--kv-cache") {
+            const std::string v = need(k.c_str());
+            if (v == "fp16" || v == "f16") {
+                a.kv_mode = fnx::gl::KvMode::Fp16;
+            } else if (v == "q8" || v == "q8_0" || v == "hybrid-q8") {
+                a.kv_mode = fnx::gl::KvMode::Q8Full;
+            } else {
+                throw std::runtime_error("--kv must be 'fp16' or 'q8' (got '" + v + "')");
+            }
         } else if (k == "--max-context" || k == "--ctx" || k == "-c") {
             a.max_ctx = std::stoi(need(k.c_str()));
+            if (a.max_ctx < 256) throw std::runtime_error("--max-context must be >= 256");
         } else if (k == "--eos-ids") {
             parse_eos_list(need("--eos-ids"), a.eos_ids);
         } else if (k == "--batch" || k == "--lookup" || k == "--draft-vocab" ||
@@ -79,8 +101,9 @@ CliArgs parse_cli(int argc, char** argv) {
         } else if (k == "--help" || k == "-h") {
             std::printf(
                 "strata-split-glimmer-%d (Muse-Glimmer-1.5-30B TP%d + DFlash-2)\n"
-                "Usage: strata-split-glimmer-%d --serve --native <model.gguf> [--dflash <dflash.gguf>] "
-                "[--max-context 131072] [--eos-ids 200001,200008]\n",
+                "Usage: strata-split-glimmer-%d --serve --native <model.gguf> [--dflash <dflash.gguf>]\n"
+                "       [--max-context 131072] [--kv fp16|q8] [--dflash-n-draft 1..15] [--dflash-stats]\n"
+                "       [--eos-ids 200001,200008]\n",
                 fnx::gl::NCARD, fnx::gl::NCARD, fnx::gl::NCARD);
             std::exit(0);
         } else if (!k.empty() && k[0] != '-' && a.gguf.empty()) {
@@ -95,8 +118,11 @@ CliArgs parse_cli(int argc, char** argv) {
 }
 
 struct GenReq {
-    int max_new = 0;
-    bool prefill_only = false;
+    int  max_new       = 0;
+    bool prefill_only  = false;
+    bool ignore_eos    = false;
+    bool cache_prompt  = true;
+    int  dflash_n_draft = 0; // 0 = use CLI default
     fnx::gl::SampleParams sp;
     std::vector<int> ids;
 };
@@ -140,6 +166,13 @@ GenReq parse_gen(const std::string& line) {
             else if (k == "penalty_last_n" || k == "repeat_last_n" || k == "rep_last_n") r.sp.repeat_last_n = std::stoi(v);
             else if (k == "seed") r.sp.seed = std::stoull(v);
             else if (k == "prefill") r.prefill_only = (v != "0" && v != "false");
+            else if (k == "ignore_eos") r.ignore_eos = (v != "0" && v != "false");
+            else if (k == "cache_prompt") r.cache_prompt = (v != "0" && v != "false");
+            else if (k == "dflash_n_draft" || k == "spec_k") {
+                const int d = std::stoi(v);
+                if (d >= 1 && d <= fnx::gl::DF_DRAFT_K) r.dflash_n_draft = d;
+            }
+            // Unknown server.py calibration/hint keys (e.g. pipe=, pcie_frac=, spec_min_p=, pin=, ckpt=) are ignored safely.
         } else {
             parse_id_token(tok, r.ids);
         }
@@ -166,6 +199,13 @@ std::string format_done(int generated, int prompt_tokens, double prompt_ms, doub
     return std::string(buf);
 }
 
+std::string format_pp(int done, int total, double elapsed_ms, int read_tokens) {
+    char buf[128];
+    const double tok_s = (elapsed_ms > 0.0 && read_tokens > 0) ? (1000.0 * read_tokens / elapsed_ms) : 0.0;
+    std::snprintf(buf, sizeof(buf), "PP %d %d %.1f %.1f", done, total, elapsed_ms, tok_s);
+    return std::string(buf);
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -184,7 +224,7 @@ int main(int argc, char** argv) {
         for (int c = 0; c < fnx::gl::NCARD; ++c) devs[c] = c;
 
         fnx::gl::GlModel model(args.gguf, devs, args.dflash_gguf);
-        fnx::gl::GlEngine engine(model, args.max_ctx);
+        fnx::gl::GlEngine engine(model, args.max_ctx, args.kv_mode);
 
         std::vector<int> eos = args.eos_ids;
         if (eos.empty()) {
@@ -198,8 +238,11 @@ int main(int argc, char** argv) {
             return false;
         };
 
+        const char* kv_str = (args.kv_mode == fnx::gl::KvMode::Q8Full) ? "q8" : "fp16";
         say("INFO engine=sfnx version=0.2 spec=" + std::to_string(engine.has_dflash() ? 1 : 0) +
             " dflash=" + std::to_string(engine.has_dflash() ? 1 : 0) +
+            " dflash_n_draft=" + std::to_string(args.dflash_n_draft) +
+            " kv=" + std::string(kv_str) +
             " arch=muse-glimmer cards=" + std::to_string(fnx::gl::NCARD) +
             " max_context=" + std::to_string(args.max_ctx) +
             " vocab=" + std::to_string(model.vocab_size()) +
@@ -244,6 +287,7 @@ int main(int argc, char** argv) {
                 if (min_free_mib == UINT64_MAX) min_free_mib = 0;
                 say("VRAM vram_free_mib=" + std::to_string(min_free_mib) +
                     " cards=" + cards.str() +
+                    " kv=" + std::string(kv_str) +
                     " dflash=" + std::to_string(engine.has_dflash() ? 1 : 0));
             } else if (line.rfind("BGEN ", 0) == 0 || line.rfind("BGENI ", 0) == 0) {
                 say("ERR BGEN: strata-split-glimmer runs without --batch");
@@ -267,13 +311,20 @@ int main(int argc, char** argv) {
                                 " exceeds max_context=" + std::to_string(engine.max_ctx()));
                             return;
                         }
+                        if (!req.cache_prompt) {
+                            engine.reset();
+                        }
 
                         const auto t0 = std::chrono::steady_clock::now();
                         int processed = 0;
+                        int reused_hint = 0;
                         const int reused = engine.eval_prompt(
                             req.ids, cancel,
-                            [](int done, int total) {
-                                say("PP " + std::to_string(done) + " " + std::to_string(total));
+                            [&](int done, int total) {
+                                const double ms = std::chrono::duration<double, std::milli>(
+                                    std::chrono::steady_clock::now() - t0).count();
+                                if (reused_hint == 0 && done < total && ms < 0.5) reused_hint = done;
+                                say(format_pp(done, total, ms, std::max(0, done - reused_hint)));
                             },
                             &processed);
                         if (reused > 0) say("RESUME " + std::to_string(reused));
@@ -296,12 +347,13 @@ int main(int argc, char** argv) {
                         int generated       = 0;
                         int drafts_accepted = 0;
                         int drafts_offered  = 0;
+                        int spec_steps      = 0;
                         std::string finish  = "length";
 
                         int next_tok = engine.sample(req.sp, engine.history(), rng);
-                        say("TOK " + std::to_string(next_tok));
+                        say("T " + std::to_string(next_tok));
                         ++generated;
-                        if (is_eos(next_tok)) {
+                        if (!req.ignore_eos && is_eos(next_tok)) {
                             finish = "stop";
                         }
 
@@ -309,6 +361,7 @@ int main(int argc, char** argv) {
                                                   req.sp.repeat_penalty == 1.0f &&
                                                   req.sp.presence_penalty == 0.0f &&
                                                   req.sp.frequency_penalty == 0.0f);
+                        const int active_n_draft = (req.dflash_n_draft > 0) ? req.dflash_n_draft : args.dflash_n_draft;
 
                         while (finish == "length" && generated < req.max_new &&
                                !cancel.load(std::memory_order_acquire)) {
@@ -320,15 +373,21 @@ int main(int argc, char** argv) {
                             const int remain_ctx = engine.max_ctx() - engine.pos();
                             const int remain_gen = req.max_new - generated;
 
-                            if (engine.has_dflash() && remain_ctx >= fnx::gl::DF_BLOCK_SIZE && remain_gen >= 2) {
+                            if (engine.has_dflash() && remain_ctx >= 2 && remain_gen >= 2) {
                                 std::vector<int32_t> block = engine.draft_propose(next_tok);
-                                const int B = std::min((int) block.size(), std::min(remain_ctx, remain_gen + 1));
+                                const int max_b = std::min((int) block.size(), active_n_draft + 1);
+                                const int B = std::min(max_b, std::min(remain_ctx, remain_gen + 1));
                                 engine.verify_batch(block.data(), B, !pure_greedy);
+                                ++spec_steps;
 
                                 int n_acc = 0;
                                 int bonus_tok = -1;
                                 std::vector<int> step_hist = engine.history();
                                 for (int r = 0; r < B; ++r) {
+                                    if (cancel.load(std::memory_order_acquire)) {
+                                        finish = "cancel";
+                                        break;
+                                    }
                                     step_hist.push_back(block[r]);
                                     const int draft_next = (r + 1 < B) ? block[r + 1] : -1;
                                     bool acc = false;
@@ -336,11 +395,11 @@ int main(int argc, char** argv) {
                                         r, draft_next, req.sp, step_hist, rng, acc);
                                     if (r + 1 < B) ++drafts_offered;
 
-                                    say("TOK " + std::to_string(target_tok));
+                                    say("T " + std::to_string(target_tok));
                                     ++generated;
                                     bonus_tok = target_tok;
 
-                                    if (is_eos(target_tok)) {
+                                    if (!req.ignore_eos && is_eos(target_tok)) {
                                         if (acc) { ++n_acc; ++drafts_accepted; }
                                         finish = "stop";
                                         break;
@@ -358,15 +417,16 @@ int main(int argc, char** argv) {
                                     }
                                 }
 
+                                // Commit all verified positions cleanly (even on cancel/EOS) so KV stays synced with history_
                                 const int n_commit = std::min(n_acc + 1, B);
                                 engine.commit_verify(block.data(), n_commit);
                                 next_tok = bonus_tok;
                             } else {
                                 engine.forward_one(next_tok, true);
                                 next_tok = engine.sample(req.sp, engine.history(), rng);
-                                say("TOK " + std::to_string(next_tok));
+                                say("T " + std::to_string(next_tok));
                                 ++generated;
-                                if (is_eos(next_tok)) finish = "stop";
+                                if (!req.ignore_eos && is_eos(next_tok)) finish = "stop";
                             }
                         }
 
@@ -375,6 +435,17 @@ int main(int argc, char** argv) {
                         }
                         const auto td1 = std::chrono::steady_clock::now();
                         const double decode_ms = std::chrono::duration<double, std::milli>(td1 - td0).count();
+                        if (args.dflash_stats && spec_steps > 0) {
+                            const double acc_pct = (drafts_offered > 0)
+                                ? (100.0 * drafts_accepted / drafts_offered) : 0.0;
+                            const double avg_tps = (double) (generated - 1) / (double) spec_steps;
+                            const double tok_s   = (decode_ms > 0.0) ? (1000.0 * generated / decode_ms) : 0.0;
+                            std::fprintf(stderr,
+                                         "[dflash] steps=%d accepted=%d/%d (%.1f%%) avg_tok/step=%.2f "
+                                         "gen=%d decode_ms=%.1f tok/s=%.1f n_draft=%d\n",
+                                         spec_steps, drafts_accepted, drafts_offered, acc_pct, avg_tps,
+                                         generated, decode_ms, tok_s, active_n_draft);
+                        }
                         say(format_done(generated, processed, prompt_ms, decode_ms, finish, reused,
                                         drafts_accepted, drafts_offered));
                     } catch (const std::exception& e) {

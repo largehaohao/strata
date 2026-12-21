@@ -1,6 +1,7 @@
 // Host CPU unit tests for strata-split-glimmer (Muse-Glimmer-1.5-30B + DFlash-2).
-// Verifies TP sharding geometry, FP16/BF16 helpers, Q4_K/Q6_K/Q8_0 CPU dequantization,
-// DFlash-2 dynamic conv reference math, and default SWA/NoPE layer topology.
+// Verifies TP sharding geometry, FP16/BF16 helpers, all CPU dequantizers
+// (Q4_K/Q5_K/Q6_K/Q8_0/Q4_0/Q5_0/Q5_1/IQ4_NL/IQ4_XS), weightless RMSNorm,
+// SWA/DFlash-2 ring capacities, DFlash-2 dynamic conv reference math, and SWA/NoPE topology.
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -41,6 +42,7 @@ void test_tp_geometry() {
     CHECK(Q_DIM_CARD == 2048 && (Q_DIM_CARD % 256) == 0);
     CHECK(KV_DIM_CARD == 128);
     CHECK(VOCAB == 202048 && VOCAB_CARD == 101024);
+    CHECK_NEAR(POST_NORM_EPS, 1e-8f, 1e-12f);
 
     // DFlash-2 geometry
     CHECK(DF_NL == 5 && DF_N == 6656 && DF_FF_CARD == 9984);
@@ -57,6 +59,31 @@ void test_tp_geometry() {
     CHECK(arch.sw_pattern[0] == 1 && arch.sw_pattern[1] == 1 && arch.sw_pattern[2] == 1);
     CHECK(arch.sw_pattern[3] == 0);
     CHECK(arch.sw_pattern[51] == 0);
+
+    // Ring capacities: must hold sw_win + PREFILL_MAX_B without clobbering active prefill chunk
+    CHECK(swa_ring_cap(131072, SW_WIN) == 2048 + PREFILL_MAX_B);
+    CHECK(swa_ring_cap(512, SW_WIN) == 512);
+    CHECK(df_ring_cap(131072, DF_SW_WIN) == 2048 + PREFILL_MAX_B);
+    CHECK(swa_ring_cap(131072, SW_WIN) - SW_WIN >= PREFILL_MAX_B);
+
+    // Supported matrix & dequant types
+    CHECK(is_supported_mat_type(0));   // F32
+    CHECK(is_supported_mat_type(1));   // F16
+    CHECK(is_supported_mat_type(2));   // Q4_0
+    CHECK(is_supported_mat_type(6));   // Q5_0
+    CHECK(is_supported_mat_type(7));   // Q5_1
+    CHECK(is_supported_mat_type(8));   // Q8_0
+    CHECK(is_supported_mat_type(12));  // Q4_K
+    CHECK(is_supported_mat_type(13));  // Q5_K
+    CHECK(is_supported_mat_type(14));  // Q6_K
+    CHECK(is_supported_mat_type(16));  // IQ2_XXS
+    CHECK(is_supported_mat_type(18));  // IQ3_XXS
+    CHECK(is_supported_mat_type(20));  // IQ4_NL
+    CHECK(is_supported_mat_type(21));  // IQ3_S
+    CHECK(is_supported_mat_type(22));  // IQ2_S
+    CHECK(is_supported_mat_type(23));  // IQ4_XS
+    CHECK(is_supported_mat_type(30));  // BF16
+    CHECK(!is_supported_mat_type(999));
 }
 
 void test_fp16_bf16() {
@@ -71,28 +98,133 @@ void test_fp16_bf16() {
     CHECK_NEAR(bf16_to_f32(0xC000u), -2.0f, 1e-6f);
 }
 
-void test_dequant_q4_k_q8_0() {
+void test_weightless_rmsnorm() {
     using namespace fnx::gl;
-    // Synthetic Q4_K block: d=1.0, dmin=0.0, all scales=1, all nibbles=3 -> all 256 outputs == 3.0f
-    uint8_t blk_q4k[144] = {};
-    const uint16_t one_h = f32_to_fp16(1.0f);
-    std::memcpy(blk_q4k, &one_h, 2);
-    // scales[0..3] = 1 (s0..s3), scales[4..7] = 0 (m0..m3), scales[8..11] = 1 (s4..s7 low 4 bits)
-    for (int i = 0; i < 4; ++i) blk_q4k[4 + i] = 1;
-    for (int i = 0; i < 4; ++i) blk_q4k[4 + 8 + i] = 1;
-    std::memset(blk_q4k + 16, 0x33, 128);
-    float out[256] = {};
-    dequant_row_q4_k(blk_q4k, out, 256);
-    for (int i = 0; i < 256; ++i) CHECK_NEAR(out[i], 3.0f, 1e-4f);
+    // Muse-Glimmer embedding RMSNorm: x *= 1 / sqrt(mean(x^2) + eps)
+    float x[4] = {3.0f, 4.0f, 0.0f, 0.0f};
+    // mean(x^2) = (9 + 16) / 4 = 6.25 -> rms = 2.5
+    apply_rms_norm_unit(x, 4, 0.0f);
+    CHECK_NEAR(x[0], 3.0f / 2.5f, 1e-5f);
+    CHECK_NEAR(x[1], 4.0f / 2.5f, 1e-5f);
+    CHECK_NEAR(x[2], 0.0f, 1e-6f);
+    CHECK_NEAR(x[3], 0.0f, 1e-6f);
 
-    // Synthetic Q8_0 block: d=0.5, qs[i] = i - 16
-    uint8_t blk_q8[34] = {};
-    const uint16_t half_h = f32_to_fp16(0.5f);
-    std::memcpy(blk_q8, &half_h, 2);
-    for (int i = 0; i < 32; ++i) blk_q8[2 + i] = (uint8_t) static_cast<int8_t>(i - 16);
-    float out8[32] = {};
-    dequant_row_q8_0(blk_q8, out8, 32);
-    for (int i = 0; i < 32; ++i) CHECK_NEAR(out8[i], 0.5f * (i - 16), 1e-4f);
+    // Zero vector must stay finite with eps > 0
+    float z[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    apply_rms_norm_unit(z, 4, 1e-5f);
+    for (int i = 0; i < 4; ++i) CHECK(std::isfinite(z[i]) && z[i] == 0.0f);
+}
+
+void test_dequant_all_types() {
+    using namespace fnx::gl;
+    // 1. Synthetic Q4_K block: d=1.0, dmin=0.0, all scales=1, all nibbles=3 -> all 256 outputs == 3.0f
+    {
+        uint8_t blk[144] = {};
+        const uint16_t one_h = f32_to_fp16(1.0f);
+        std::memcpy(blk, &one_h, 2);
+        for (int i = 0; i < 4; ++i) blk[4 + i] = 1;
+        for (int i = 0; i < 4; ++i) blk[4 + 8 + i] = 1;
+        std::memset(blk + 16, 0x33, 128);
+        float out[256] = {};
+        dequant_row_q4_k(blk, out, 256);
+        for (int i = 0; i < 256; ++i) CHECK_NEAR(out[i], 3.0f, 1e-4f);
+    }
+
+    // 2. Synthetic Q5_K block: d=1.0, dmin=0.0, scales=1, low nibbles=3, qh=0xFF (+16) -> 19.0f
+    {
+        uint8_t blk[176] = {};
+        const uint16_t one_h = f32_to_fp16(1.0f);
+        std::memcpy(blk, &one_h, 2);
+        for (int i = 0; i < 4; ++i) blk[4 + i] = 1;
+        for (int i = 0; i < 4; ++i) blk[4 + 8 + i] = 1;
+        std::memset(blk + 16, 0xFF, 32);  // qh all 1s -> +16
+        std::memset(blk + 48, 0x33, 128); // qs all 3s
+        float out[256] = {};
+        dequant_row_q5_k(blk, out, 256);
+        for (int i = 0; i < 256; ++i) CHECK_NEAR(out[i], 19.0f, 1e-4f);
+    }
+
+    // 3. Synthetic Q8_0 block: d=0.5, qs[i] = i - 16
+    {
+        uint8_t blk[34] = {};
+        const uint16_t half_h = f32_to_fp16(0.5f);
+        std::memcpy(blk, &half_h, 2);
+        for (int i = 0; i < 32; ++i) blk[2 + i] = (uint8_t) static_cast<int8_t>(i - 16);
+        float out[32] = {};
+        dequant_row_q8_0(blk, out, 32);
+        for (int i = 0; i < 32; ++i) CHECK_NEAR(out[i], 0.5f * (i - 16), 1e-4f);
+    }
+
+    // 4. Synthetic Q4_0 block: d=2.0, qs=0xA5 (lo=5 -> (5-8)*2=-6, hi=10 -> (10-8)*2=+4)
+    {
+        uint8_t blk[18] = {};
+        const uint16_t two_h = f32_to_fp16(2.0f);
+        std::memcpy(blk, &two_h, 2);
+        std::memset(blk + 2, 0xA5, 16);
+        float out[32] = {};
+        dequant_row_q4_0(blk, out, 32);
+        for (int i = 0; i < 16; ++i) {
+            CHECK_NEAR(out[i], -6.0f, 1e-4f);
+            CHECK_NEAR(out[i + 16], 4.0f, 1e-4f);
+        }
+    }
+
+    // 5. Synthetic Q5_0 block: d=1.0, qh=0xFFFF0000 (hi16 have bit 4 set, lo16 clear), qs=0x00
+    // lo16: (0 - 16) = -16, hi16: (16 - 16) = 0
+    {
+        uint8_t blk[22] = {};
+        const uint16_t one_h = f32_to_fp16(1.0f);
+        std::memcpy(blk, &one_h, 2);
+        const uint32_t qh = 0xFFFF0000u;
+        std::memcpy(blk + 2, &qh, 4);
+        float out[32] = {};
+        dequant_row_q5_0(blk, out, 32);
+        for (int i = 0; i < 16; ++i) {
+            CHECK_NEAR(out[i], -16.0f, 1e-4f);
+            CHECK_NEAR(out[i + 16], 0.0f, 1e-4f);
+        }
+    }
+
+    // 6. Synthetic Q5_1 block: d=2.0, m=1.5, qh=0, qs=0x32 -> lo=2*2+1.5=5.5, hi=3*2+1.5=7.5
+    {
+        uint8_t blk[24] = {};
+        const uint16_t two_h = f32_to_fp16(2.0f);
+        const uint16_t m_h   = f32_to_fp16(1.5f);
+        std::memcpy(blk, &two_h, 2);
+        std::memcpy(blk + 2, &m_h, 2);
+        std::memset(blk + 8, 0x32, 16);
+        float out[32] = {};
+        dequant_row_q5_1(blk, out, 32);
+        for (int i = 0; i < 16; ++i) {
+            CHECK_NEAR(out[i], 5.5f, 1e-4f);
+            CHECK_NEAR(out[i + 16], 7.5f, 1e-4f);
+        }
+    }
+
+    // 7. Synthetic IQ4_NL block: d=1.0, qs=0x88 -> kvalues_iq4nl[8] = 1
+    {
+        uint8_t blk[18] = {};
+        const uint16_t one_h = f32_to_fp16(1.0f);
+        std::memcpy(blk, &one_h, 2);
+        std::memset(blk + 2, 0x88, 16);
+        float out[32] = {};
+        dequant_row_iq4_nl(blk, out, 32);
+        for (int i = 0; i < 32; ++i) CHECK_NEAR(out[i], 1.0f, 1e-4f);
+    }
+
+    // 8. Synthetic IQ4_XS block: d=1.0, scales_l=0x11 (ls_lo=1), scales_h=0xAAAA (ls_hi=2 -> ls=33 -> dl=(33-32)=1.0), qs=0x99 -> kvalues_iq4nl[9] = 13
+    {
+        uint8_t blk[136] = {};
+        const uint16_t one_h = f32_to_fp16(1.0f);
+        std::memcpy(blk, &one_h, 2);
+        const uint16_t sh = 0xAAAAu; // every 2-bit pair = 2 (binary 10) -> (2 << 4) = 32
+        std::memcpy(blk + 2, &sh, 2);
+        std::memset(blk + 4, 0x11, 4); // every 4-bit nibble = 1 -> ls = 33 -> ls-32 = 1
+        std::memset(blk + 8, 0x99, 128);
+        float out[256] = {};
+        dequant_row_iq4_xs(blk, out, 256);
+        for (int i = 0; i < 256; ++i) CHECK_NEAR(out[i], 13.0f, 1e-4f);
+    }
 }
 
 void test_dflash_conv_math() {
@@ -131,7 +263,8 @@ void test_dflash_conv_math() {
 int main() {
     test_tp_geometry();
     test_fp16_bf16();
-    test_dequant_q4_k_q8_0();
+    test_weightless_rmsnorm();
+    test_dequant_all_types();
     test_dflash_conv_math();
     if (g_fail == 0) {
         std::printf("split_glimmer_test: ALL PASSED\n");

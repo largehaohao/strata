@@ -36,9 +36,14 @@ struct VramCardInfo {
     size_t static_vram_b = 0;
 };
 
+enum class KvMode {
+    Fp16 = 0,   // FP16 KV on all 52 layers
+    Q8Full = 1, // Meta muse-inference hybrid KV: FP16 on 39 SWA layers, Q8 on 13 full-attention layers
+};
+
 class GlEngine {
 public:
-    GlEngine(GlModel& model, int max_ctx);
+    GlEngine(GlModel& model, int max_ctx, KvMode kv_mode = KvMode::Fp16);
     ~GlEngine();
 
     GlEngine(const GlEngine&) = delete;
@@ -80,6 +85,7 @@ public:
     int pos() const { return pos_; }
     int df_pos() const { return df_pos_; }
     int max_ctx() const { return max_ctx_; }
+    KvMode kv_mode() const { return kv_mode_; }
     const std::vector<int>& history() const { return history_; }
     int verify_argmax(int row) const { return verify_argmax_id_[row]; }
     const float* verify_logits(int row) const { return host_verify_logits_ + (size_t) row * VOCAB; }
@@ -99,17 +105,23 @@ private:
 
     GlModel& model_;
     int max_ctx_  = 0;
-    int pos_      = 0;
-    int df_pos_   = 0;
+    KvMode kv_mode_ = KvMode::Fp16;
+    int pos_             = 0;
+    int df_pos_          = 0;
+    int furthest_pos_    = 0;
+    int df_furthest_pos_ = 0;
     std::vector<int> history_;
     mutable std::vector<float> sample_buf_;
 
     std::unique_ptr<CardState> cs_[NCARD];
 
-    // Zero-peer host-pinned AllReduce staging (FP16) & logit/candidate exchange
-    static constexpr int AR_MAX_ELEMS = PREFILL_MAX_B * N;
+    // Zero-peer host-pinned AllReduce staging (direct FP32 for small decode batches, FP16 for prefill)
+    static constexpr int AR_MAX_ELEMS     = PREFILL_MAX_B * N;
+    static constexpr int AR_F32_THRESHOLD = 16384; // <= 2*N (64 KiB): direct FP32 avoids 2 GPU conv kernels
     uint16_t* ar_in_f16_[NCARD]   = {};  // host-pinned [AR_MAX_ELEMS] per card
     uint16_t* ar_out_f16_         = nullptr;
+    float*    ar_in_f32_[NCARD]   = {};  // host-pinned [AR_F32_THRESHOLD] per card
+    float*    ar_out_f32_         = nullptr;
     float*    host_emb_           = nullptr;  // host-pinned [PREFILL_MAX_B * N]
     float*    host_logits_        = nullptr;  // host-pinned [VOCAB]
     float*    host_verify_logits_ = nullptr;  // host-pinned [MAX_VERIFY_B * VOCAB]
@@ -167,6 +179,7 @@ private:
     int     job_tap_off_    = 0;
     int32_t job_anchor_     = 0;
 
+    void cleanup() noexcept;
     void worker_loop(int c);
     void dispatch_job(JobKind kind);
     void allreduce_f16(int c, float* d_buf, int n_elems);

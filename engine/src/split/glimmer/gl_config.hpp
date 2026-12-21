@@ -77,9 +77,68 @@ constexpr int MAX_VERIFY_B   = DF_BLOCK_SIZE;     // 16
 
 // Canonical model constants
 constexpr float RMS_EPS_DEFAULT       = 1e-5f;
+constexpr float POST_NORM_EPS         = 1e-8f;    // hardcoded eps for post_attention_norm & post_ffw_norm (llama.cpp muse-glimmer)
 constexpr float ROPE_BASE_DEFAULT     = 500000.0f;
 constexpr float LOGIT_SCALE_DEFAULT   = 0.1961161345243454f;
 constexpr float LOGIT_SOFTCAP_DEFAULT = 20.0f;
+
+// Safe SWA ring capacities: window + chunk (includes +1 margin so earliest query in a chunk
+// never reads a slot overwritten by later rows in the same chunk, and supports live-cache rewind).
+inline int swa_ring_cap(int max_ctx, int sw_win) {
+    const int needed = sw_win + PREFILL_MAX_B;
+    return (max_ctx < needed) ? max_ctx : needed;
+}
+inline int df_ring_cap(int max_ctx, int df_sw_win) {
+    const int extra = (PREFILL_MAX_B > DF_BLOCK_SIZE) ? PREFILL_MAX_B : DF_BLOCK_SIZE;
+    const int needed = df_sw_win + extra;
+    return (max_ctx < needed) ? max_ctx : needed;
+}
+
+// Supported GGUF matrix weight types (dispatched by gl_kernels.cuh)
+inline bool is_supported_mat_type(uint32_t t) {
+    switch (t) {
+        case 0:  // F32
+        case 1:  // F16
+        case 2:  // Q4_0
+        case 6:  // Q5_0
+        case 7:  // Q5_1
+        case 8:  // Q8_0
+        case 12: // Q4_K
+        case 13: // Q5_K
+        case 14: // Q6_K
+        case 16: // IQ2_XXS
+        case 18: // IQ3_XXS
+        case 20: // IQ4_NL
+        case 21: // IQ3_S
+        case 22: // IQ2_S
+        case 23: // IQ4_XS
+        case 30: // BF16
+            return true;
+        default:
+            return false;
+    }
+}
+
+// Supported CPU dequantization types (for token_embd.weight and 1D/small vectors)
+inline bool is_supported_dequant_type(uint32_t t) {
+    switch (t) {
+        case 0:  // F32
+        case 1:  // F16
+        case 2:  // Q4_0
+        case 6:  // Q5_0
+        case 7:  // Q5_1
+        case 8:  // Q8_0
+        case 12: // Q4_K
+        case 13: // Q5_K
+        case 14: // Q6_K
+        case 20: // IQ4_NL
+        case 23: // IQ4_XS
+        case 30: // BF16
+            return true;
+        default:
+            return false;
+    }
+}
 
 // Shared host/device helpers
 #if defined(__CUDACC__) || defined(__HIPCC__)
@@ -286,24 +345,201 @@ inline void dequant_row_q8_0(const uint8_t* src, float* dst, int n) {
     }
 }
 
-inline void dequant_row_generic(uint32_t ggml_type, const uint8_t* src, float* dst, int n) {
-    if (ggml_type == 12) { // Q4_K
-        dequant_row_q4_k(src, dst, n);
-    } else if (ggml_type == 14) { // Q6_K
-        dequant_row_q6_k(src, dst, n);
-    } else if (ggml_type == 8) { // Q8_0
-        dequant_row_q8_0(src, dst, n);
-    } else if (ggml_type == 0) { // F32
-        std::memcpy(dst, src, (size_t) n * sizeof(float));
-    } else if (ggml_type == 1) { // F16
-        const uint16_t* p = reinterpret_cast<const uint16_t*>(src);
-        for (int i = 0; i < n; ++i) dst[i] = fp16_to_f32(p[i]);
-    } else if (ggml_type == 30) { // BF16
-        const uint16_t* p = reinterpret_cast<const uint16_t*>(src);
-        for (int i = 0; i < n; ++i) dst[i] = bf16_to_f32(p[i]);
-    } else {
-        throw std::runtime_error("gl_config: unsupported embedding ggml_type=" + std::to_string(ggml_type));
+inline void dequant_row_q5_k(const uint8_t* src, float* dst, int n) {
+    // block_q5_K: 2B fp16 d, 2B fp16 dmin, 12B scales, 32B qh, 128B qs = 176B per 256 elements
+    const int nb = n / 256;
+    for (int i = 0; i < nb; ++i) {
+        const uint8_t* b = src + (size_t) i * 176;
+        uint16_t hd, hdm;
+        std::memcpy(&hd, b, 2);
+        std::memcpy(&hdm, b + 2, 2);
+        const float d    = fp16_to_f32(hd);
+        const float dmin = fp16_to_f32(hdm);
+        const uint8_t* sc = b + 4;
+        const uint8_t* qh = b + 16;
+        const uint8_t* qs = b + 48;
+        float* y = dst + i * 256;
+
+        auto get_scale_min = [&](int j, uint8_t& s, uint8_t& m) {
+            if (j < 4) {
+                s = sc[j] & 63;
+                m = sc[j + 4] & 63;
+            } else {
+                s = (sc[j + 4] & 0xF) | ((sc[j - 4] >> 6) << 4);
+                m = (sc[j + 4] >> 4)  | ((sc[j] >> 6) << 4);
+            }
+        };
+
+        int is = 0;
+        uint8_t u1 = 1, u2 = 2;
+        for (int j = 0; j < 256; j += 64) {
+            uint8_t s1, m1, s2, m2;
+            get_scale_min(is + 0, s1, m1);
+            get_scale_min(is + 1, s2, m2);
+            const float d1 = d * s1, min1 = dmin * m1;
+            const float d2 = d * s2, min2 = dmin * m2;
+            const uint8_t* q = qs + (j >> 1);
+            for (int l = 0; l < 32; ++l) {
+                const int lo = (q[l] & 0xF) + ((qh[l] & u1) ? 16 : 0);
+                const int hi = (q[l] >> 4)  + ((qh[l] & u2) ? 16 : 0);
+                y[j + l]      = d1 * lo - min1;
+                y[j + 32 + l] = d2 * hi - min2;
+            }
+            is += 2;
+            u1 <<= 2;
+            u2 <<= 2;
+        }
     }
+}
+
+inline void dequant_row_q4_0(const uint8_t* src, float* dst, int n) {
+    // block_q4_0: 2B fp16 d + 16B qs = 18B per 32 elements
+    const int nb = n / 32;
+    for (int i = 0; i < nb; ++i) {
+        const uint8_t* b = src + (size_t) i * 18;
+        uint16_t hd;
+        std::memcpy(&hd, b, 2);
+        const float d = fp16_to_f32(hd);
+        const uint8_t* qs = b + 2;
+        float* y = dst + i * 32;
+        for (int j = 0; j < 16; ++j) {
+            y[j]      = ((int) (qs[j] & 0xF) - 8) * d;
+            y[j + 16] = ((int) (qs[j] >> 4)  - 8) * d;
+        }
+    }
+}
+
+inline void dequant_row_q5_0(const uint8_t* src, float* dst, int n) {
+    // block_q5_0: 2B fp16 d + 4B qh + 16B qs = 22B per 32 elements
+    const int nb = n / 32;
+    for (int i = 0; i < nb; ++i) {
+        const uint8_t* b = src + (size_t) i * 22;
+        uint16_t hd;
+        uint32_t qh;
+        std::memcpy(&hd, b, 2);
+        std::memcpy(&qh, b + 2, 4);
+        const float d = fp16_to_f32(hd);
+        const uint8_t* qs = b + 6;
+        float* y = dst + i * 32;
+        for (int j = 0; j < 16; ++j) {
+            const int xh0 = ((qh >> j) & 1u) << 4;
+            const int xh1 = ((qh >> (j + 16)) & 1u) << 4;
+            y[j]      = (((int) (qs[j] & 0xF) | xh0) - 16) * d;
+            y[j + 16] = (((int) (qs[j] >> 4)  | xh1) - 16) * d;
+        }
+    }
+}
+
+inline void dequant_row_q5_1(const uint8_t* src, float* dst, int n) {
+    // block_q5_1: 2B fp16 d + 2B fp16 m + 4B qh + 16B qs = 24B per 32 elements
+    const int nb = n / 32;
+    for (int i = 0; i < nb; ++i) {
+        const uint8_t* b = src + (size_t) i * 24;
+        uint16_t hd, hm;
+        uint32_t qh;
+        std::memcpy(&hd, b, 2);
+        std::memcpy(&hm, b + 2, 2);
+        std::memcpy(&qh, b + 4, 4);
+        const float d = fp16_to_f32(hd);
+        const float m = fp16_to_f32(hm);
+        const uint8_t* qs = b + 8;
+        float* y = dst + i * 32;
+        for (int j = 0; j < 16; ++j) {
+            const int xh0 = ((qh >> j) & 1u) << 4;
+            const int xh1 = ((qh >> (j + 16)) & 1u) << 4;
+            y[j]      = ((int) (qs[j] & 0xF) | xh0) * d + m;
+            y[j + 16] = ((int) (qs[j] >> 4)  | xh1) * d + m;
+        }
+    }
+}
+
+inline const int8_t* kvalues_iq4nl_table() {
+    static const int8_t tbl[16] = {
+        -127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113
+    };
+    return tbl;
+}
+
+inline void dequant_row_iq4_nl(const uint8_t* src, float* dst, int n) {
+    // block_iq4_nl: 2B fp16 d + 16B qs = 18B per 32 elements
+    const int8_t* kvals = kvalues_iq4nl_table();
+    const int nb = n / 32;
+    for (int i = 0; i < nb; ++i) {
+        const uint8_t* b = src + (size_t) i * 18;
+        uint16_t hd;
+        std::memcpy(&hd, b, 2);
+        const float d = fp16_to_f32(hd);
+        const uint8_t* qs = b + 2;
+        float* y = dst + i * 32;
+        for (int j = 0; j < 16; ++j) {
+            y[j]      = d * kvals[qs[j] & 0xF];
+            y[j + 16] = d * kvals[qs[j] >> 4];
+        }
+    }
+}
+
+inline void dequant_row_iq4_xs(const uint8_t* src, float* dst, int n) {
+    // block_iq4_xs: 2B fp16 d + 2B uint16 scales_h + 4B scales_l + 128B qs = 136B per 256 elements
+    const int8_t* kvals = kvalues_iq4nl_table();
+    const int nb = n / 256;
+    for (int i = 0; i < nb; ++i) {
+        const uint8_t* b = src + (size_t) i * 136;
+        uint16_t hd, scales_h;
+        std::memcpy(&hd, b, 2);
+        std::memcpy(&scales_h, b + 2, 2);
+        const float d = fp16_to_f32(hd);
+        const uint8_t* scales_l = b + 4;
+        const uint8_t* qs = b + 8;
+        float* y = dst + i * 256;
+        for (int ib = 0; ib < 8; ++ib) {
+            const int ls = ((scales_l[ib / 2] >> (4 * (ib % 2))) & 0xF)
+                         | (((scales_h >> (2 * ib)) & 3) << 4);
+            const float dl = d * (ls - 32);
+            const uint8_t* q = qs + ib * 16;
+            for (int j = 0; j < 16; ++j) {
+                y[ib * 32 + j]      = dl * kvals[q[j] & 0xF];
+                y[ib * 32 + j + 16] = dl * kvals[q[j] >> 4];
+            }
+        }
+    }
+}
+
+inline void dequant_row_generic(uint32_t ggml_type, const uint8_t* src, float* dst, int n) {
+    switch (ggml_type) {
+        case 0:  // F32
+            std::memcpy(dst, src, (size_t) n * sizeof(float));
+            return;
+        case 1: { // F16
+            const uint16_t* p = reinterpret_cast<const uint16_t*>(src);
+            for (int i = 0; i < n; ++i) dst[i] = fp16_to_f32(p[i]);
+            return;
+        }
+        case 2:  dequant_row_q4_0(src, dst, n);   return;
+        case 6:  dequant_row_q5_0(src, dst, n);   return;
+        case 7:  dequant_row_q5_1(src, dst, n);   return;
+        case 8:  dequant_row_q8_0(src, dst, n);   return;
+        case 12: dequant_row_q4_k(src, dst, n);   return;
+        case 13: dequant_row_q5_k(src, dst, n);   return;
+        case 14: dequant_row_q6_k(src, dst, n);   return;
+        case 20: dequant_row_iq4_nl(src, dst, n); return;
+        case 23: dequant_row_iq4_xs(src, dst, n); return;
+        case 30: { // BF16
+            const uint16_t* p = reinterpret_cast<const uint16_t*>(src);
+            for (int i = 0; i < n; ++i) dst[i] = bf16_to_f32(p[i]);
+            return;
+        }
+        default:
+            throw std::runtime_error("gl_config: unsupported dequant ggml_type=" + std::to_string(ggml_type));
+    }
+}
+
+// Muse-Glimmer applies weightless RMSNorm directly to input token embeddings
+// (replaces sqrt(hidden_size) scaling used by Gemma-family models).
+inline void apply_rms_norm_unit(float* x, int n, float eps) {
+    double sum = 0.0;
+    for (int i = 0; i < n; ++i) sum += (double) x[i] * (double) x[i];
+    const float inv = 1.0f / std::sqrt((float) (sum / (double) n) + eps);
+    for (int i = 0; i < n; ++i) x[i] *= inv;
 }
 
 // Host-side reference for DFlash-2 dynamic conv (used by CPU unit tests)

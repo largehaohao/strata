@@ -26,11 +26,28 @@ inline void gl_ck(cudaError_t err, const char* what) {
 }
 
 inline int kv_cap_for_layer(const GlArch& a, int l, int max_ctx) {
-    return a.sw_pattern[l] ? std::min(max_ctx, a.sliding_window) : max_ctx;
+    return a.sw_pattern[l] ? swa_ring_cap(max_ctx, a.sliding_window) : max_ctx;
 }
 
 inline bool is_qdot_type(uint32_t t) {
-    return t == fnx::T_Q4_K || t == fnx::T_Q5_K || t == fnx::T_Q6_K || t == fnx::T_Q8_0;
+    switch (t) {
+        case fnx::T_Q4_0:
+        case fnx::T_Q5_0:
+        case fnx::T_Q5_1:
+        case fnx::T_Q8_0:
+        case fnx::T_Q4_K:
+        case fnx::T_Q5_K:
+        case fnx::T_Q6_K:
+        case fnx::T_IQ2_XXS:
+        case fnx::T_IQ2_S:
+        case fnx::T_IQ3_XXS:
+        case fnx::T_IQ3_S:
+        case fnx::T_IQ4_NL:
+        case fnx::T_IQ4_XS:
+            return true;
+        default:
+            return false;
+    }
 }
 
 }  // namespace
@@ -39,11 +56,16 @@ struct GlEngine::CardState {
     int dev = 0;
     cudaStream_t stream = nullptr;
 
-    // Target KV cache: 39 sliding layers (ring cap SW_WIN=2048) + 13 full layers (cap max_ctx)
-    __half* cache_k[NL] = {};
-    __half* cache_v[NL] = {};
-    void*   kv_pool     = nullptr;
-    size_t  kv_pool_b   = 0;
+    // Target KV cache: 39 sliding layers (always FP16, ring cap swa_ring_cap)
+    // + 13 full layers (FP16 when KvMode::Fp16, or Q8+fp16 scales when KvMode::Q8Full)
+    __half* cache_k[NL]    = {};
+    __half* cache_v[NL]    = {};
+    int8_t* cache_k_q8[NL] = {};
+    __half* cache_k_s[NL]  = {};
+    int8_t* cache_v_q8[NL] = {};
+    __half* cache_v_s[NL]  = {};
+    void*   kv_pool        = nullptr;
+    size_t  kv_pool_b      = 0;
 
     // DFlash-2 KV cache: 5 sliding layers (ring cap DF_SW_WIN=2048, DF_N_KV_CARD=4)
     __half* df_cache_k[DF_NL] = {};
@@ -69,27 +91,33 @@ struct GlEngine::CardState {
     block_q8_1* q8_1        = nullptr;  // [PREFILL_MAX_B, max(N, FF_CARD, DF_TAP_CARD)/32]
 
     // DFlash-2 scratch buffers
-    float*      taps        = nullptr;  // [PREFILL_MAX_B, DF_TAP_DIM]
-    float*      df_ctx      = nullptr;  // [PREFILL_MAX_B, DF_N]
+    float*      taps         = nullptr; // [PREFILL_MAX_B, DF_TAP_DIM]
+    float*      df_tap_slice = nullptr; // [PREFILL_MAX_B, DF_TAP_CARD] (for dense df_fc)
+    float*      df_ctx       = nullptr; // [PREFILL_MAX_B, DF_N]
     float*      df_x        = nullptr;  // [DF_BLOCK_SIZE, DF_N]
     float*      df_norm     = nullptr;  // [DF_BLOCK_SIZE, DF_N]
     float*      df_delta    = nullptr;  // [DF_BLOCK_SIZE, DF_CONV_PROJ]
     float*      df_prep     = nullptr;  // [DF_BLOCK_SIZE, DF_N]
     float*      df_gate     = nullptr;  // [DF_DRAFT_K, DF_SEL_RANK]
+    float*              gqa_split  = nullptr; // [MAX_VERIFY_B * max(N_HEAD_CARD, DF_N_HEAD_CARD) * GQA_MAX_SPLITS * 130]
     kernels::DraftCand* d_argmax   = nullptr; // [MAX_VERIFY_B]
     kernels::DraftCand* d_df_topk  = nullptr; // [DF_DRAFT_K * DF_SEL_TOPK]
     int32_t*            d_df_ids   = nullptr; // [DF_BLOCK_SIZE]
 };
 
-GlEngine::GlEngine(GlModel& model, int max_ctx)
-    : model_(model), max_ctx_(std::max(max_ctx, 256)) {
-
+GlEngine::GlEngine(GlModel& model, int max_ctx, KvMode kv_mode)
+    : model_(model), max_ctx_(std::max(max_ctx, 256)), kv_mode_(kv_mode) {
+    try {
     for (int c = 0; c < NCARD; ++c) {
         gl_ck(cudaHostAlloc(&ar_in_f16_[c], (size_t) AR_MAX_ELEMS * sizeof(uint16_t), cudaHostAllocDefault),
               "cudaHostAlloc(ar_in_f16)");
+        gl_ck(cudaHostAlloc(&ar_in_f32_[c], (size_t) AR_F32_THRESHOLD * sizeof(float), cudaHostAllocDefault),
+              "cudaHostAlloc(ar_in_f32)");
     }
     gl_ck(cudaHostAlloc(&ar_out_f16_, (size_t) AR_MAX_ELEMS * sizeof(uint16_t), cudaHostAllocDefault),
           "cudaHostAlloc(ar_out_f16)");
+    gl_ck(cudaHostAlloc(&ar_out_f32_, (size_t) AR_F32_THRESHOLD * sizeof(float), cudaHostAllocDefault),
+          "cudaHostAlloc(ar_out_f32)");
     gl_ck(cudaHostAlloc(&host_emb_, (size_t) PREFILL_MAX_B * N * sizeof(float), cudaHostAllocDefault),
           "cudaHostAlloc(host_emb)");
     gl_ck(cudaHostAlloc(&host_logits_, (size_t) VOCAB * sizeof(float), cudaHostAllocDefault),
@@ -110,23 +138,42 @@ GlEngine::GlEngine(GlModel& model, int max_ctx)
 
         size_t kv_off = 0;
         auto align256 = [](size_t x) { return (x + 255u) & ~size_t(255u); };
-        size_t k_offs[NL], v_offs[NL];
+        size_t k_offs[NL]{}, v_offs[NL]{}, ks_offs[NL]{}, vs_offs[NL]{};
         for (int l = 0; l < NL; ++l) {
             const int cap = kv_cap_for_layer(arch, l, max_ctx_);
-            const size_t bytes = (size_t) cap * N_KV_CARD * HD * sizeof(__half);
-            k_offs[l] = kv_off; kv_off = align256(kv_off + bytes);
-            v_offs[l] = kv_off; kv_off = align256(kv_off + bytes);
+            const bool use_q8 = (kv_mode_ == KvMode::Q8Full && arch.sw_pattern[l] == 0);
+            if (use_q8) {
+                const size_t q_bytes = (size_t) cap * N_KV_CARD * HD * sizeof(int8_t);
+                const size_t s_bytes = (size_t) cap * N_KV_CARD * 4 * sizeof(__half);
+                k_offs[l]  = kv_off; kv_off = align256(kv_off + q_bytes);
+                ks_offs[l] = kv_off; kv_off = align256(kv_off + s_bytes);
+                v_offs[l]  = kv_off; kv_off = align256(kv_off + q_bytes);
+                vs_offs[l] = kv_off; kv_off = align256(kv_off + s_bytes);
+            } else {
+                const size_t bytes = (size_t) cap * N_KV_CARD * HD * sizeof(__half);
+                k_offs[l] = kv_off; kv_off = align256(kv_off + bytes);
+                v_offs[l] = kv_off; kv_off = align256(kv_off + bytes);
+            }
         }
         s.kv_pool_b = kv_off;
         gl_ck(cudaMalloc(&s.kv_pool, s.kv_pool_b), "cudaMalloc(kv_pool)");
+        gl_ck(cudaMemset(s.kv_pool, 0, s.kv_pool_b), "cudaMemset(kv_pool)");
         char* kbase = static_cast<char*>(s.kv_pool);
         for (int l = 0; l < NL; ++l) {
-            s.cache_k[l] = reinterpret_cast<__half*>(kbase + k_offs[l]);
-            s.cache_v[l] = reinterpret_cast<__half*>(kbase + v_offs[l]);
+            const bool use_q8 = (kv_mode_ == KvMode::Q8Full && arch.sw_pattern[l] == 0);
+            if (use_q8) {
+                s.cache_k_q8[l] = reinterpret_cast<int8_t*>(kbase + k_offs[l]);
+                s.cache_k_s[l]  = reinterpret_cast<__half*>(kbase + ks_offs[l]);
+                s.cache_v_q8[l] = reinterpret_cast<int8_t*>(kbase + v_offs[l]);
+                s.cache_v_s[l]  = reinterpret_cast<__half*>(kbase + vs_offs[l]);
+            } else {
+                s.cache_k[l] = reinterpret_cast<__half*>(kbase + k_offs[l]);
+                s.cache_v[l] = reinterpret_cast<__half*>(kbase + v_offs[l]);
+            }
         }
 
         if (has_df) {
-            const int dcap = std::min(max_ctx_, DF_SW_WIN);
+            const int dcap = df_ring_cap(max_ctx_, model_.df_arch().sliding_window);
             size_t df_off = 0;
             size_t dk_off[DF_NL], dv_off[DF_NL];
             for (int l = 0; l < DF_NL; ++l) {
@@ -136,6 +183,7 @@ GlEngine::GlEngine(GlModel& model, int max_ctx)
             }
             s.df_kv_pool_b = df_off;
             gl_ck(cudaMalloc(&s.df_kv_pool, s.df_kv_pool_b), "cudaMalloc(df_kv_pool)");
+            gl_ck(cudaMemset(s.df_kv_pool, 0, s.df_kv_pool_b), "cudaMemset(df_kv_pool)");
             char* dbase = static_cast<char*>(s.df_kv_pool);
             for (int l = 0; l < DF_NL; ++l) {
                 s.df_cache_k[l] = reinterpret_cast<__half*>(dbase + dk_off[l]);
@@ -166,12 +214,15 @@ GlEngine::GlEngine(GlModel& model, int max_ctx)
         const size_t o_logits   = alloc_off((size_t) MAX_VERIFY_B * VOCAB_CARD * sizeof(float));
         const size_t o_arf16    = alloc_off((size_t) PREFILL_MAX_B * N * sizeof(__half));
         const size_t o_q8       = alloc_off((size_t) PREFILL_MAX_B * (max_q8_in / 32) * sizeof(block_q8_1));
+        const int    max_heads  = std::max(N_HEAD_CARD, DF_N_HEAD_CARD);
+        const size_t o_gqasplit = alloc_off((size_t) PREFILL_MAX_B * max_heads * kernels::GQA_MAX_SPLITS * 130 * sizeof(float));
         const size_t o_argmax   = alloc_off((size_t) MAX_VERIFY_B * sizeof(kernels::DraftCand));
 
-        size_t o_taps = 0, o_df_ctx = 0, o_df_x = 0, o_df_norm = 0, o_df_delta = 0, o_df_prep = 0;
+        size_t o_taps = 0, o_df_tap_slice = 0, o_df_ctx = 0, o_df_x = 0, o_df_norm = 0, o_df_delta = 0, o_df_prep = 0;
         size_t o_df_gate = 0, o_df_topk = 0, o_df_ids = 0;
         if (has_df) {
-            o_taps     = alloc_off((size_t) PREFILL_MAX_B * DF_TAP_DIM * sizeof(float));
+            o_taps         = alloc_off((size_t) PREFILL_MAX_B * DF_TAP_DIM * sizeof(float));
+            o_df_tap_slice = alloc_off((size_t) PREFILL_MAX_B * DF_TAP_CARD * sizeof(float));
             o_df_ctx   = alloc_off((size_t) PREFILL_MAX_B * DF_N * sizeof(float));
             o_df_x     = alloc_off((size_t) DF_BLOCK_SIZE * DF_N * sizeof(float));
             o_df_norm  = alloc_off((size_t) DF_BLOCK_SIZE * DF_N * sizeof(float));
@@ -198,9 +249,11 @@ GlEngine::GlEngine(GlModel& model, int max_ctx)
         s.logits    = reinterpret_cast<float*>(wb + o_logits);
         s.ar_f16    = reinterpret_cast<__half*>(wb + o_arf16);
         s.q8_1      = reinterpret_cast<block_q8_1*>(wb + o_q8);
+        s.gqa_split = reinterpret_cast<float*>(wb + o_gqasplit);
         s.d_argmax  = reinterpret_cast<kernels::DraftCand*>(wb + o_argmax);
         if (has_df) {
-            s.taps      = reinterpret_cast<float*>(wb + o_taps);
+            s.taps         = reinterpret_cast<float*>(wb + o_taps);
+            s.df_tap_slice = reinterpret_cast<float*>(wb + o_df_tap_slice);
             s.df_ctx    = reinterpret_cast<float*>(wb + o_df_ctx);
             s.df_x      = reinterpret_cast<float*>(wb + o_df_x);
             s.df_norm   = reinterpret_cast<float*>(wb + o_df_norm);
@@ -211,13 +264,51 @@ GlEngine::GlEngine(GlModel& model, int max_ctx)
             s.d_df_ids  = reinterpret_cast<int32_t*>(wb + o_df_ids);
         }
 
-        std::fprintf(stderr, "[glimmer] card %d: kv=%.1f MiB, df_kv=%.1f MiB, ws=%.1f MiB\n",
-                     c, s.kv_pool_b / 1048576.0, s.df_kv_pool_b / 1048576.0, s.ws_pool_b / 1048576.0);
+        std::fprintf(stderr, "[glimmer] card %d: kv=%.1f MiB (%s), df_kv=%.1f MiB, ws=%.1f MiB\n",
+                     c, s.kv_pool_b / 1048576.0,
+                     (kv_mode_ == KvMode::Q8Full ? "hybrid-q8" : "fp16"),
+                     s.df_kv_pool_b / 1048576.0, s.ws_pool_b / 1048576.0);
     }
 
     for (int c = 0; c < NCARD; ++c) {
         workers_[c] = std::thread(&GlEngine::worker_loop, this, c);
     }
+    } catch (...) {
+        cleanup();
+        throw;
+    }
+}
+
+void GlEngine::cleanup() noexcept {
+    bool any_worker = false;
+    for (int c = 0; c < NCARD; ++c) {
+        if (workers_[c].joinable()) any_worker = true;
+    }
+    if (any_worker) {
+        job_kind_ = JobKind::Quit;
+        job_start_bar_.abort();
+        ar_bar_.abort();
+        job_done_bar_.abort();
+        for (int c = 0; c < NCARD; ++c) {
+            if (workers_[c].joinable()) workers_[c].join();
+        }
+    }
+    for (int c = 0; c < NCARD; ++c) {
+        if (cs_[c]) {
+            cudaSetDevice(cs_[c]->dev);
+            if (cs_[c]->stream)     { cudaStreamDestroy(cs_[c]->stream); cs_[c]->stream = nullptr; }
+            if (cs_[c]->ws_pool)    { cudaFree(cs_[c]->ws_pool);         cs_[c]->ws_pool = nullptr; }
+            if (cs_[c]->df_kv_pool) { cudaFree(cs_[c]->df_kv_pool);      cs_[c]->df_kv_pool = nullptr; }
+            if (cs_[c]->kv_pool)    { cudaFree(cs_[c]->kv_pool);         cs_[c]->kv_pool = nullptr; }
+        }
+        if (ar_in_f16_[c]) { cudaFreeHost(ar_in_f16_[c]); ar_in_f16_[c] = nullptr; }
+        if (ar_in_f32_[c]) { cudaFreeHost(ar_in_f32_[c]); ar_in_f32_[c] = nullptr; }
+    }
+    if (ar_out_f16_)         { cudaFreeHost(ar_out_f16_);         ar_out_f16_ = nullptr; }
+    if (ar_out_f32_)         { cudaFreeHost(ar_out_f32_);         ar_out_f32_ = nullptr; }
+    if (host_emb_)           { cudaFreeHost(host_emb_);           host_emb_ = nullptr; }
+    if (host_logits_)        { cudaFreeHost(host_logits_);        host_logits_ = nullptr; }
+    if (host_verify_logits_) { cudaFreeHost(host_verify_logits_); host_verify_logits_ = nullptr; }
 }
 
 GlEngine::~GlEngine() {
@@ -226,25 +317,14 @@ GlEngine::~GlEngine() {
     for (int c = 0; c < NCARD; ++c) {
         if (workers_[c].joinable()) workers_[c].join();
     }
-    for (int c = 0; c < NCARD; ++c) {
-        if (cs_[c]) {
-            cudaSetDevice(cs_[c]->dev);
-            if (cs_[c]->stream) cudaStreamDestroy(cs_[c]->stream);
-            if (cs_[c]->ws_pool) cudaFree(cs_[c]->ws_pool);
-            if (cs_[c]->df_kv_pool) cudaFree(cs_[c]->df_kv_pool);
-            if (cs_[c]->kv_pool) cudaFree(cs_[c]->kv_pool);
-        }
-        if (ar_in_f16_[c]) cudaFreeHost(ar_in_f16_[c]);
-    }
-    if (ar_out_f16_) cudaFreeHost(ar_out_f16_);
-    if (host_emb_) cudaFreeHost(host_emb_);
-    if (host_logits_) cudaFreeHost(host_logits_);
-    if (host_verify_logits_) cudaFreeHost(host_verify_logits_);
+    cleanup();
 }
 
 void GlEngine::reset() {
     pos_ = 0;
     df_pos_ = 0;
+    furthest_pos_ = 0;
+    df_furthest_pos_ = 0;
     history_.clear();
 }
 
@@ -283,10 +363,43 @@ void GlEngine::dispatch_job(JobKind kind) {
     }
 }
 
-// Zero-peer host-pinned FP16 AllReduce: sums d_buf [n_elems] across all NCARD GPUs in-place
+// Zero-peer host-pinned dual-path AllReduce:
+//   - Direct FP32 when n_elems <= AR_F32_THRESHOLD (decode B=1..2: skips 2 GPU conv kernels & FP16 loss)
+//   - Vectorized FP16 when n_elems > AR_F32_THRESHOLD (prefill/verify: halves PCIe traffic)
 void GlEngine::allreduce_f16(int c, float* d_buf, int n_elems) {
     auto& s = *cs_[c];
-    const int blocks = (n_elems + 255) / 256;
+    if (n_elems <= AR_F32_THRESHOLD) {
+        gl_ck(cudaMemcpyAsync(ar_in_f32_[c], d_buf, (size_t) n_elems * sizeof(float),
+                              cudaMemcpyDeviceToHost, s.stream), "ar32 D2H");
+        gl_ck(cudaStreamSynchronize(s.stream), "ar32 sync D2H");
+
+        if (!ar_bar_.wait(NCARD)) return;
+
+        const int chunk = (n_elems + NCARD - 1) / NCARD;
+        const int i0 = c * chunk;
+        const int i1 = std::min(n_elems, i0 + chunk);
+        if constexpr (NCARD == 2) {
+            const float* a = ar_in_f32_[0];
+            const float* b = ar_in_f32_[1];
+            float* out = ar_out_f32_;
+            for (int i = i0; i < i1; ++i) out[i] = a[i] + b[i];
+        } else {
+            for (int i = i0; i < i1; ++i) {
+                float sum = 0.0f;
+                for (int k = 0; k < NCARD; ++k) sum += ar_in_f32_[k][i];
+                ar_out_f32_[i] = sum;
+            }
+        }
+
+        if (!ar_bar_.wait(NCARD)) return;
+
+        gl_ck(cudaMemcpyAsync(d_buf, ar_out_f32_, (size_t) n_elems * sizeof(float),
+                              cudaMemcpyHostToDevice, s.stream), "ar32 H2D");
+        return;
+    }
+
+    const int n_vec2 = (n_elems + 1) >> 1;
+    const int blocks = (n_vec2 + 255) / 256;
     kernels::k_f32_to_f16<<<blocks, 256, 0, s.stream>>>(d_buf, s.ar_f16, n_elems);
     gl_ck(cudaMemcpyAsync(ar_in_f16_[c], s.ar_f16, (size_t) n_elems * sizeof(uint16_t),
                           cudaMemcpyDeviceToHost, s.stream), "ar D2H");
@@ -319,12 +432,19 @@ void GlEngine::run_target_forward(int c) {
     const int pos0   = job_pos0_;
     const float attn_scale = 1.0f / std::sqrt((float) HD);
 
+    const float* q8_src = nullptr;
+    int q8_rows = 0, q8_cols = 0;
     auto quant_x = [&](const float* x, int rows, int cols) {
         const int n_blks = rows * (cols >> 5);
         kernels::k_quantize_q8_1<<<(n_blks + 7) / 8, 256, 0, s.stream>>>(x, s.q8_1, rows, cols);
+        q8_src = x; q8_rows = rows; q8_cols = cols;
     };
     auto project = [&](const GlMatrix& m, const float* x, float* out, int rows, bool reuse_q8) {
-        if (is_qdot_type(m.ggml_type) && !reuse_q8) quant_x(x, rows, m.n_in);
+        if (!reuse_q8) q8_src = nullptr;
+        if (is_qdot_type(m.ggml_type)) {
+            const bool can_reuse = reuse_q8 && (q8_src == x && q8_rows == rows && q8_cols == m.n_in);
+            if (!can_reuse) quant_x(x, rows, m.n_in);
+        }
         kernels::launch_gemm(m.d_ptr, m.ggml_type, x, s.q8_1, out, m.n_out, m.n_in, rows, s.stream);
     };
 
@@ -344,33 +464,53 @@ void GlEngine::run_target_forward(int c) {
         project(lw.wv,    s.x_norm, s.v,         T, true);
         project(lw.wgate, s.x_norm, s.attn_gate, T, true);
 
-        kernels::k_qk_norm_rope_kv<<<dim3(N_HEAD_CARD + N_KV_CARD, T), HD / 2, 0, s.stream>>>(
-            s.q, s.k, s.v, lw.q_norm, lw.k_norm,
-            s.cache_k[l], s.cache_v[l], pos0, kv_cap,
-            N_HEAD_CARD, N_KV_CARD, HD, arch.rms_eps, arch.rope_base,
-            is_sw, true);
+        const bool use_q8 = (kv_mode_ == KvMode::Q8Full && !is_sw);
+        const int approx_kv = sw_win > 0 ? std::min(pos0 + T, sw_win) : (pos0 + T);
+        const int n_splits  = kernels::choose_gqa_splits(approx_kv, T, N_HEAD_CARD);
 
-        kernels::k_gqa_attention_fp16<<<dim3(N_HEAD_CARD, T), HD, 0, s.stream>>>(
-            s.q, s.cache_k[l], s.cache_v[l], s.attn_out,
-            pos0, pos0 + T, N_HEAD_CARD, N_KV_CARD, HD, sw_win, kv_cap, true, attn_scale);
+        if (use_q8) {
+            kernels::k_qk_norm_nope_kv_q8<<<dim3(N_HEAD_CARD + N_KV_CARD, T), HD, 0, s.stream>>>(
+                s.q, s.k, s.v, lw.q_norm, lw.k_norm,
+                s.cache_k_q8[l], s.cache_k_s[l], s.cache_v_q8[l], s.cache_v_s[l],
+                pos0, kv_cap, N_HEAD_CARD, N_KV_CARD, arch.rms_eps);
+            kernels::k_gqa_attention_q8_w32<<<dim3(N_HEAD_CARD, T, n_splits), 32, 0, s.stream>>>(
+                s.q, s.cache_k_q8[l], s.cache_k_s[l], s.cache_v_q8[l], s.cache_v_s[l],
+                s.attn_out, s.gqa_split, pos0, pos0 + T,
+                N_HEAD_CARD, N_KV_CARD, kv_cap, true, attn_scale, n_splits);
+        } else {
+            kernels::k_qk_norm_rope_kv<<<dim3(N_HEAD_CARD + N_KV_CARD, T), HD / 2, 0, s.stream>>>(
+                s.q, s.k, s.v, lw.q_norm, lw.k_norm,
+                s.cache_k[l], s.cache_v[l], pos0, kv_cap,
+                N_HEAD_CARD, N_KV_CARD, HD, arch.rms_eps, arch.rope_base,
+                is_sw, true);
+            kernels::k_gqa_attention_fp16_w32<<<dim3(N_HEAD_CARD, T, n_splits), 32, 0, s.stream>>>(
+                s.q, s.cache_k[l], s.cache_v[l], s.attn_out, s.gqa_split,
+                pos0, pos0 + T, N_HEAD_CARD, N_KV_CARD, sw_win, kv_cap,
+                true, attn_scale, n_splits);
+        }
+        if (n_splits > 1) {
+            kernels::k_gqa_split_reduce<<<dim3(N_HEAD_CARD, T), HD, 0, s.stream>>>(
+                s.gqa_split, s.attn_out, N_HEAD_CARD, n_splits);
+        }
 
-        kernels::k_attn_gate<<<(T * Q_DIM_CARD + 255) / 256, 256, 0, s.stream>>>(
+        const int gate_v4 = (T * Q_DIM_CARD + 3) >> 2;
+        kernels::k_attn_gate<<<(gate_v4 + 255) / 256, 256, 0, s.stream>>>(
             s.attn_out, s.attn_gate, T * Q_DIM_CARD);
         project(lw.wo, s.attn_out, s.branch, T, false);
         allreduce_f16(c, s.branch, T * N);
 
         kernels::k_residual_post_rmsnorm<<<T, 256, 0, s.stream>>>(
-            s.res, s.branch, lw.post_attn_norm, lw.ffn_norm, s.x_norm, N, arch.rms_eps);
+            s.res, s.branch, lw.post_attn_norm, lw.ffn_norm, s.x_norm, N, POST_NORM_EPS, arch.rms_eps);
 
         project(lw.wffn_gate, s.x_norm, s.ffn_g, T, false);
         project(lw.wffn_up,   s.x_norm, s.ffn_u, T, true);
-        kernels::k_swiglu<<<(T * FF_CARD + 255) / 256, 256, 0, s.stream>>>(s.ffn_g, s.ffn_u, T * FF_CARD);
+        kernels::k_swiglu<<<(((T * FF_CARD + 3) >> 2) + 255) / 256, 256, 0, s.stream>>>(s.ffn_g, s.ffn_u, T * FF_CARD);
         project(lw.wffn_down, s.ffn_g, s.branch, T, false);
         allreduce_f16(c, s.branch, T * N);
 
         const float* next_w = (l + 1 < NL) ? cw.layers[l + 1].attn_norm : cw.output_norm;
         kernels::k_residual_post_rmsnorm<<<T, 256, 0, s.stream>>>(
-            s.res, s.branch, lw.post_ffw_norm, next_w, s.x_norm, N, arch.rms_eps);
+            s.res, s.branch, lw.post_ffw_norm, next_w, s.x_norm, N, POST_NORM_EPS, arch.rms_eps);
 
         if (job_taps_ && df.enabled && tap_idx < DF_N_TAPS && (l + 1) == df.target_layers[tap_idx]) {
             gl_ck(cudaMemcpy2DAsync(
@@ -386,7 +526,7 @@ void GlEngine::run_target_forward(int c) {
         const int logit_rows = job_all_logits_ ? T : 1;
         const float* logit_x = job_all_logits_ ? s.x_norm : (s.x_norm + (size_t) (T - 1) * N);
         project(cw.output_weight, logit_x, s.logits, logit_rows, false);
-        kernels::k_softcap_scale<<<(logit_rows * VOCAB_CARD + 255) / 256, 256, 0, s.stream>>>(
+        kernels::k_softcap_scale<<<(((logit_rows * VOCAB_CARD + 3) >> 2) + 255) / 256, 256, 0, s.stream>>>(
             s.logits, logit_rows * VOCAB_CARD, arch.logit_scale, arch.logit_softcap);
 
         kernels::k_argmax_local<<<logit_rows, 256, 0, s.stream>>>(
@@ -415,15 +555,20 @@ void GlEngine::run_draft_ingest_taps(int c) {
     const int T       = job_B_;
     const int df_pos  = job_pos0_;
     const int tap_off = job_tap_off_;
-    const int dcap    = std::min(max_ctx_, DF_SW_WIN);
-
-    const int nb_card = DF_TAP_CARD >> 5;
-    for (int t = 0; t < T; ++t) {
-        const float* row_slice = s.taps + (size_t) (tap_off + t) * DF_TAP_DIM + (size_t) c * DF_TAP_CARD;
-        kernels::k_quantize_q8_1<<<(nb_card + 7) / 8, 256, 0, s.stream>>>(
-            row_slice, s.q8_1 + (size_t) t * nb_card, 1, DF_TAP_CARD);
+    const int dcap    = df_ring_cap(max_ctx_, df.sliding_window);
+    const float* tap_base = s.taps + (size_t) tap_off * DF_TAP_DIM;
+    const float* fc_x_f32 = nullptr;
+    if (is_qdot_type(cw.df_fc.ggml_type)) {
+        const int n_blks = T * (DF_TAP_CARD >> 5);
+        kernels::k_quantize_q8_1_strided<<<(n_blks + 7) / 8, 256, 0, s.stream>>>(
+            tap_base, s.q8_1, T, DF_TAP_CARD, DF_TAP_DIM, c * DF_TAP_CARD);
+    } else {
+        const int total = T * DF_TAP_CARD;
+        kernels::k_pack_slice_f32<<<(total + 255) / 256, 256, 0, s.stream>>>(
+            tap_base, s.df_tap_slice, T, DF_TAP_CARD, DF_TAP_DIM, c * DF_TAP_CARD);
+        fc_x_f32 = s.df_tap_slice;
     }
-    kernels::launch_gemm(cw.df_fc.d_ptr, cw.df_fc.ggml_type, nullptr, s.q8_1,
+    kernels::launch_gemm(cw.df_fc.d_ptr, cw.df_fc.ggml_type, fc_x_f32, s.q8_1,
                          s.df_ctx, DF_N, DF_TAP_CARD, T, s.stream);
     allreduce_f16(c, s.df_ctx, T * DF_N);
 
@@ -451,15 +596,22 @@ void GlEngine::run_draft_propose(int c) {
     const int M      = DF_BLOCK_SIZE;
     const int H      = DF_N;
     const int df_pos = job_pos0_;
-    const int dcap   = std::min(max_ctx_, DF_SW_WIN);
+    const int dcap   = df_ring_cap(max_ctx_, df.sliding_window);
     const float attn_scale = 1.0f / std::sqrt((float) DF_HD);
 
+    const float* q8_src = nullptr;
+    int q8_rows = 0, q8_cols = 0;
     auto quant_x = [&](const float* x, int rows, int cols) {
         const int n_blks = rows * (cols >> 5);
         kernels::k_quantize_q8_1<<<(n_blks + 7) / 8, 256, 0, s.stream>>>(x, s.q8_1, rows, cols);
+        q8_src = x; q8_rows = rows; q8_cols = cols;
     };
     auto project = [&](const GlMatrix& m, const float* x, float* out, int rows, bool reuse_q8) {
-        if (is_qdot_type(m.ggml_type) && !reuse_q8) quant_x(x, rows, m.n_in);
+        if (!reuse_q8) q8_src = nullptr;
+        if (is_qdot_type(m.ggml_type)) {
+            const bool can_reuse = reuse_q8 && (q8_src == x && q8_rows == rows && q8_cols == m.n_in);
+            if (!can_reuse) quant_x(x, rows, m.n_in);
+        }
         kernels::launch_gemm(m.d_ptr, m.ggml_type, x, s.q8_1, out, m.n_out, m.n_in, rows, s.stream);
     };
 
@@ -486,17 +638,23 @@ void GlEngine::run_draft_propose(int c) {
             DF_N_HEAD_CARD, DF_N_KV_CARD, DF_HD, df.rms_eps, df.rope_base,
             true, false);
 
-        kernels::k_gqa_attention_fp16<<<dim3(DF_N_HEAD_CARD, M), DF_HD, 0, s.stream>>>(
-            s.q, s.df_cache_k[l], s.df_cache_v[l], s.attn_out,
-            df_pos, df_pos + M, DF_N_HEAD_CARD, DF_N_KV_CARD, DF_HD,
-            df.sliding_window, dcap, false, attn_scale);
+        const int df_approx_kv = std::min(df_pos + M, df.sliding_window);
+        const int df_splits    = kernels::choose_gqa_splits(df_approx_kv, M, DF_N_HEAD_CARD);
+        kernels::k_gqa_attention_fp16_w32<<<dim3(DF_N_HEAD_CARD, M, df_splits), 32, 0, s.stream>>>(
+            s.q, s.df_cache_k[l], s.df_cache_v[l], s.attn_out, s.gqa_split,
+            df_pos, df_pos + M, DF_N_HEAD_CARD, DF_N_KV_CARD,
+            df.sliding_window, dcap, false, attn_scale, df_splits);
+        if (df_splits > 1) {
+            kernels::k_gqa_split_reduce<<<dim3(DF_N_HEAD_CARD, M), DF_HD, 0, s.stream>>>(
+                s.gqa_split, s.attn_out, DF_N_HEAD_CARD, df_splits);
+        }
 
         project(dl.wo, s.attn_out, s.branch, M, false);
         allreduce_f16(c, s.branch, M * H);
 
         kernels::k_dflash_conv<<<conv_grid, 256, 0, s.stream>>>(
             s.branch, s.df_delta, dl.attn_conv_base, s.df_prep, M, H, 1);
-        kernels::k_add<<<(M * H + 255) / 256, 256, 0, s.stream>>>(s.df_x, s.df_prep, M * H);
+        kernels::k_add<<<(((M * H + 3) >> 2) + 255) / 256, 256, 0, s.stream>>>(s.df_x, s.df_prep, M * H);
 
         kernels::k_rmsnorm<<<M, 256, 0, s.stream>>>(s.df_x, dl.ffn_norm, s.df_norm, H, df.rms_eps);
         project(dl.ffn_conv_proj, s.df_norm, s.df_delta, M, false);
@@ -505,20 +663,20 @@ void GlEngine::run_draft_propose(int c) {
 
         project(dl.wffn_gate, s.df_prep, s.ffn_g, M, false);
         project(dl.wffn_up,   s.df_prep, s.ffn_u, M, true);
-        kernels::k_swiglu<<<(M * DF_FF_CARD + 255) / 256, 256, 0, s.stream>>>(s.ffn_g, s.ffn_u, M * DF_FF_CARD);
+        kernels::k_swiglu<<<(((M * DF_FF_CARD + 3) >> 2) + 255) / 256, 256, 0, s.stream>>>(s.ffn_g, s.ffn_u, M * DF_FF_CARD);
         project(dl.wffn_down, s.ffn_g, s.branch, M, false);
         allreduce_f16(c, s.branch, M * H);
 
         kernels::k_dflash_conv<<<conv_grid, 256, 0, s.stream>>>(
             s.branch, s.df_delta, dl.ffn_conv_base, s.df_prep, M, H, 1);
-        kernels::k_add<<<(M * H + 255) / 256, 256, 0, s.stream>>>(s.df_x, s.df_prep, M * H);
+        kernels::k_add<<<(((M * H + 3) >> 2) + 255) / 256, 256, 0, s.stream>>>(s.df_x, s.df_prep, M * H);
     }
 
     kernels::k_rmsnorm<<<DF_DRAFT_K, 256, 0, s.stream>>>(
         s.df_x + H, cw.df_output_norm, s.df_norm, H, df.rms_eps);
     project(cw.output_weight, s.df_norm, s.logits, DF_DRAFT_K, false);
     if (df.logit_softcap > 0.0f || df.logit_scale != 1.0f) {
-        kernels::k_softcap_scale<<<(DF_DRAFT_K * VOCAB_CARD + 255) / 256, 256, 0, s.stream>>>(
+        kernels::k_softcap_scale<<<(((DF_DRAFT_K * VOCAB_CARD + 3) >> 2) + 255) / 256, 256, 0, s.stream>>>(
             s.logits, DF_DRAFT_K * VOCAB_CARD, df.logit_scale, df.logit_softcap);
     }
 
@@ -529,7 +687,7 @@ void GlEngine::run_draft_propose(int c) {
                           cudaMemcpyDeviceToHost, s.stream), "df topk D2H");
 
     if (c == 0) {
-        project(cw.df_sel_hidden, s.df_norm, s.df_gate, DF_DRAFT_K, false);
+        project(cw.df_sel_hidden, s.df_norm, s.df_gate, DF_DRAFT_K, true);
     }
     gl_ck(cudaStreamSynchronize(s.stream), "df topk sync");
 
@@ -580,12 +738,27 @@ int GlEngine::eval_prompt(const std::vector<int>& tokens,
     int reused = 0;
     const int max_common = std::min((int) history_.size(), total - 1);
     while (reused < max_common && history_[reused] == tokens[reused]) ++reused;
-    if (reused < (int) history_.size() && (int) history_.size() > SW_WIN) {
+
+    // Check ring-buffer eviction safety for both target SWA ring and DFlash-2 SWA ring.
+    const auto& arch = model_.arch();
+    const int sw_cap = swa_ring_cap(max_ctx_, arch.sliding_window);
+    if (furthest_pos_ > sw_cap && (furthest_pos_ - reused) > (sw_cap - arch.sliding_window)) {
         reused = 0;
+    }
+    if (model_.has_dflash()) {
+        const auto& df = model_.df_arch();
+        const int dcap = df_ring_cap(max_ctx_, df.sliding_window);
+        if (df_furthest_pos_ > dcap && (df_furthest_pos_ - reused) > (dcap - df.sliding_window)) {
+            reused = 0;
+        }
     }
 
     pos_    = reused;
     df_pos_ = reused;
+    if (reused == 0) {
+        furthest_pos_    = 0;
+        df_furthest_pos_ = 0;
+    }
     history_.resize(reused);
 
     int done = reused;
@@ -615,6 +788,8 @@ int GlEngine::eval_prompt(const std::vector<int>& tokens,
 
         for (int i = 0; i < chunk; ++i) history_.push_back(tokens[done + i]);
         pos_  += chunk;
+        furthest_pos_ = std::max(furthest_pos_, pos_);
+        if (model_.has_dflash()) df_furthest_pos_ = std::max(df_furthest_pos_, df_pos_);
         done  += chunk;
         if (on_progress) on_progress(done, total);
     }
@@ -644,6 +819,8 @@ const float* GlEngine::forward_one(int token_id, bool compute_logits) {
 
     history_.push_back(token_id);
     pos_ += 1;
+    furthest_pos_ = std::max(furthest_pos_, pos_);
+    if (model_.has_dflash()) df_furthest_pos_ = std::max(df_furthest_pos_, df_pos_);
     return compute_logits ? host_logits_ : nullptr;
 }
 
@@ -657,6 +834,7 @@ std::vector<int32_t> GlEngine::draft_propose(int32_t anchor_tok) {
     job_pos0_   = df_pos_;
     job_anchor_ = anchor_tok;
     dispatch_job(JobKind::DraftPropose);
+    df_furthest_pos_ = std::max(df_furthest_pos_, df_pos_ + DF_BLOCK_SIZE);
     return std::vector<int32_t>(host_df_out_ids_, host_df_out_ids_ + DF_BLOCK_SIZE);
 }
 
@@ -672,6 +850,7 @@ void GlEngine::verify_batch(const int32_t* token_ids, int B, bool need_full_logi
     job_full_copy_  = need_full_logits;
     job_taps_       = model_.has_dflash();
     dispatch_job(JobKind::TargetForward);
+    furthest_pos_ = std::max(furthest_pos_, pos_ + B);
 
     for (int r = 0; r < B; ++r) {
         HostCand best = host_argmax_[0][r];
