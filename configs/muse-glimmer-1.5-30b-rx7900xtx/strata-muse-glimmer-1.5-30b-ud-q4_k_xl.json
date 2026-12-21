@@ -1,0 +1,38 @@
+{
+  "exe": "/home/john/Strata/engine/build/src/split/strata-split-glimmer-2",
+  "args": [
+    "--native",
+    "/home/john/models/Muse-Glimmer-1.5-30B-GGUF/Muse-Glimmer-1.5-30B-UD-Q4_K_XL.gguf",
+    "--dflash",
+    "/home/john/models/Muse-Glimmer-1.5-30B-GGUF/dflash-Muse-Glimmer-1.5-30B-Q4_K_M.gguf",
+    "--max-context",
+    "131072",
+    "--eos-ids",
+    "200001,200008"
+  ],
+  "cwd": "/home/john/Strata",
+  "gpu": [
+    0,
+    1
+  ],
+  "port": 8081,
+  "host": "0.0.0.0",
+  "api_key": "strata-key-100",
+  "model": "Muse-Glimmer-1.5-30B-UD-Q4_K_XL",
+  "model_name": "muse-glimmer-1.5-30b-ud-q4_k_xl",
+  "arch": "muse-glimmer",
+  "backend": "hip",
+  "tokenizer": "/home/john/Strata/configs/muse-glimmer-1.5-30b-rx7900xtx/tokenizer",
+  "log": "/home/john/Strata/configs/muse-glimmer-1.5-30b-rx7900xtx/strata-muse-glimmer-1.5-30b-ud-q4_k_xl.log",
+  "lib_dirs": [
+    "/home/john/Strata/rocm-10.1/_rocm_sdk_core/lib",
+    "/home/john/Strata/rocm-10.1/_rocm_sdk_libraries/lib"
+  ],
+  "env": {
+    "HIP_VISIBLE_DEVICES": "0,1",
+    "HSA_OVERRIDE_CPU_AFFINITY_DEBUG": "0",
+    "HSA_ENABLE_INTERRUPT": "0",
+    "HSA_FORCE_FINE_GRAIN_PCIE": "1",
+    "STRATA_ENGINE_NICE": "0"
+  }
+}
