@@ -20,7 +20,7 @@
 namespace fnx::nc {
 
 struct SampleParams {
-    float temperature       = 1.0f;
+    float temperature       = 0.0f;
     float top_p             = 1.0f;
     float min_p             = 0.005f;
     int   top_k             = 0;

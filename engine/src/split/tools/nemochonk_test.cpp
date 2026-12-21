@@ -17,6 +17,7 @@
 #include "gguf.hpp"
 #include "nc_config.hpp"
 #include "nc_cpu_mxfp4.hpp"
+#include "nc_engine.hpp"
 #include "nc_prefix_cache.hpp"
 #include "nc_spec_policy.hpp"
 
@@ -567,6 +568,15 @@ void test_prefix_cache() {
     std::printf("  [PASS] NcPrefixCache (64-tok rolling hash, branching CoW, BF16, LRU cap)\n");
 }
 
+void test_sample_params_default_greedy() {
+    const SampleParams sp{};
+    assert(sp.temperature == 0.0f);
+    assert(sp.repeat_penalty == 1.0f);
+    assert(sp.presence_penalty == 0.0f);
+    assert(sp.frequency_penalty == 0.0f);
+    std::printf("  [PASS] SampleParams defaults to greedy (temp=0.0, penalties neutral)\n");
+}
+
 }  // namespace
 
 int main() {
@@ -584,6 +594,7 @@ int main() {
     test_spec_policy_and_drafters();
     test_cpu_mxfp4_avx512_vnni();
     test_prefix_cache();
+    test_sample_params_default_greedy();
     std::printf("All split_nemochonk_test checks passed!\n");
     return 0;
 }

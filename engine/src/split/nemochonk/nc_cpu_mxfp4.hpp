@@ -334,47 +334,92 @@ private:
         if (n_miss <= 0 || !h_pool_ || h_pool_bytes_ < EXP_SLOT_BYTES) return;
         const bool vnni = cpu_mxfp4_detail::cpu_has_avx512_vnni();
 
-        // Phase 1: Up + Clamped ReLU^2 across all (miss, block_of_32) items in parallel
-        const int total_up = n_miss * EXP_DN_NB;
+        // Phase 1: Up + Clamped ReLU^2 grouped by unique expert slab (reads DDR5 weights once per unique expert!)
+        const int n_grp = cur_n_grp_;
+        const int total_up = n_grp * EXP_DN_NB;
         for (int idx = wi; idx < total_up; idx += n_workers_) {
-            const int mi = idx / EXP_DN_NB;
-            const int b  = idx % EXP_DN_NB;
-            const uint64_t off = mb_->miss_off[mi];
+            const int g = idx / EXP_DN_NB;
+            const int b = idx % EXP_DN_NB;
+            const uint64_t off = grp_off_[g];
             if (off + EXP_SLOT_BYTES > h_pool_bytes_) continue;
-            const int tok = mb_->miss_pair[mi] / TOPK;
+            const int glen = grp_len_[g];
             const uint8_t* up_slab = h_pool_ + off;
             const uint8_t* up_sc   = up_slab + EXP_UP_QS_BYTES;
-            const int8_t*  lat_xq  = mb_->lat_xq + (size_t) tok * MOE_LATENT;
-            const float*   lat_xd  = mb_->lat_xd + (size_t) tok * EXP_UP_NB;
-            const int8_t*  lat_sw  = tok_lat_swiz_[tok];
-            const int32_t* s12     = tok_sum_x12_[tok];
 
-            float vals[32];
-            float amax = 0.0f;
-            for (int j = 0; j < 32; ++j) {
-                const int r = b * 32 + j;
-                const uint8_t* qs_row = up_slab + (size_t) r * EXP_UP_QS_ROW_BYTES;
-                const uint8_t* sc_row = up_sc + (size_t) r * EXP_UP_NB;
+            if (glen == 1) {
+                const int mi  = grp_mi_[g][0];
+                const int tok = mb_->miss_pair[mi] / TOPK;
+                const int8_t*  lat_xq = mb_->lat_xq + (size_t) tok * MOE_LATENT;
+                const float*   lat_xd = mb_->lat_xd + (size_t) tok * EXP_UP_NB;
+                const int8_t*  lat_sw = tok_lat_swiz_[tok];
+                const int32_t* s12    = tok_sum_x12_[tok];
+
+                float vals[32];
+                float amax = 0.0f;
+                for (int j = 0; j < 32; ++j) {
+                    const int r = b * 32 + j;
+                    const uint8_t* qs_row = up_slab + (size_t) r * EXP_UP_QS_ROW_BYTES;
+                    const uint8_t* sc_row = up_sc + (size_t) r * EXP_UP_NB;
 #if (defined(__x86_64__) || defined(_M_X64)) && (defined(__GNUC__) || defined(__clang__)) && !defined(__HIP_DEVICE_COMPILE__) && !defined(__CUDA_ARCH__)
-                const float dot = vnni
-                    ? cpu_mxfp4_detail::dot_mxfp4_q8_avx512vnni(qs_row, sc_row, lat_sw, lat_xd, s12, EXP_UP_NB)
-                    : cpu_mxfp4_detail::dot_mxfp4_q8_scalar(qs_row, sc_row, lat_xq, lat_xd, EXP_UP_NB);
+                    const float dot = vnni
+                        ? cpu_mxfp4_detail::dot_mxfp4_q8_avx512vnni(qs_row, sc_row, lat_sw, lat_xd, s12, EXP_UP_NB)
+                        : cpu_mxfp4_detail::dot_mxfp4_q8_scalar(qs_row, sc_row, lat_xq, lat_xd, EXP_UP_NB);
 #else
-                const float dot = cpu_mxfp4_detail::dot_mxfp4_q8_scalar(qs_row, sc_row, lat_xq, lat_xd, EXP_UP_NB);
+                    const float dot = cpu_mxfp4_detail::dot_mxfp4_q8_scalar(qs_row, sc_row, lat_xq, lat_xd, EXP_UP_NB);
 #endif
-                const float v = clamped_relu_sqr(dot);
-                vals[j] = v;
-                if (v > amax) amax = v;
-            }
-            const float d = amax * (1.0f / 255.0f);
-            const float inv_d = (amax > 0.0f) ? (255.0f / amax) : 0.0f;
-            h_d_[mi][b] = d;
-            uint8_t* dst = h_u8_[mi] + (size_t) b * 32;
-            for (int j = 0; j < 32; ++j) {
-                int q = (int) std::lrintf(vals[j] * inv_d);
-                if (q < 0) q = 0;
-                if (q > 255) q = 255;
-                dst[j] = (uint8_t) q;
+                    const float v = clamped_relu_sqr(dot);
+                    vals[j] = v;
+                    if (v > amax) amax = v;
+                }
+                const float d = amax * (1.0f / 255.0f);
+                const float inv_d = (amax > 0.0f) ? (255.0f / amax) : 0.0f;
+                h_d_[mi][b] = d;
+                uint8_t* dst = h_u8_[mi] + (size_t) b * 32;
+                for (int j = 0; j < 32; ++j) {
+                    int q = (int) std::lrintf(vals[j] * inv_d);
+                    if (q < 0) q = 0;
+                    if (q > 255) q = 255;
+                    dst[j] = (uint8_t) q;
+                }
+            } else {
+                float vals[MAX_VERIFY_B][32];
+                float amax[MAX_VERIFY_B]{};
+                for (int j = 0; j < 32; ++j) {
+                    const int r = b * 32 + j;
+                    const uint8_t* qs_row = up_slab + (size_t) r * EXP_UP_QS_ROW_BYTES;
+                    const uint8_t* sc_row = up_sc + (size_t) r * EXP_UP_NB;
+                    for (int k = 0; k < glen; ++k) {
+                        const int mi  = grp_mi_[g][k];
+                        const int tok = mb_->miss_pair[mi] / TOPK;
+                        const int8_t*  lat_xq = mb_->lat_xq + (size_t) tok * MOE_LATENT;
+                        const float*   lat_xd = mb_->lat_xd + (size_t) tok * EXP_UP_NB;
+                        const int8_t*  lat_sw = tok_lat_swiz_[tok];
+                        const int32_t* s12    = tok_sum_x12_[tok];
+#if (defined(__x86_64__) || defined(_M_X64)) && (defined(__GNUC__) || defined(__clang__)) && !defined(__HIP_DEVICE_COMPILE__) && !defined(__CUDA_ARCH__)
+                        const float dot = vnni
+                            ? cpu_mxfp4_detail::dot_mxfp4_q8_avx512vnni(qs_row, sc_row, lat_sw, lat_xd, s12, EXP_UP_NB)
+                            : cpu_mxfp4_detail::dot_mxfp4_q8_scalar(qs_row, sc_row, lat_xq, lat_xd, EXP_UP_NB);
+#else
+                        const float dot = cpu_mxfp4_detail::dot_mxfp4_q8_scalar(qs_row, sc_row, lat_xq, lat_xd, EXP_UP_NB);
+#endif
+                        const float v = clamped_relu_sqr(dot);
+                        vals[k][j] = v;
+                        if (v > amax[k]) amax[k] = v;
+                    }
+                }
+                for (int k = 0; k < glen; ++k) {
+                    const int mi = grp_mi_[g][k];
+                    const float d = amax[k] * (1.0f / 255.0f);
+                    const float inv_d = (amax[k] > 0.0f) ? (255.0f / amax[k]) : 0.0f;
+                    h_d_[mi][b] = d;
+                    uint8_t* dst = h_u8_[mi] + (size_t) b * 32;
+                    for (int j = 0; j < 32; ++j) {
+                        int q = (int) std::lrintf(vals[k][j] * inv_d);
+                        if (q < 0) q = 0;
+                        if (q > 255) q = 255;
+                        dst[j] = (uint8_t) q;
+                    }
+                }
             }
         }
         // Simple spin barrier between Up and Down phases
@@ -388,30 +433,52 @@ private:
             phase_arrive();
         }
 
-        // Phase 2: Down * weight across (miss, row_chunk_16) in parallel
+        // Phase 2: Down * weight grouped by unique expert slab across (group, row_chunk_16)
         constexpr int DN_CHUNKS = MOE_LATENT / 16;  // 48
-        const int total_dn = n_miss * DN_CHUNKS;
+        const int total_dn = n_grp * DN_CHUNKS;
         for (int idx = wi; idx < total_dn; idx += n_workers_) {
-            const int mi = idx / DN_CHUNKS;
+            const int g  = idx / DN_CHUNKS;
             const int r0 = (idx % DN_CHUNKS) * 16;
-            const uint64_t off = mb_->miss_off[mi];
+            const uint64_t off = grp_off_[g];
             if (off + EXP_SLOT_BYTES > h_pool_bytes_) continue;
-            const float w = mb_->miss_w[mi];
+            const int glen = grp_len_[g];
             const uint8_t* dn_slab = h_pool_ + off + EXP_UP_BYTES;
             const uint8_t* dn_sc   = dn_slab + EXP_DN_QS_BYTES;
-            float* out = mb_->out_y + (size_t) mi * MOE_LATENT + r0;
-            for (int j = 0; j < 16; ++j) {
-                const int r = r0 + j;
-                const uint8_t* qs_row = dn_slab + (size_t) r * EXP_DN_QS_ROW_BYTES;
-                const uint8_t* sc_row = dn_sc + (size_t) r * EXP_DN_NB;
+            if (glen == 1) {
+                const int mi = grp_mi_[g][0];
+                const float w = mb_->miss_w[mi];
+                float* out = mb_->out_y + (size_t) mi * MOE_LATENT + r0;
+                for (int j = 0; j < 16; ++j) {
+                    const int r = r0 + j;
+                    const uint8_t* qs_row = dn_slab + (size_t) r * EXP_DN_QS_ROW_BYTES;
+                    const uint8_t* sc_row = dn_sc + (size_t) r * EXP_DN_NB;
 #if (defined(__x86_64__) || defined(_M_X64)) && (defined(__GNUC__) || defined(__clang__)) && !defined(__HIP_DEVICE_COMPILE__) && !defined(__CUDA_ARCH__)
-                const float dot = vnni
-                    ? cpu_mxfp4_detail::dot_mxfp4_u8_avx512vnni(qs_row, sc_row, h_swiz_[mi], h_d_[mi], EXP_DN_NB)
-                    : cpu_mxfp4_detail::dot_mxfp4_u8_scalar(qs_row, sc_row, h_u8_[mi], h_d_[mi], EXP_DN_NB);
+                    const float dot = vnni
+                        ? cpu_mxfp4_detail::dot_mxfp4_u8_avx512vnni(qs_row, sc_row, h_swiz_[mi], h_d_[mi], EXP_DN_NB)
+                        : cpu_mxfp4_detail::dot_mxfp4_u8_scalar(qs_row, sc_row, h_u8_[mi], h_d_[mi], EXP_DN_NB);
 #else
-                const float dot = cpu_mxfp4_detail::dot_mxfp4_u8_scalar(qs_row, sc_row, h_u8_[mi], h_d_[mi], EXP_DN_NB);
+                    const float dot = cpu_mxfp4_detail::dot_mxfp4_u8_scalar(qs_row, sc_row, h_u8_[mi], h_d_[mi], EXP_DN_NB);
 #endif
-                out[j] = dot * w;
+                    out[j] = dot * w;
+                }
+            } else {
+                for (int j = 0; j < 16; ++j) {
+                    const int r = r0 + j;
+                    const uint8_t* qs_row = dn_slab + (size_t) r * EXP_DN_QS_ROW_BYTES;
+                    const uint8_t* sc_row = dn_sc + (size_t) r * EXP_DN_NB;
+                    for (int k = 0; k < glen; ++k) {
+                        const int mi = grp_mi_[g][k];
+                        const float w = mb_->miss_w[mi];
+#if (defined(__x86_64__) || defined(_M_X64)) && (defined(__GNUC__) || defined(__clang__)) && !defined(__HIP_DEVICE_COMPILE__) && !defined(__CUDA_ARCH__)
+                        const float dot = vnni
+                            ? cpu_mxfp4_detail::dot_mxfp4_u8_avx512vnni(qs_row, sc_row, h_swiz_[mi], h_d_[mi], EXP_DN_NB)
+                            : cpu_mxfp4_detail::dot_mxfp4_u8_scalar(qs_row, sc_row, h_u8_[mi], h_d_[mi], EXP_DN_NB);
+#else
+                        const float dot = cpu_mxfp4_detail::dot_mxfp4_u8_scalar(qs_row, sc_row, h_u8_[mi], h_d_[mi], EXP_DN_NB);
+#endif
+                        mb_->out_y[(size_t) mi * MOE_LATENT + r] = dot * w;
+                    }
+                }
             }
         }
     }
@@ -476,6 +543,24 @@ private:
                 }
             }
             if (cur_n_miss_ > 0 && cur_n_miss_ <= CpuMoeMailbox::MAX_PAIRS) {
+                // Group misses by unique expert slab offset so DDR5 weights are read once per expert across batch B.
+                int n_grp = 0;
+                for (int mi = 0; mi < cur_n_miss_; ++mi) {
+                    const uint64_t off = mb_->miss_off[mi];
+                    int found = -1;
+                    for (int g = 0; g < n_grp; ++g) {
+                        if (grp_off_[g] == off) { found = g; break; }
+                    }
+                    if (found >= 0 && grp_len_[found] < MAX_VERIFY_B) {
+                        grp_mi_[found][grp_len_[found]++] = mi;
+                    } else {
+                        grp_off_[n_grp] = off;
+                        grp_mi_[n_grp][0] = mi;
+                        grp_len_[n_grp] = 1;
+                        ++n_grp;
+                    }
+                }
+                cur_n_grp_ = n_grp;
                 bar_cnt_.store(0, std::memory_order_relaxed);
                 if (n_workers_ > 1) {
                     sub_pending_.store(n_workers_ - 1, std::memory_order_release);
@@ -499,6 +584,10 @@ private:
     int n_workers_ = 1;
     uint64_t last_seq_ = 0;
     int cur_n_miss_ = 0;
+    int cur_n_grp_  = 0;
+    uint64_t grp_off_[CpuMoeMailbox::MAX_PAIRS]{};
+    int grp_mi_[CpuMoeMailbox::MAX_PAIRS][MAX_VERIFY_B]{};
+    int grp_len_[CpuMoeMailbox::MAX_PAIRS]{};
 
     std::atomic<bool> quit_{false};
     std::atomic<bool> active_{false};
