@@ -285,6 +285,14 @@ GenReq parse_gen(const std::string& line) {
             parse_id_token(tok, r.ids);
         }
     }
+    if (!std::isfinite(r.sp.temperature) || r.sp.temperature < 0.0f) r.sp.temperature = 0.0f;
+    if (!std::isfinite(r.sp.top_p) || r.sp.top_p <= 0.0f || r.sp.top_p > 1.0f) r.sp.top_p = 1.0f;
+    if (!std::isfinite(r.sp.min_p) || r.sp.min_p < 0.0f || r.sp.min_p > 1.0f) r.sp.min_p = 0.0f;
+    if (r.sp.top_k < 0) r.sp.top_k = 0;
+    if (!std::isfinite(r.sp.repeat_penalty) || r.sp.repeat_penalty <= 0.0f) r.sp.repeat_penalty = 1.0f;
+    if (!std::isfinite(r.sp.presence_penalty)) r.sp.presence_penalty = 0.0f;
+    if (!std::isfinite(r.sp.frequency_penalty)) r.sp.frequency_penalty = 0.0f;
+    if (r.sp.repeat_last_n < 1) r.sp.repeat_last_n = 1;
     if (r.max_new == 0) r.prefill_only = true;
     return r;
 }
@@ -336,10 +344,11 @@ int main(int argc, char** argv) {
             " eos=" + std::to_string(model.eos_id()));
         say("READY " + std::to_string(args.max_ctx) + " stop");
 
-        // Session-persistent lookup drafters avoid rebuilding the SAM index from scratch on prefix-reused turns
+        // Session-persistent lookup drafters avoid rebuilding the SAM index from scratch on prefix-reused turns;
+        // session_drafter_hist records the exact token sequence committed into session_v3/session_bigram.
         std::optional<fnx::LookupV3> session_v3;
         std::optional<BigramFallbackDrafter> session_bigram;
-        bool session_drafter_synced = false;
+        std::vector<int> session_drafter_hist;
 
         std::atomic<bool> cancel{false};
         std::thread gen_thread;
@@ -364,7 +373,7 @@ int main(int argc, char** argv) {
                 cancel.store(true, std::memory_order_release);
                 join_gen();
                 engine.reset();
-                session_drafter_synced = false;
+                session_drafter_hist.clear();
                 say("OK");
             } else if (line == "VRAM" || line.rfind("VRAM ", 0) == 0) {
                 // Non-blocking telemetry: NcExpertCache hit/miss/swap counters are atomic and safe to read during GEN
@@ -430,12 +439,12 @@ int main(int argc, char** argv) {
                         const double prompt_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
 
                         if (cancel.load(std::memory_order_acquire) || processed < (int) req.ids.size()) {
-                            session_drafter_synced = false;
+                            session_drafter_hist.clear();
                             say(format_done(0, processed, prompt_ms, 0.0, "cancel", reused));
                             return;
                         }
                         if (req.prefill_only || req.max_new == 0) {
-                            session_drafter_synced = false;
+                            session_drafter_hist.clear();
                             say(format_done(0, processed, prompt_ms, 0.0, "stop", reused));
                             return;
                         }
@@ -459,28 +468,41 @@ int main(int argc, char** argv) {
                             if (args.lookup_bigram && args.lookup_bigram_k > 0 && !session_bigram) {
                                 session_bigram.emplace();
                             }
-                            if (!session_drafter_synced || reused == 0) {
+                            const bool exact_prefix =
+                                !session_drafter_hist.empty() &&
+                                session_drafter_hist.size() <= req.ids.size() &&
+                                std::equal(session_drafter_hist.begin(), session_drafter_hist.end(), req.ids.begin());
+                            if (!exact_prefix) {
                                 session_v3->sync_prompt(req.ids, fnx::nc::VOCAB);
                                 if (session_bigram) session_bigram->reset(req.ids);
-                            } else if (reused < (int) req.ids.size()) {
-                                const int delta = (int) req.ids.size() - reused;
-                                session_v3->append_committed(req.ids.data() + reused, delta, fnx::nc::VOCAB);
-                                if (session_bigram) session_bigram->append(req.ids.data() + reused, delta);
+                                session_drafter_hist = req.ids;
+                            } else if (session_drafter_hist.size() < req.ids.size()) {
+                                const size_t off = session_drafter_hist.size();
+                                const int delta = (int) (req.ids.size() - off);
+                                session_v3->append_committed(req.ids.data() + off, delta, fnx::nc::VOCAB);
+                                if (session_bigram) session_bigram->append(req.ids.data() + off, delta);
+                                session_drafter_hist.insert(session_drafter_hist.end(),
+                                                            req.ids.begin() + (ptrdiff_t) off, req.ids.end());
                             }
-                            session_drafter_synced = true;
                         } else {
-                            session_drafter_synced = false;
+                            session_drafter_hist.clear();
                         }
                         auto* v3 = (allow_spec && session_v3) ? &(*session_v3) : nullptr;
                         auto* bigram = (allow_spec && session_bigram) ? &(*session_bigram) : nullptr;
+                        auto commit_drafter_tok = [&](int tok) {
+                            if (v3) {
+                                v3->append_committed(&tok, 1, fnx::nc::VOCAB);
+                                if (bigram) bigram->append(&tok, 1);
+                                session_drafter_hist.push_back(tok);
+                            }
+                        };
                         const auto td0 = std::chrono::steady_clock::now();
 
                         // First token sampled directly from prompt logits
                         int x = engine.sample(req.sp, engine.history(), rng);
                         say("T " + std::to_string(x));
                         generated++;
-                        if (v3) v3->append_committed(&x, 1, fnx::nc::VOCAB);
-                        if (bigram) bigram->append(&x, 1);
+                        commit_drafter_tok(x);
                         if (is_eos(x)) {
                             finish = "stop";
                         } else if (engine.pos() >= engine.max_ctx()) {
@@ -531,8 +553,7 @@ int main(int argc, char** argv) {
                                     const int y = engine.sample(req.sp, engine.history(), rng);
                                     say("T " + std::to_string(y));
                                     generated++;
-                                    if (v3) v3->append_committed(&y, 1, fnx::nc::VOCAB);
-                                    if (bigram) bigram->append(&y, 1);
+                                    commit_drafter_tok(y);
                                     if (is_eos(y)) {
                                         finish = "stop";
                                         break;
@@ -573,8 +594,7 @@ int main(int argc, char** argv) {
                                     }
                                     say("T " + std::to_string(target));
                                     generated++;
-                                    if (v3) v3->append_committed(&target, 1, fnx::nc::VOCAB);
-                                    if (bigram) bigram->append(&target, 1);
+                                    commit_drafter_tok(target);
                                     if (ok) {
                                         accepted++;
                                         // Never keep EOS or the final max_new token in KV/GDP/MTP state
@@ -611,8 +631,7 @@ int main(int argc, char** argv) {
                                         : engine.verify_sample_step(K, -1, req.sp, row_hist_len, rng, dummy_ok);
                                     say("T " + std::to_string(bonus));
                                     generated++;
-                                    if (v3) v3->append_committed(&bonus, 1, fnx::nc::VOCAB);
-                                    if (bigram) bigram->append(&bonus, 1);
+                                    commit_drafter_tok(bonus);
                                     if (is_eos(bonus)) {
                                         finish = "stop";
                                         done_now = true;
@@ -653,7 +672,7 @@ int main(int argc, char** argv) {
                         const double decode_ms = std::chrono::duration<double, std::milli>(td1 - td0).count();
                         say(format_done(generated, processed, prompt_ms, decode_ms, finish, reused, drafts_accepted, drafts_offered));
                     } catch (const std::exception& ex) {
-                        session_drafter_synced = false;
+                        session_drafter_hist.clear();
                         say(std::string("ERR ") + ex.what());
                     }
                 });
