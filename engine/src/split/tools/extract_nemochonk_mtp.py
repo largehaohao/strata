@@ -114,7 +114,7 @@ def quantize_q8_0(arr_f32: np.ndarray) -> bytes:
     amax = np.max(np.abs(blks), axis=1)
     d = (amax / 127.0).astype(np.float16)
     d_f32 = d.astype(np.float32)[:, None]
-    inv = np.where(d_f32 > 0.0, 1.0 / d_f32, 0.0)
+    inv = np.divide(1.0, d_f32, out=np.zeros_like(d_f32), where=d_f32 > 0.0)
     qs = np.clip(np.rint(blks * inv), -127, 127).astype(np.int8)
 
     out = np.empty((blks.shape[0], 34), dtype=np.uint8)
@@ -177,7 +177,7 @@ def f32_to_ocp_mxfp4_ref(vals: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
 
 
 def dequant_ggml_mxfp4(raw: bytes, rows: int, K: int) -> np.ndarray:
-    """Reference GGML_TYPE_MXFP4 decoder (matches nc_model/nc_kernels kvalues/2 * 2^(e-127))."""
+    """Reference GGML_TYPE_MXFP4 decoder (matches nc_model/nc_kernels kvalues/2 * 2^(e-127), 255->0)."""
     kvalues_half = np.array([
         0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0,
         -0.0, -0.5, -1.0, -1.5, -2.0, -3.0, -4.0, -6.0,
@@ -185,7 +185,8 @@ def dequant_ggml_mxfp4(raw: bytes, rows: int, K: int) -> np.ndarray:
     nb = K // 32
     arr = np.frombuffer(raw, dtype=np.uint8).reshape(rows, nb, 17)
     exp = arr[:, :, 0].astype(np.int32)
-    sc = np.where(exp > 0, np.ldexp(1.0, exp - 127), 0.0).astype(np.float32)[:, :, None]
+    valid = (exp > 0) & (exp < 255)
+    sc = np.where(valid, np.ldexp(1.0, np.where(valid, exp - 127, 0)), 0.0).astype(np.float32)[:, :, None]
     qs = arr[:, :, 1:]
     out = np.empty((rows, nb, 32), dtype=np.float32)
     out[:, :, :16] = kvalues_half[qs & 0x0F] * sc
@@ -486,8 +487,9 @@ def make_synthetic_gguf(out_path: str) -> None:
 
 def run_self_test() -> None:
     rng = np.random.default_rng(12345)
-    # 1. Test BF16 -> Q8_0 roundtrip
+    # 1. Test BF16 -> Q8_0 roundtrip (including all-zero block without divide warning)
     x = rng.normal(0.0, 1.5, size=(128, 64)).astype(np.float32)
+    x[0, :32] = 0.0
     q8 = quantize_q8_0(x)
     assert len(q8) == (128 * 64 // 32) * 34
     arr = np.frombuffer(q8, dtype=np.uint8).reshape(-1, 34)
@@ -496,14 +498,17 @@ def run_self_test() -> None:
     deq = (qs * d).reshape(128, 64)
     max_q8_err = float(np.max(np.abs(deq - x)))
     assert max_q8_err < 0.08, f"Q8_0 roundtrip error too high: {max_q8_err}"
+    assert np.all(deq[0, :32] == 0.0)
 
-    # 2. Test OCP -> GGML MXFP4 nibble repacking against reference dequantization
+    # 2. Test OCP -> GGML MXFP4 nibble repacking against reference dequantization (incl. E8M0=255 sentinel)
     lut = np.array([0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0,
                     -0.0, -0.5, -1.0, -1.5, -2.0, -3.0, -4.0, -6.0], dtype=np.float32)
     rows, K = 8, 96
     idx = rng.integers(0, 16, size=(rows, K), dtype=np.uint8)
     s_u8 = rng.integers(124, 130, size=(rows, K // 32), dtype=np.uint8)
-    sc = np.ldexp(1.0, s_u8.astype(np.int32) - 127).astype(np.float32)
+    s_u8[0, 0] = 255
+    valid = (s_u8 > 0) & (s_u8 < 255)
+    sc = np.where(valid, np.ldexp(1.0, np.where(valid, s_u8.astype(np.int32) - 127, 0)), 0.0).astype(np.float32)
     ref_vals = lut[idx] * np.repeat(sc, 32, axis=1)
     # Encode in OCP interleaved nibble layout: byte j = (x[2j] | (x[2j+1] << 4))
     idx_b = idx.reshape(rows, K // 32, 32)
@@ -512,6 +517,7 @@ def run_self_test() -> None:
     ggml_raw = ocp_mxfp4_to_ggml(ocp_w, s_u8)
     got_vals = dequant_ggml_mxfp4(ggml_raw, rows, K)
     assert np.array_equal(got_vals, ref_vals), f"OCP->GGML MXFP4 nibble mismatch!"
+    assert np.all(got_vals[0, :32] == 0.0)
 
     # 3. Test GGUF v3 header + tensor alignment write
     import tempfile

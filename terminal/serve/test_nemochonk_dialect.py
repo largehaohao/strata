@@ -117,6 +117,31 @@ class NemoChonkDialectTests(unittest.TestCase):
         self.assertEqual(calls[1].name, "calc")
         self.assertEqual(calls[1].arguments, {"x": 42})
 
+    def test_truncated_and_malformed_tool_calls_close_cleanly(self):
+        # 1. Truncated mid-JSON args at final=True must close XML tags cleanly
+        d = nemochonk_dialect.NemoChonkDialect()
+        out = d.feed("[TOOL_CALLS]read_file[ARGS]{\"path\": \"unclosed", final=True)
+        self.assertIn("<tool_call>\n<function=read_file>\n<arguments>{\"path\": \"unclosed", out)
+        self.assertTrue(out.endswith("</arguments>\n</function>\n</tool_call>"))
+        self.assertEqual(d.state, "text")
+
+        # 2. Truncated mid-name at final=True emits well-formed closed tool_call XML
+        d2 = nemochonk_dialect.NemoChonkDialect()
+        out2 = d2.feed("[TOOL_CALLS]ping", final=True)
+        self.assertEqual(out2, "<tool_call>\n<function=ping>\n<arguments>{}</arguments>\n</function>\n</tool_call>")
+        self.assertEqual(d2.state, "text")
+
+        # 3. Non-JSON args followed by a valid tool call keep raw args inside <arguments> without leaking
+        d3 = nemochonk_dialect.NemoChonkDialect()
+        raw = "[TOOL_CALLS]bad[ARGS]not_json_value[TOOL_CALLS]calc[ARGS]{\"x\": 7}"
+        parts = []
+        for i in range(0, len(raw), 4):
+            parts.append(d3.feed(raw[i:i + 4]))
+        parts.append(d3.feed("", final=True))
+        translated = "".join(parts)
+        self.assertIn("<function=bad>\n<arguments>not_json_value</arguments>\n</function>\n</tool_call>", translated)
+        self.assertIn("<function=calc>\n<arguments>{\"x\": 7}</arguments>\n</function>\n</tool_call>", translated)
+
 
 if __name__ == "__main__":
     unittest.main()

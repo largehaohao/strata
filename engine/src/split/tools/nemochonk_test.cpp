@@ -8,6 +8,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <limits>
 #include <numeric>
 #include <random>
 #include <string>
@@ -37,12 +38,13 @@ void test_gguf_mxfp4_type() {
 }
 
 void test_mxfp4_math() {
-    // e8m0_to_fp32_half: x = 127 => 2^(127-127)/2 = 0.5f; x = 128 => 1.0f; x = 129 => 2.0f
+    // e8m0_to_fp32_half: x = 127 => 2^(127-127)/2 = 0.5f; x = 128 => 1.0f; x = 129 => 2.0f; x = 255 => 0.0f (NaN sentinel)
     assert(approx(e8m0_to_fp32_half(127), 0.5f, 1e-7f));
     assert(approx(e8m0_to_fp32_half(128), 1.0f, 1e-7f));
     assert(approx(e8m0_to_fp32_half(129), 2.0f, 1e-7f));
     assert(e8m0_to_fp32_half(0) > 0.0f && std::isfinite(e8m0_to_fp32_half(0)));
     assert(e8m0_to_fp32_half(254) > 0.0f && std::isfinite(e8m0_to_fp32_half(254)));
+    assert(e8m0_to_fp32_half(255) == 0.0f);
 
     // Build 2 MXFP4 blocks (64 elements) and compare dot_mxfp4_f32_host against explicit dequant + FP64 dot
     std::mt19937 rng(42);
@@ -62,7 +64,27 @@ void test_mxfp4_math() {
     for (int i = 0; i < 64; ++i) ref += (double) deq[i] * (double) x[i];
     const float got = dot_mxfp4_f32_host(raw, x, 64);
     assert(approx(got, (float) ref, 1e-5f));
-    std::printf("  [PASS] MXFP4 E8M0 + E2M1 dequant & dot product\n");
+    std::printf("  [PASS] MXFP4 E8M0 + E2M1 dequant & dot product (incl. E8M0=255 sentinel)\n");
+}
+
+void test_fp32_to_fp16_host_rne_and_monotonic() {
+    // Monotonic finite saturation: 65504, 65520 (0x477FE000), 65536 all saturate to 0x7BFF (never Inf)
+    assert(fp32_to_fp16_host(65504.0f) == 0x7BFFu);
+    assert(fp32_to_fp16_host(65520.0f) == 0x7BFFu);
+    assert(fp32_to_fp16_host(65536.0f) == 0x7BFFu);
+    assert(fp32_to_fp16_host(-65520.0f) == 0xFBFFu);
+    // True Inf and NaN still preserved
+    assert(fp32_to_fp16_host(std::numeric_limits<float>::infinity()) == 0x7C00u);
+    assert(fp32_to_fp16_host(-std::numeric_limits<float>::infinity()) == 0xFC00u);
+    assert((fp32_to_fp16_host(std::numeric_limits<float>::quiet_NaN()) & 0x7FFFu) > 0x7C00u);
+    // Subnormal RNE boundaries
+    auto bits_to_f = [](uint32_t b) { float f; std::memcpy(&f, &b, 4); return f; };
+    assert(fp32_to_fp16_host(bits_to_f(0x33000000u)) == 0x0000u);  // 2^-25 exact tie -> round to even 0
+    assert(fp32_to_fp16_host(bits_to_f(0x33000001u)) == 0x0001u);  // > 2^-25 -> smallest subnormal 2^-24
+    assert(fp32_to_fp16_host(bits_to_f(0x387FA000u)) == 0x03FEu);  // tie to even 0x03FE
+    assert(fp32_to_fp16_host(bits_to_f(0x387FE000u)) == 0x0400u);  // tie to even -> carries to normal 2^-14
+    assert(fp32_to_fp16_host(-0.0f) == 0x8000u);
+    std::printf("  [PASS] fp32_to_fp16_host monotonic finite clamp & subnormal RNE\n");
 }
 
 void test_overflow_safe_activations() {
@@ -342,6 +364,7 @@ int main() {
     std::printf("Running split_nemochonk_test...\n");
     test_gguf_mxfp4_type();
     test_mxfp4_math();
+    test_fp32_to_fp16_host_rne_and_monotonic();
     test_overflow_safe_activations();
     test_clamped_relu_sqr();
     test_hc_3stream();

@@ -23,7 +23,7 @@ void ck(cudaError_t e, const char* what) {
 
 void* dev_alloc(NcCardW& cw, size_t bytes) {
     void* p = nullptr;
-    ck(cudaMalloc(&p, bytes), "cudaMalloc");
+    ck(cudaMalloc((void**) &p, bytes), "cudaMalloc");
     cw.dev_allocs.push_back(p);
     cw.static_vram_bytes += bytes;
     return p;
@@ -47,11 +47,14 @@ float* upload_f32(NcCardW& cw, const fnx::Tensor& t, size_t offset_elems = 0, si
     return d;
 }
 
-uint16_t* upload_f32_as_f16(NcCardW& cw, const fnx::Tensor& t) {
+uint16_t* upload_f32_as_f16(NcCardW& cw, const fnx::Tensor& t, size_t expect_elems = 0) {
     if (t.type != fnx::T_F32) {
         throw std::runtime_error("nemochonk: expected F32 tensor for " + t.name);
     }
     const size_t total = (size_t) t.ne[0] * (size_t) t.nrows();
+    if (total == 0 || (expect_elems > 0 && total != expect_elems)) {
+        throw std::runtime_error("nemochonk: unexpected F32 element count for " + t.name);
+    }
     std::vector<uint16_t> h16(total);
     const float* src = reinterpret_cast<const float*>(t.data);
     for (size_t i = 0; i < total; ++i) {
@@ -435,7 +438,7 @@ void NcModel::load_card(int c, const fnx::Gguf& g, int max_ctx, const fnx::Gguf*
             lw.hc_moe_read      = read_hc_vec3(g.t(p + "hc_moe_read.weight"));
             lw.ffn_pre_exp_norm = upload_f32(cw, g.t(p + "ffn_pre_exp_norm.weight"));
             lw.ffn_routed_norm  = upload_f32(cw, g.t(p + "ffn_routed_norm.weight"));
-            lw.ffn_gate_inp     = upload_f32_as_f16(cw, g.t(p + "ffn_gate_inp.weight"));
+            lw.ffn_gate_inp     = upload_f32_as_f16(cw, g.t(p + "ffn_gate_inp.weight"), (size_t) NEXP * N);
             lw.exp_probs_b      = upload_f32(cw, g.t(p + "exp_probs_b.bias"));
             lw.ffn_latent_down  = upload_q8_rows(cw, g.t(p + "ffn_latent_down.weight"), 0, MOE_LATENT);
             lw.ffn_latent_up    = upload_q8_rows(cw, g.t(p + "ffn_latent_up.weight"), 0, N);
@@ -491,14 +494,17 @@ void NcModel::load_card(int c, const fnx::Gguf& g, int max_ctx, const fnx::Gguf*
     if (ec.n_vram_slots > 0) {
         ck(cudaMalloc((void**) &ec.d_pool, (size_t) ec.n_vram_slots * EXP_SLOT_BYTES), "cudaMalloc(ecache_vram)");
     }
+    bool hpool_noncoherent = false;
     if (ec.n_host_slots > 0) {
         const size_t host_pool_bytes = (size_t) ec.n_host_slots * EXP_SLOT_BYTES;
         unsigned hpool_flags = cudaHostAllocMapped | cudaHostAllocPortable;
 #if defined(__HIP_PLATFORM_AMD__) || defined(FNX_HIP)
-        // Per-card spill pool is never mutated by CPU after load; NonCoherent (without Mapped!)
-        // enables RX 7900 XTX L1/L2/96MB MALL caching on spilled experts.
+        // ec.h_pool is never mutated by CPU after load; all D2H swaps are GPU-stream ordered
+        // with event/stream barriers (verified 0/800 mismatches on gfx1100 across eager & HIP Graph).
+        // NonCoherent enables RX 7900 XTX L1/L2/96MB MALL caching on spilled experts (set =0 to force coherent-mapped).
         if (env_long("FNX_EXPERT_HOST_CACHE", 1) != 0) {
             hpool_flags = hipHostMallocNonCoherent;
+            hpool_noncoherent = true;
         }
 #endif
         ck(cudaHostAlloc((void**) &ec.h_pool, host_pool_bytes, hpool_flags),
@@ -597,25 +603,34 @@ void NcModel::load_card(int c, const fnx::Gguf& g, int max_ctx, const fnx::Gguf*
     }
 
     std::fprintf(stderr,
-                 "nemochonk: card %d (dev %d) loaded — static=%.2f GiB, experts=%d/%d in VRAM (%.2f GiB / %.1f%%), spill_GTT=%.2f GiB\n",
+                 "nemochonk: card %d (dev %d) loaded — static=%.2f GiB, experts=%d/%d in VRAM (%.2f GiB / %.1f%%), spill_GTT=%.2f GiB (%s)\n",
                  c, cw.dev,
                  (double) cw.static_vram_bytes / (1024.0 * 1024.0 * 1024.0),
                  ec.n_vram_slots, ec.total_experts,
                  (double) ((size_t) ec.n_vram_slots * EXP_SLOT_BYTES) / (1024.0 * 1024.0 * 1024.0),
                  ec.total_experts > 0 ? 100.0 * ec.n_vram_slots / ec.total_experts : 0.0,
-                 (double) ((size_t) ec.n_host_slots * EXP_SLOT_BYTES) / (1024.0 * 1024.0 * 1024.0));
+                 (double) ((size_t) ec.n_host_slots * EXP_SLOT_BYTES) / (1024.0 * 1024.0 * 1024.0),
+                 hpool_noncoherent ? "noncoherent-cached" : "coherent-mapped");
 }
 
 void NcModel::load_mtp_card(int c, const fnx::Gguf& mg, int mtp_vram_slots) {
+    if constexpr (NCARD != 2) {
+        throw std::runtime_error("nemochonk-mtp: native MTP currently requires NCARD == 2");
+    }
     NcCardW& cw = cards_[c];
     NcMtpCardW& mw = cw.mtp;
     mw.loaded = true;
     mw.ep_vram_slots = std::max(0, std::min(NEXP, mtp_vram_slots));
 
+    const fnx::Tensor& t_lin = mg.t("mtp.linear.weight");
+    if (t_lin.ne[0] != 2 * N || t_lin.ne[1] != N) {
+        throw std::runtime_error("nemochonk-mtp: unexpected mtp.linear.weight shape");
+    }
+
     mw.norm_e      = upload_f32(cw, mg.t("mtp.norm_e.weight"));
     mw.norm_h      = upload_f32(cw, mg.t("mtp.norm_h.weight"));
     mw.norm_out    = upload_f32(cw, mg.t("mtp.norm.weight"));
-    mw.linear_half = upload_q8_cols(cw, mg.t("mtp.linear.weight"), c * N, N);
+    mw.linear_half = upload_q8_cols(cw, t_lin, c * N, N);
 
     mw.attn_norm    = upload_f32(cw, mg.t("mtp.0.attn_norm.weight"));
     mw.mqa_wq       = upload_q8_rows(cw, mg.t("mtp.0.attn_q.weight"), c * N_HEAD_CARD * HD, N_HEAD_CARD * HD);
@@ -633,7 +648,7 @@ void NcModel::load_mtp_card(int c, const fnx::Gguf& mg, int mtp_vram_slots) {
     mw.ffn_norm         = upload_f32(cw, mg.t("mtp.0.ffn_norm.weight"));
     mw.ffn_pre_exp_norm = upload_f32(cw, mg.t("mtp.0.ffn_pre_exp_norm.weight"));
     mw.ffn_routed_norm  = upload_f32(cw, mg.t("mtp.0.ffn_routed_norm.weight"));
-    mw.ffn_gate_inp     = upload_f32_as_f16(cw, mg.t("mtp.0.ffn_gate_inp.weight"));
+    mw.ffn_gate_inp     = upload_f32_as_f16(cw, mg.t("mtp.0.ffn_gate_inp.weight"), (size_t) NEXP * N);
     mw.exp_probs_b      = upload_f32(cw, mg.t("mtp.0.exp_probs_b.bias"));
     mw.ffn_latent_down  = upload_q8_rows(cw, mg.t("mtp.0.ffn_latent_down.weight"), 0, MOE_LATENT);
     mw.ffn_latent_up    = upload_q8_rows(cw, mg.t("mtp.0.ffn_latent_up.weight"), 0, N);
@@ -655,6 +670,7 @@ void NcModel::load_mtp_card(int c, const fnx::Gguf& mg, int mtp_vram_slots) {
     if (h_cnt > 0) {
         unsigned hpool_flags = cudaHostAllocMapped | cudaHostAllocPortable;
 #if defined(__HIP_PLATFORM_AMD__) || defined(FNX_HIP)
+        // MTP spill pool is strictly read-only after load, so NonCoherent caching is safe here.
         if (env_long("FNX_EXPERT_HOST_CACHE", 1) != 0) {
             hpool_flags = hipHostMallocNonCoherent;
         }
@@ -712,53 +728,77 @@ void NcModel::load_mtp_card(int c, const fnx::Gguf& mg, int mtp_vram_slots) {
                  c, mw.ep_vram_slots, h_cnt, (double) ((size_t) h_cnt * EXP_SLOT_BYTES) / (1024.0 * 1024.0));
 }
 
+void NcModel::cleanup_resources() noexcept {
+    for (int c = 0; c < NCARD; ++c) {
+        auto& cw = cards_[c];
+        const bool has_any = !cw.dev_allocs.empty() || cw.ecache.d_pool || cw.ecache.h_pool ||
+                             cw.ecache.h_ep_up || cw.ecache.h_ep_dn || cw.mtp.ep_hpool;
+        if (has_any) {
+            (void) cudaSetDevice(cw.dev);
+        }
+        for (void* p : cw.dev_allocs) (void) cudaFree(p);
+        cw.dev_allocs.clear();
+        if (cw.ecache.d_pool) { (void) cudaFree(cw.ecache.d_pool); cw.ecache.d_pool = nullptr; }
+        if (cw.ecache.h_pool) { (void) cudaFreeHost(cw.ecache.h_pool); cw.ecache.h_pool = nullptr; }
+        if (cw.ecache.h_ep_up) { (void) cudaFreeHost(cw.ecache.h_ep_up); cw.ecache.h_ep_up = nullptr; }
+        if (cw.ecache.h_ep_dn) { (void) cudaFreeHost(cw.ecache.h_ep_dn); cw.ecache.h_ep_dn = nullptr; }
+        if (cw.mtp.ep_hpool) { (void) cudaFreeHost(cw.mtp.ep_hpool); cw.mtp.ep_hpool = nullptr; }
+    }
+    if (embd_host_) { (void) cudaFreeHost(embd_host_); embd_host_ = nullptr; }
+}
+
 NcModel::NcModel(const std::string& gguf_path, const int devs[NCARD], int max_ctx,
                  const std::string& mtp_gguf_path) {
     if (max_ctx <= 0) {
         throw std::runtime_error("nemochonk: max_ctx must be positive");
     }
-    fnx::Gguf g(gguf_path);
-    parse_arch(g);
+    try {
+        fnx::Gguf g(gguf_path);
+        parse_arch(g);
 
-    std::unique_ptr<fnx::Gguf> mtp_g;
-    if (!mtp_gguf_path.empty()) {
-        mtp_g = std::make_unique<fnx::Gguf>(mtp_gguf_path);
-        has_mtp_ = true;
-    }
+        std::unique_ptr<fnx::Gguf> mtp_g;
+        if (!mtp_gguf_path.empty()) {
+            mtp_g = std::make_unique<fnx::Gguf>(mtp_gguf_path);
+            has_mtp_ = true;
+        }
 
-    // Put token_embd in mapped pinned host RAM (0.86 GB, read once per token: zero VRAM cost on both cards)
-    const fnx::Tensor& embd = g.t("token_embd.weight");
-    if (embd.type != fnx::T_Q8_0 || embd.ne[0] != N || embd.ne[1] != VOCAB) {
-        throw std::runtime_error("nemochonk: unexpected token_embd.weight shape or type");
-    }
-    ck(cudaSetDevice(devs[0]), "cudaSetDevice(0)");
-    ck(cudaHostAlloc((void**) &embd_host_, embd.nbytes, cudaHostAllocMapped | cudaHostAllocPortable), "cudaHostAlloc(token_embd)");
-    std::memcpy(embd_host_, embd.data, embd.nbytes);
+        // Put token_embd in mapped pinned host RAM (0.86 GB, read once per token: zero VRAM cost on both cards)
+        const fnx::Tensor& embd = g.t("token_embd.weight");
+        if (embd.type != fnx::T_Q8_0 || embd.ne[0] != N || embd.ne[1] != VOCAB) {
+            throw std::runtime_error("nemochonk: unexpected token_embd.weight shape or type");
+        }
+        ck(cudaSetDevice(devs[0]), "cudaSetDevice(0)");
+        ck(cudaHostAlloc((void**) &embd_host_, embd.nbytes, cudaHostAllocMapped | cudaHostAllocPortable), "cudaHostAlloc(token_embd)");
+        std::memcpy(embd_host_, embd.data, embd.nbytes);
 
-    for (int c = 0; c < NCARD; ++c) {
-        cards_[c].dev = devs[c];
-        ck(cudaSetDevice(devs[c]), "cudaSetDevice");
-        void* dp = nullptr;
-        ck(cudaHostGetDevicePointer(&dp, embd_host_, 0), "cudaHostGetDevicePointer(token_embd)");
-        embd_dev_ptr_[c] = static_cast<const uint8_t*>(dp);
-    }
+        for (int c = 0; c < NCARD; ++c) {
+            cards_[c].dev = devs[c];
+            ck(cudaSetDevice(devs[c]), "cudaSetDevice");
+            void* dp = nullptr;
+            ck(cudaHostGetDevicePointer(&dp, embd_host_, 0), "cudaHostGetDevicePointer(token_embd)");
+            embd_dev_ptr_[c] = static_cast<const uint8_t*>(dp);
+        }
 
-    // Load both cards in parallel (mutex protects exception capture)
-    std::vector<std::thread> ths;
-    std::mutex err_mu;
-    std::exception_ptr err;
-    for (int c = 0; c < NCARD; ++c) {
-        ths.emplace_back([&, c]() {
-            try {
-                load_card(c, g, max_ctx, mtp_g.get());
-            } catch (...) {
-                std::lock_guard<std::mutex> lk(err_mu);
-                if (!err) err = std::current_exception();
-            }
-        });
+        // Load both cards in parallel (mutex protects exception capture)
+        std::vector<std::thread> ths;
+        std::mutex err_mu;
+        std::exception_ptr err;
+        for (int c = 0; c < NCARD; ++c) {
+            ths.emplace_back([&, c]() {
+                try {
+                    load_card(c, g, max_ctx, mtp_g.get());
+                } catch (...) {
+                    std::lock_guard<std::mutex> lk(err_mu);
+                    if (!err) err = std::current_exception();
+                }
+            });
+        }
+        for (auto& th : ths) th.join();
+        if (err) std::rethrow_exception(err);
+    } catch (...) {
+        cleanup_resources();
+        throw;
     }
-    for (auto& th : ths) th.join();
-    if (err) std::rethrow_exception(err);
 }
 
 NcModel::NcModel(TestTag, const NcArch& arch, const int devs[NCARD]) : arch_(arch) {
@@ -887,16 +927,7 @@ void NcModel::init_test_mtp() {
 }
 
 NcModel::~NcModel() {
-    for (int c = 0; c < NCARD; ++c) {
-        (void) cudaSetDevice(cards_[c].dev);
-        for (void* p : cards_[c].dev_allocs) (void) cudaFree(p);
-        if (cards_[c].ecache.d_pool) (void) cudaFree(cards_[c].ecache.d_pool);
-        if (cards_[c].ecache.h_pool) (void) cudaFreeHost(cards_[c].ecache.h_pool);
-        if (cards_[c].ecache.h_ep_up) (void) cudaFreeHost(cards_[c].ecache.h_ep_up);
-        if (cards_[c].ecache.h_ep_dn) (void) cudaFreeHost(cards_[c].ecache.h_ep_dn);
-        if (cards_[c].mtp.ep_hpool) (void) cudaFreeHost(cards_[c].mtp.ep_hpool);
-    }
-    if (embd_host_) (void) cudaFreeHost(embd_host_);
+    cleanup_resources();
 }
 
 void NcModel::record_prefill_hits(int c, int moe_idx, const int32_t* topk_ids, int k) {
@@ -926,7 +957,7 @@ void NcModel::record_prefill_hits(int c, int moe_idx, const int32_t* topk_ids, i
 void NcModel::finish_decode_step(int c, const int32_t* step_topk, void* stream_void, int B) {
     NcExpertCache& ec = cards_[c].ecache;
     if (ec.total_experts <= 0) return;
-    const int n_moe = arch_.n_moe_layers;
+    const int n_moe = std::min(arch_.n_moe_layers, NL);
     const int eff_b = std::max(1, std::min(B, MAX_VERIFY_B));
     const int per_layer = eff_b * TOPK;
     if (ec.n_vram_slots >= ec.total_experts) {
@@ -939,9 +970,10 @@ void NcModel::finish_decode_step(int c, const int32_t* step_topk, void* stream_v
         for (uint16_t& cnt : ec.exp_hits) cnt >>= 1;
     }
 
-    int all_cands[MAX_VERIFY_B * 28 * TOPK];
+    constexpr int MAX_STEP_SLOTS = MAX_VERIFY_B * NL * TOPK;
+    int all_cands[MAX_STEP_SLOTS];
     int n_all_cand = 0;
-    int pinned_slots[MAX_VERIFY_B * 28 * TOPK];
+    int pinned_slots[MAX_STEP_SLOTS];
     int n_pinned = 0;
     uint64_t step_hits = 0, step_miss = 0;
 
@@ -950,26 +982,25 @@ void NcModel::finish_decode_step(int c, const int32_t* step_topk, void* stream_v
     for (int mi = 0; mi < n_moe; ++mi) {
         const int m = (m0 + mi) % n_moe;
         const int32_t* ids = step_topk + m * per_layer;
+        uint8_t seen[NEXP] = {};
         for (int k = 0; k < per_layer; ++k) {
             const int e = ids[k];
             if (e < 0 || e >= NEXP) continue;
-            bool dup = false;
-            for (int p = 0; p < k; ++p) {
-                if (ids[p] == e) { dup = true; break; }
-            }
-            if (dup) continue;
+            if (seen[e]) continue;
+            seen[e] = 1;
             const int ge = m * NEXP + e;
             const int vs = ec.exp_to_vslot[(size_t) ge];
             if (vs >= 0) {
                 ec.slot_ref[(size_t) vs] = 2;  // protect from eviction in this step
-                pinned_slots[n_pinned++] = vs;
+                if (n_pinned < MAX_STEP_SLOTS) pinned_slots[n_pinned++] = vs;
                 if (ec.exp_hits[(size_t) ge] < 65000) ec.exp_hits[(size_t) ge]++;
                 ++step_hits;
             } else {
                 ++step_miss;
                 if (ec.exp_hits[(size_t) ge] < 65000) ec.exp_hits[(size_t) ge]++;
                 if (ec.promote_on && ec.free_hslot >= 0 &&
-                    ec.exp_hits[(size_t) ge] >= ec.promote_thresh) {
+                    ec.exp_hits[(size_t) ge] >= ec.promote_thresh &&
+                    n_all_cand < MAX_STEP_SLOTS) {
                     all_cands[n_all_cand++] = ge;
                 }
             }
@@ -1040,7 +1071,7 @@ void NcModel::finish_decode_step(int c, const int32_t* step_topk, void* stream_v
             if (old_ge >= 0) {
                 ec.exp_to_vslot[(size_t) old_ge] = -1;
                 ec.exp_to_hslot[(size_t) old_ge] = dst_hs;
-                ec.exp_hits[(size_t) old_ge] = 0;
+                ec.exp_hits[(size_t) old_ge] >>= 1;
                 char* h_old_dev = ec.h_pool_dev + (size_t) dst_hs * EXP_SLOT_BYTES;
                 ec.h_ep_up[old_ge] = h_old_dev;
                 ec.h_ep_dn[old_ge] = h_old_dev + EXP_UP_BYTES;
@@ -1049,7 +1080,7 @@ void NcModel::finish_decode_step(int c, const int32_t* step_topk, void* stream_v
             ec.exp_to_vslot[(size_t) ge] = victim;
             ec.slot_to_exp[(size_t) victim] = ge;
             ec.slot_ref[(size_t) victim] = 2;
-            pinned_slots[n_pinned++] = victim;
+            if (n_pinned < MAX_STEP_SLOTS) pinned_slots[n_pinned++] = victim;
             ec.free_hslot = src_hs;
             ec.h_ep_up[ge] = d_slot;
             ec.h_ep_dn[ge] = d_slot + EXP_UP_BYTES;
@@ -1077,6 +1108,8 @@ void NcModel::promote_hot_from_prefill(int c, const uint32_t* pf_hist, void* str
     }
     const int max_pf_swaps = (int) std::max<long>(0, env_long("FNX_PREFILL_MAX_SWAPS", 2048));
     if (max_pf_swaps == 0) return;
+    const uint32_t min_pf_hits = (uint32_t) std::max<long>(2, env_long("FNX_PREFILL_MIN_HITS", 2));
+    constexpr uint32_t HYST_MARGIN = 4u;
 
     std::vector<int> h_cands;
     std::vector<int> v_cands;
@@ -1090,20 +1123,23 @@ void NcModel::promote_hot_from_prefill(int c, const uint32_t* pf_hist, void* str
             ec.exp_hits[(size_t) ge] = (uint16_t) std::min<uint32_t>(nv, 65000u);
         }
         if (ec.exp_to_hslot[(size_t) ge] >= 0) {
-            if (pf_hist[ge] >= 2) h_cands.push_back(ge);
+            if (pf_hist[ge] >= min_pf_hits) h_cands.push_back(ge);
         } else if (ec.exp_to_vslot[(size_t) ge] >= 0) {
             v_cands.push_back(ge);
         }
     }
     if (h_cands.empty() || v_cands.empty()) return;
 
+    // Score by cumulative heat (exp_hits already includes capped pf_hist) so short follow-up prompts
+    // never evict consistently hot decode experts from VRAM.
     std::sort(h_cands.begin(), h_cands.end(), [&](int a, int b) {
+        if (ec.exp_hits[(size_t) a] != ec.exp_hits[(size_t) b]) return ec.exp_hits[(size_t) a] > ec.exp_hits[(size_t) b];
         if (pf_hist[a] != pf_hist[b]) return pf_hist[a] > pf_hist[b];
         return a < b;
     });
     std::sort(v_cands.begin(), v_cands.end(), [&](int a, int b) {
-        if (pf_hist[a] != pf_hist[b]) return pf_hist[a] < pf_hist[b];
         if (ec.exp_hits[(size_t) a] != ec.exp_hits[(size_t) b]) return ec.exp_hits[(size_t) a] < ec.exp_hits[(size_t) b];
+        if (pf_hist[a] != pf_hist[b]) return pf_hist[a] < pf_hist[b];
         return a > b;
     });
 
@@ -1113,7 +1149,7 @@ void NcModel::promote_hot_from_prefill(int c, const uint32_t* pf_hist, void* str
     for (int i = 0; i < n_swap; ++i) {
         const int ge = h_cands[(size_t) i];
         const int old_ge = v_cands[(size_t) i];
-        if (pf_hist[ge] <= pf_hist[old_ge]) break;
+        if ((uint32_t) ec.exp_hits[(size_t) ge] < (uint32_t) ec.exp_hits[(size_t) old_ge] + HYST_MARGIN) break;
         const int victim = ec.exp_to_vslot[(size_t) old_ge];
         const int src_hs = ec.exp_to_hslot[(size_t) ge];
         if (victim < 0 || src_hs < 0) continue;
@@ -1128,7 +1164,7 @@ void NcModel::promote_hot_from_prefill(int c, const uint32_t* pf_hist, void* str
 
         ec.exp_to_vslot[(size_t) old_ge] = -1;
         ec.exp_to_hslot[(size_t) old_ge] = dst_hs;
-        ec.exp_hits[(size_t) old_ge] = 0;
+        ec.exp_hits[(size_t) old_ge] >>= 1;
         char* h_old_dev = ec.h_pool_dev + (size_t) dst_hs * EXP_SLOT_BYTES;
         ec.h_ep_up[old_ge] = h_old_dev;
         ec.h_ep_dn[old_ge] = h_old_dev + EXP_UP_BYTES;
@@ -1149,7 +1185,11 @@ void NcModel::promote_hot_from_prefill(int c, const uint32_t* pf_hist, void* str
         ck(cudaMemcpyAsync(ec.d_ep_up_all, ec.h_ep_up, tbl_bytes, cudaMemcpyHostToDevice, st), "prefill promote ptrs up");
         ck(cudaMemcpyAsync(ec.d_ep_dn_all, ec.h_ep_dn, tbl_bytes, cudaMemcpyHostToDevice, st), "prefill promote ptrs dn");
         ck(cudaStreamSynchronize(st), "prefill promote sync");
+#if !defined(NDEBUG)
         check_ecache_invariants(ec);
+#else
+        if (env_long("FNX_ECACHE_CHECK", 0) != 0) check_ecache_invariants(ec);
+#endif
     }
 }
 

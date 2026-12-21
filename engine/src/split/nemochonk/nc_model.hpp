@@ -218,6 +218,7 @@ private:
     int eos_id_ = EOS_ID;
     bool has_mtp_ = false;
 
+    void cleanup_resources() noexcept;
     void parse_arch(const fnx::Gguf& g);
     void load_card(int c, const fnx::Gguf& g, int max_ctx, const fnx::Gguf* mtp_g);
     void load_mtp_card(int c, const fnx::Gguf& mg, int mtp_vram_slots);

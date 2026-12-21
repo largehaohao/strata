@@ -1,4 +1,5 @@
 // strata-split-nemochonk-N: dual-GPU split engine entrypoint speaking Strata's --serve stdin/stdout line protocol.
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <csignal>
@@ -45,6 +46,7 @@ struct CliArgs {
     bool lookup_sam = false;
     bool lookup_bigram = false;
     int lookup_bigram_k = 2;
+    bool spec_sampled = false;
     std::vector<int> eos_ids;
 };
 
@@ -230,6 +232,7 @@ CliArgs parse_cli(int argc, char** argv) {
             if (mv > 0.0f) a.mtp_stop_margin = mv;
         }
     }
+    a.spec_sampled    = (read_env_int_clamped("FNX_SPEC_SAMPLED", 0, 0, 1) != 0);
     if (a.gguf.empty()) {
         throw std::runtime_error("strata-split-nemochonk: --native <model-00001-of-00002.gguf> is required");
     }
@@ -293,6 +296,14 @@ GenReq parse_gen(const std::string& line) {
             parse_id_token(tok, r.ids);
         }
     }
+    if (!std::isfinite(r.sp.temperature) || r.sp.temperature < 0.0f) r.sp.temperature = 0.0f;
+    if (!std::isfinite(r.sp.top_p) || r.sp.top_p <= 0.0f || r.sp.top_p > 1.0f) r.sp.top_p = 1.0f;
+    if (!std::isfinite(r.sp.min_p) || r.sp.min_p < 0.0f || r.sp.min_p > 1.0f) r.sp.min_p = 0.0f;
+    if (r.sp.top_k < 0) r.sp.top_k = 0;
+    if (!std::isfinite(r.sp.repeat_penalty) || r.sp.repeat_penalty <= 0.0f) r.sp.repeat_penalty = 1.0f;
+    if (!std::isfinite(r.sp.presence_penalty)) r.sp.presence_penalty = 0.0f;
+    if (!std::isfinite(r.sp.frequency_penalty)) r.sp.frequency_penalty = 0.0f;
+    if (r.sp.repeat_last_n < 1) r.sp.repeat_last_n = 1;
     if (r.max_new == 0) r.prefill_only = true;
     return r;
 }
@@ -348,6 +359,12 @@ int main(int argc, char** argv) {
             " eos=" + std::to_string(model.eos_id()));
         say("READY " + std::to_string(args.max_ctx) + " stop");
 
+        // Session-persistent lookup drafters avoid rebuilding the SAM index from scratch on prefix-reused turns;
+        // session_drafter_hist records the exact token sequence committed into session_v3/session_bigram.
+        std::optional<fnx::LookupV3> session_v3;
+        std::optional<BigramFallbackDrafter> session_bigram;
+        std::vector<int> session_drafter_hist;
+
         std::atomic<bool> cancel{false};
         std::thread gen_thread;
         auto join_gen = [&]() {
@@ -371,9 +388,10 @@ int main(int argc, char** argv) {
                 cancel.store(true, std::memory_order_release);
                 join_gen();
                 engine.reset();
+                session_drafter_hist.clear();
                 say("OK");
             } else if (line == "VRAM" || line.rfind("VRAM ", 0) == 0) {
-                join_gen();
+                // Non-blocking telemetry: NcExpertCache hit/miss/swap counters are atomic and safe to read during GEN
                 auto info = engine.vram_info();
                 uint64_t total_slots = 0, total_hits = 0, total_miss = 0, total_swaps = 0;
                 uint64_t min_free_mib = UINT64_MAX;
@@ -436,10 +454,12 @@ int main(int argc, char** argv) {
                         const double prompt_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
 
                         if (cancel.load(std::memory_order_acquire) || processed < (int) req.ids.size()) {
+                            session_drafter_hist.clear();
                             say(format_done(0, processed, prompt_ms, 0.0, "cancel", reused));
                             return;
                         }
                         if (req.prefill_only || req.max_new == 0) {
+                            session_drafter_hist.clear();
                             say(format_done(0, processed, prompt_ms, 0.0, "stop", reused));
                             return;
                         }
@@ -454,26 +474,51 @@ int main(int argc, char** argv) {
                                                   req.sp.repeat_penalty == 1.0f &&
                                                   req.sp.presence_penalty == 0.0f &&
                                                   req.sp.frequency_penalty == 0.0f);
-                        std::optional<fnx::LookupV3> v3;
-                        std::optional<BigramFallbackDrafter> bigram;
-                        if (args.lookup_k > 0) {
-                            v3.emplace((size_t) engine.max_ctx() + 4096, 0, -1,
-                                       fnx::lookup_v3_shadow_codec(), args.lookup_sam);
-                            v3->sync_prompt(req.ids, fnx::nc::VOCAB);
-                            if (args.lookup_bigram && args.lookup_bigram_k > 0) {
-                                bigram.emplace();
-                                bigram->reset(req.ids);
+                        const bool allow_spec = fast_greedy || args.spec_sampled;
+                        if (allow_spec && args.lookup_k > 0) {
+                            if (!session_v3) {
+                                session_v3.emplace((size_t) engine.max_ctx() + 4096, 0, -1,
+                                                   fnx::lookup_v3_shadow_codec(), args.lookup_sam);
                             }
+                            if (args.lookup_bigram && args.lookup_bigram_k > 0 && !session_bigram) {
+                                session_bigram.emplace();
+                            }
+                            const bool exact_prefix =
+                                !session_drafter_hist.empty() &&
+                                session_drafter_hist.size() <= req.ids.size() &&
+                                std::equal(session_drafter_hist.begin(), session_drafter_hist.end(), req.ids.begin());
+                            if (!exact_prefix) {
+                                session_v3->sync_prompt(req.ids, fnx::nc::VOCAB);
+                                if (session_bigram) session_bigram->reset(req.ids);
+                                session_drafter_hist = req.ids;
+                            } else if (session_drafter_hist.size() < req.ids.size()) {
+                                const size_t off = session_drafter_hist.size();
+                                const int delta = (int) (req.ids.size() - off);
+                                session_v3->append_committed(req.ids.data() + off, delta, fnx::nc::VOCAB);
+                                if (session_bigram) session_bigram->append(req.ids.data() + off, delta);
+                                session_drafter_hist.insert(session_drafter_hist.end(),
+                                                            req.ids.begin() + (ptrdiff_t) off, req.ids.end());
+                            }
+                        } else {
+                            session_drafter_hist.clear();
                         }
+                        auto* v3 = (allow_spec && session_v3) ? &(*session_v3) : nullptr;
+                        auto* bigram = (allow_spec && session_bigram) ? &(*session_bigram) : nullptr;
+                        auto commit_drafter_tok = [&](int tok) {
+                            if (engine.has_mtp() && args.mtp_draft_vocab > 0) engine.register_draft_tokens(&tok, 1);
+                            if (v3) {
+                                v3->append_committed(&tok, 1, fnx::nc::VOCAB);
+                                if (bigram) bigram->append(&tok, 1);
+                                session_drafter_hist.push_back(tok);
+                            }
+                        };
                         const auto td0 = std::chrono::steady_clock::now();
 
                         // First token sampled directly from prompt logits
                         int x = engine.sample(req.sp, engine.history(), rng);
                         say("T " + std::to_string(x));
                         generated++;
-                        if (engine.has_mtp() && args.mtp_draft_vocab > 0) engine.register_draft_tokens(&x, 1);
-                        if (v3) v3->append_committed(&x, 1, fnx::nc::VOCAB);
-                        if (bigram) bigram->append(&x, 1);
+                        commit_drafter_tok(x);
                         if (is_eos(x)) {
                             finish = "stop";
                         } else if (engine.pos() >= engine.max_ctx()) {
@@ -484,7 +529,9 @@ int main(int argc, char** argv) {
                                     finish = "cancel";
                                     break;
                                 }
-                                const int cfg_max_k = std::max(args.lookup_k, engine.has_mtp() ? args.mtp_k : 0);
+                                const int cfg_max_k = allow_spec
+                                    ? std::max(args.lookup_k, engine.has_mtp() ? args.mtp_k : 0)
+                                    : 0;
                                 const int max_k = std::min({
                                     cfg_max_k,
                                     fnx::nc::MAX_VERIFY_B - 1,
@@ -494,14 +541,17 @@ int main(int argc, char** argv) {
                                 std::vector<int> drafts;
                                 bool used_bigram = false;
                                 bool used_mtp    = false;
-                                if (v3 && args.lookup_k > 0 && max_k >= 1) {
+                                if (allow_spec && v3 && args.lookup_k > 0 && max_k >= 1) {
                                     const int lk = std::min(max_k, args.lookup_k);
                                     drafts = v3->propose(lk, -1, fnx::nc::VOCAB);
                                 }
-                                if (engine.has_mtp() && (int) drafts.size() < std::max(args.mtp_skip_lookup, args.mtp_k + 1) && max_k >= 1) {
+                                if (allow_spec && engine.has_mtp() && (int) drafts.size() < args.mtp_skip_lookup && max_k >= 1) {
                                     const int mk = std::min(max_k, args.mtp_k);
                                     if (mk >= 1) {
-                                        const auto tp0 = std::chrono::steady_clock::now(); engine.mtp_draft(x, mk, drafts); prof_draft_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tp0).count();
+                                        drafts.clear();
+                                        const auto tp0 = std::chrono::steady_clock::now();
+                                        engine.mtp_draft(x, mk, drafts);
+                                        prof_draft_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tp0).count();
                                         used_mtp = !drafts.empty();
                                         used_bigram = false;
                                         if (used_mtp && v3 && args.lookup_k > 0 && (int) drafts.size() < max_k) {
@@ -511,7 +561,7 @@ int main(int argc, char** argv) {
                                         }
                                     }
                                 }
-                                if (drafts.empty() && v3 && bigram && max_k >= 1) {
+                                if (allow_spec && drafts.empty() && v3 && bigram && max_k >= 1) {
                                     const int bk = std::min(max_k, args.lookup_bigram_k);
                                     if (bk >= 1) {
                                         drafts = bigram->propose(bk, fnx::nc::VOCAB);
@@ -523,9 +573,7 @@ int main(int argc, char** argv) {
                                     const int y = engine.sample(req.sp, engine.history(), rng);
                                     say("T " + std::to_string(y));
                                     generated++;
-                                    if (engine.has_mtp() && args.mtp_draft_vocab > 0) engine.register_draft_tokens(&y, 1);
-                                    if (v3) v3->append_committed(&y, 1, fnx::nc::VOCAB);
-                                    if (bigram) bigram->append(&y, 1);
+                                    commit_drafter_tok(y);
                                     if (is_eos(y)) {
                                         finish = "stop";
                                         break;
@@ -545,7 +593,10 @@ int main(int argc, char** argv) {
                                 for (int i = 0; i < K; ++i) verify_toks[1 + i] = drafts[(size_t) i];
 
                                 const int base_hist_len = (int) engine.history().size();
-                                const auto tv0 = std::chrono::steady_clock::now(); engine.verify_batch(verify_toks, B, !fast_greedy); prof_verify_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tv0).count(); prof_rounds++;
+                                const auto tv0 = std::chrono::steady_clock::now();
+                                engine.verify_batch(verify_toks, B, !fast_greedy);
+                                prof_verify_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tv0).count();
+                                prof_rounds++;
 
                                 int accepted     = 0;
                                 int n_matched_kv = 0;
@@ -563,12 +614,11 @@ int main(int argc, char** argv) {
                                     }
                                     say("T " + std::to_string(target));
                                     generated++;
-                                    if (engine.has_mtp() && args.mtp_draft_vocab > 0) engine.register_draft_tokens(&target, 1);
-                                    if (v3) v3->append_committed(&target, 1, fnx::nc::VOCAB);
-                                    if (bigram) bigram->append(&target, 1);
+                                    commit_drafter_tok(target);
                                     if (ok) {
                                         accepted++;
-                                        n_matched_kv++;
+                                        // Never keep EOS or the final max_new token in KV/GDP/MTP state
+                                        // (matches plain forward_one and main's ncx_spec2.inc invariant).
                                         if (is_eos(target)) {
                                             finish = "stop";
                                             done_now = true;
@@ -579,6 +629,7 @@ int main(int argc, char** argv) {
                                             done_now = true;
                                             break;
                                         }
+                                        n_matched_kv++;
                                     } else {
                                         next_x = target;
                                         if (is_eos(target)) {
@@ -600,9 +651,7 @@ int main(int argc, char** argv) {
                                         : engine.verify_sample_step(K, -1, req.sp, row_hist_len, rng, dummy_ok);
                                     say("T " + std::to_string(bonus));
                                     generated++;
-                                    if (engine.has_mtp() && args.mtp_draft_vocab > 0) engine.register_draft_tokens(&bonus, 1);
-                                    if (v3) v3->append_committed(&bonus, 1, fnx::nc::VOCAB);
-                                    if (bigram) bigram->append(&bonus, 1);
+                                    commit_drafter_tok(bonus);
                                     if (is_eos(bonus)) {
                                         finish = "stop";
                                         done_now = true;
@@ -635,11 +684,15 @@ int main(int argc, char** argv) {
                             }
                         }
 
-                        if (prof_rounds > 0 && std::getenv("FNX_MTP_PROF")) std::fprintf(stderr, "[mtp-prof] rounds=%d draft=%.2f verify=%.2f sync=%.2f ms/round\n", prof_rounds, prof_draft_ms / prof_rounds, prof_verify_ms / prof_rounds, prof_sync_ms / prof_rounds);
+                        if (prof_rounds > 0 && std::getenv("FNX_MTP_PROF")) {
+                            std::fprintf(stderr, "[mtp-prof] rounds=%d draft=%.2f verify=%.2f sync=%.2f ms/round\n",
+                                         prof_rounds, prof_draft_ms / prof_rounds, prof_verify_ms / prof_rounds, prof_sync_ms / prof_rounds);
+                        }
                         const auto td1 = std::chrono::steady_clock::now();
                         const double decode_ms = std::chrono::duration<double, std::milli>(td1 - td0).count();
                         say(format_done(generated, processed, prompt_ms, decode_ms, finish, reused, drafts_accepted, drafts_offered));
                     } catch (const std::exception& ex) {
+                        session_drafter_hist.clear();
                         say(std::string("ERR ") + ex.what());
                     }
                 });
