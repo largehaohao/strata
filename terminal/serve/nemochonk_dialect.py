@@ -175,21 +175,26 @@ class NemoChonkDialect:
             elif self.state == "args":
                 consumed = 0
                 closed = False
+                to_raw = False
                 parts: list[str] = []
                 for idx, ch in enumerate(self.buf):
-                    consumed = idx + 1
                     if not self.started_json:
                         if ch.isspace():
+                            consumed = idx + 1
                             parts.append(ch)
                             continue
                         if ch == "{":
+                            consumed = idx + 1
                             self.started_json = True
                             self.depth = 1
                             parts.append(ch)
                             continue
-                        parts.append(ch)
-                        closed = True
+                        # Non-object argument payload: switch to raw_args so the entire
+                        # payload stays inside <arguments> until the next control tag or EOF.
+                        consumed = idx
+                        to_raw = True
                         break
+                    consumed = idx + 1
                     parts.append(ch)
                     if self.esc:
                         self.esc = False
@@ -207,17 +212,32 @@ class NemoChonkDialect:
                                 break
                 self.buf = self.buf[consumed:]
                 emit("content", "".join(parts))
-                if closed:
+                if to_raw:
+                    self.state = "raw_args"
+                elif closed:
                     emit("content", "</arguments>\n</function>\n</tool_call>")
                     self.state = "text"
                 else:
                     break
+            elif self.state == "raw_args":
+                i, tag, hold = self._split(_TEXT_TAGS)
+                if tag is None:
+                    end = len(self.buf) if (hold < 0 or final) else hold
+                    chunk, self.buf = self.buf[:end], self.buf[end:]
+                    emit("content", chunk)
+                    break
+                chunk, self.buf = self.buf[:i], self.buf[i:]
+                emit("content", chunk)
+                emit("content", "</arguments>\n</function>\n</tool_call>")
+                self.state = "text"
         if final:
             if self.state == "name":
                 name = self.acc.strip()
                 if name:
-                    emit("content", f"<tool_call>\n<function={name}>")
+                    emit("content", f"<tool_call>\n<function={name}>\n<arguments>{{}}</arguments>\n</function>\n</tool_call>")
                 self.acc = ""
+            elif self.state in ("args", "raw_args"):
+                emit("content", "</arguments>\n</function>\n</tool_call>")
             self.state = "text"
             self.in_think = False
         return out
