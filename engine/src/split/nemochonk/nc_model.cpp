@@ -448,7 +448,7 @@ void NcModel::load_card(int c, const fnx::Gguf& g, int max_ctx, const fnx::Gguf*
     NcExpertCache& ec = cw.ecache;
     ec.total_experts  = arch_.n_moe_layers * NEXP;
     ec.promote_on     = (env_long("FNX_EXPERT_PROMOTE", 1) != 0);
-    ec.promote_thresh = (int) std::max<long>(1, env_long("FNX_EXPERT_PROMOTE_THRESH", 4));
+    ec.promote_thresh = (int) std::max<long>(1, env_long("FNX_EXPERT_PROMOTE_THRESH", 2));
     ec.max_swaps_step = (int) std::max<long>(0, env_long("FNX_EXPERT_MAX_SWAPS", 1));
 
     // Compute exact VRAM budget AFTER all static weights are allocated (Split-Q8 KV + Indexer K + Unified Arena)
@@ -458,7 +458,7 @@ void NcModel::load_card(int c, const fnx::Gguf& g, int max_ctx, const fnx::Gguf*
                                 ((size_t) (2 * HD + IDX_DIM) + (size_t) (2 * (HD / 32) + (IDX_DIM / 32)) * sizeof(uint16_t));
     const size_t gdp_est_bytes = (size_t) arch_.n_gdp_layers *
                                  ((size_t) 3 * GDP_C_CARD + (size_t) GDP_H_CARD * GDP_D * GDP_V) * sizeof(float);
-    const size_t scratch_est_bytes = (size_t) 320 << 20;  // PREFILL_MAX_B=2048 Unified Arena (incl. idx_scores) + lazy w_f16
+    const size_t scratch_est_bytes = (size_t) 320 << 20;  // Safe VRAM headroom margin (>=105 MiB free at 256K K=4)
     const size_t reserve_mib  = (size_t) std::max<long>(128, env_long("FNX_EXPERT_RESERVE_MIB", 256));
     const size_t base_reserve_b = kv_est_bytes + gdp_est_bytes + scratch_est_bytes + (reserve_mib << 20);
     size_t mtp_reserve_b = 0;
@@ -978,8 +978,8 @@ void NcModel::finish_decode_step(int c, const int32_t* step_topk, void* stream_v
     if (step_hits) ec.hits.fetch_add(step_hits, std::memory_order_relaxed);
     if (step_miss) ec.misses.fetch_add(step_miss, std::memory_order_relaxed);
 
-    // Pick top max_swaps_step * eff_b candidates sorted by recent activation frequency
-    const int n_cand = std::min(n_all_cand, ec.max_swaps_step * eff_b);
+    // Scale async PCIe swaps with batch size (capped at 3x) to keep swaps hidden behind mtp_draft with minimal contention
+    const int n_cand = std::min(n_all_cand, ec.max_swaps_step * std::min(eff_b, 3));
     if (n_cand > 0 && n_all_cand > n_cand) {
         std::partial_sort(all_cands, all_cands + n_cand, all_cands + n_all_cand,
                           [&](int a, int b) { return ec.exp_hits[(size_t) a] > ec.exp_hits[(size_t) b]; });

@@ -39,6 +39,9 @@ struct CliArgs {
     int batch   = 1;
     int lookup_k = -1;
     int mtp_k = -1;
+    int mtp_draft_vocab = 65536;
+    int mtp_skip_lookup = 4;
+    float mtp_stop_margin = 0.0f;
     bool lookup_sam = false;
     bool lookup_bigram = false;
     int lookup_bigram_k = 2;
@@ -219,6 +222,14 @@ CliArgs parse_cli(int argc, char** argv) {
     a.lookup_sam      = (read_env_int_clamped("FNX_LOOKUP_SAM", 0, 0, 1) != 0);
     a.lookup_bigram   = (read_env_int_clamped("FNX_LOOKUP_BIGRAM", 0, 0, 1) != 0);
     a.lookup_bigram_k = read_env_int_clamped("FNX_LOOKUP_BIGRAM_K", 2, 0, 3);
+    a.mtp_draft_vocab = read_env_int_clamped("FNX_MTP_DRAFT_VOCAB", 32768, 0, fnx::nc::VOCAB);
+    a.mtp_skip_lookup = read_env_int_clamped("FNX_MTP_SKIP_LOOKUP", 3, 1, fnx::nc::MAX_VERIFY_B);
+    if (const char* sm = std::getenv("FNX_MTP_STOP_MARGIN")) {
+        if (sm[0]) {
+            const float mv = std::strtof(sm, nullptr);
+            if (mv > 0.0f) a.mtp_stop_margin = mv;
+        }
+    }
     if (a.gguf.empty()) {
         throw std::runtime_error("strata-split-nemochonk: --native <model-00001-of-00002.gguf> is required");
     }
@@ -315,6 +326,10 @@ int main(int argc, char** argv) {
 
         fnx::nc::NcModel model(args.gguf, devs, args.max_ctx, args.mtp_gguf);
         fnx::nc::NcEngine engine(model, args.max_ctx);
+        if (engine.has_mtp()) {
+            engine.set_mtp_draft_vocab(args.mtp_draft_vocab);
+            engine.set_mtp_stop_margin(args.mtp_stop_margin);
+        }
 
         std::vector<int> eos = args.eos_ids;
         if (eos.empty()) eos.push_back(model.eos_id());
@@ -456,6 +471,7 @@ int main(int argc, char** argv) {
                         int x = engine.sample(req.sp, engine.history(), rng);
                         say("T " + std::to_string(x));
                         generated++;
+                        if (engine.has_mtp() && args.mtp_draft_vocab > 0) engine.register_draft_tokens(&x, 1);
                         if (v3) v3->append_committed(&x, 1, fnx::nc::VOCAB);
                         if (bigram) bigram->append(&x, 1);
                         if (is_eos(x)) {
@@ -482,12 +498,17 @@ int main(int argc, char** argv) {
                                     const int lk = std::min(max_k, args.lookup_k);
                                     drafts = v3->propose(lk, -1, fnx::nc::VOCAB);
                                 }
-                                if (engine.has_mtp() && (int) drafts.size() < std::max(4, args.mtp_k + 1) && max_k >= 1) {
+                                if (engine.has_mtp() && (int) drafts.size() < std::max(args.mtp_skip_lookup, args.mtp_k + 1) && max_k >= 1) {
                                     const int mk = std::min(max_k, args.mtp_k);
                                     if (mk >= 1) {
                                         const auto tp0 = std::chrono::steady_clock::now(); engine.mtp_draft(x, mk, drafts); prof_draft_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tp0).count();
                                         used_mtp = !drafts.empty();
                                         used_bigram = false;
+                                        if (used_mtp && v3 && args.lookup_k > 0 && (int) drafts.size() < max_k) {
+                                            const int lk_tail = std::min(max_k - (int) drafts.size(), args.lookup_k);
+                                            auto tail = v3->propose_after_chain(drafts, lk_tail, fnx::nc::VOCAB);
+                                            drafts.insert(drafts.end(), tail.begin(), tail.end());
+                                        }
                                     }
                                 }
                                 if (drafts.empty() && v3 && bigram && max_k >= 1) {
@@ -502,6 +523,7 @@ int main(int argc, char** argv) {
                                     const int y = engine.sample(req.sp, engine.history(), rng);
                                     say("T " + std::to_string(y));
                                     generated++;
+                                    if (engine.has_mtp() && args.mtp_draft_vocab > 0) engine.register_draft_tokens(&y, 1);
                                     if (v3) v3->append_committed(&y, 1, fnx::nc::VOCAB);
                                     if (bigram) bigram->append(&y, 1);
                                     if (is_eos(y)) {
@@ -541,6 +563,7 @@ int main(int argc, char** argv) {
                                     }
                                     say("T " + std::to_string(target));
                                     generated++;
+                                    if (engine.has_mtp() && args.mtp_draft_vocab > 0) engine.register_draft_tokens(&target, 1);
                                     if (v3) v3->append_committed(&target, 1, fnx::nc::VOCAB);
                                     if (bigram) bigram->append(&target, 1);
                                     if (ok) {
@@ -577,6 +600,7 @@ int main(int argc, char** argv) {
                                         : engine.verify_sample_step(K, -1, req.sp, row_hist_len, rng, dummy_ok);
                                     say("T " + std::to_string(bonus));
                                     generated++;
+                                    if (engine.has_mtp() && args.mtp_draft_vocab > 0) engine.register_draft_tokens(&bonus, 1);
                                     if (v3) v3->append_committed(&bonus, 1, fnx::nc::VOCAB);
                                     if (bigram) bigram->append(&bonus, 1);
                                     if (is_eos(bonus)) {

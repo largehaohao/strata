@@ -357,7 +357,7 @@ void test_gpu_q8_and_mxfp4_kernels() {
         k_quantize_q8_1_batch<<<dim3((n_in / 32 + 3) / 4, 8), 128>>>(d_x, d_xq, d_xd, n_in, n_in / 32);
 
         // B = 2 (no offset, no add, no relu2)
-        k_q8s_gemm_small_b_sudot4<2><<<(n_out + 7) / 8, 256>>>(d_wq, d_wd, d_xq, d_xd, d_ys, n_in, n_out, 2, n_out, 0, 0.5f, false, false);
+        k_q8s_gemm_small_b_sudot4<2><<<(n_out + 15) / 16, 256>>>(d_wq, d_wd, d_xq, d_xd, d_ys, n_in, n_out, 2, n_out, 0, 0.5f, false, false);
         CK(cudaDeviceSynchronize());
         std::vector<float> got_s2((size_t) 2 * n_out);
         CK(cudaMemcpy(got_s2.data(), d_ys, got_s2.size() * sizeof(float), cudaMemcpyDeviceToHost));

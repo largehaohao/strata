@@ -92,6 +92,9 @@ public:
     void mtp_sync_after_verify(const int32_t* verify_toks, int n_matched_kv, bool used_mtp_step0);
     void mtp_sync_after_one(int tok);
     void rollback_and_mtp_sync(int n_keep, const int32_t* verify_toks, int n_matched_kv, bool used_mtp_step0);
+    void set_mtp_draft_vocab(int base_v);
+    void register_draft_tokens(const int* toks, int n);
+    void set_mtp_stop_margin(float margin);
 
     std::vector<VramCardInfo> vram_info() const;
 
@@ -172,6 +175,17 @@ private:
     int     mtp_K_                  = 0;
     int     mtp_sync_matched_       = 0;
     bool    mtp_sync_used_step0_    = false;
+    int     draft_vocab_base_       = 0;
+    std::vector<uint8_t> draft_seen_;
+    int     draft_extra_cnt_[NCARD]{};
+    float   mtp_stop_margin_        = 0.0f;
+    int     mtp_actual_k_           = 0;
+    bool    mtp_stop_early_         = false;
+    bool    verify_prof_            = false;
+    static constexpr int PROF_BUCKETS = 19;
+    double  prof_ms_[PROF_BUCKETS]{};
+    int     prof_verify_calls_      = 0;
+    int     prof_mtp_calls_         = 0;
     std::vector<int32_t> mtp_out_toks_;
     float*  mtp_step0_hidden_out_   = nullptr;
     std::mutex worker_err_mu_;
@@ -204,6 +218,7 @@ private:
     void rollback_gdp_card(int c, int n_keep, bool sync_stream = true);
     void allreduce_card(int c, float* d_buf, int count, int& call_id);
     void allreduce_hc_write_card(int c, const HcMix9& mix, const HcVec3& hw, int B, int upd_stride, int& call_id);
+    void dump_and_reset_prof(const char* tag);
 };
 
 }  // namespace fnx::nc

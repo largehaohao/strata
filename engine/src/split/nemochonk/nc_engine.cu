@@ -202,8 +202,10 @@ struct NcEngine::CardState {
     float*              gdp_beta_save      = nullptr; // [n_gdp, MAX_VERIFY_B, GDP_R, GDP_H_CARD]
     int32_t*            d_argmax_id        = nullptr; // [MAX_VERIFY_B]
     float*              d_argmax_val       = nullptr; // [MAX_VERIFY_B]
+    float*              d_argmax_val2      = nullptr; // [MAX_VERIFY_B]
     int32_t*            h_argmax_id        = nullptr; // pinned [MAX_VERIFY_B]
     float*              h_argmax_val       = nullptr; // pinned [MAX_VERIFY_B]
+    float*              h_argmax_val2      = nullptr; // pinned [MAX_VERIFY_B]
     std::vector<float*> gdp_conv_state;  // slices into gdp_conv_state_buf
     std::vector<float*> gdp_state;       // slices into gdp_state_buf
 
@@ -225,6 +227,13 @@ struct NcEngine::CardState {
     int32_t*  d_mtp_args    = nullptr;
     int32_t*  h_mtp_sync_toks = nullptr; // mapped [MAX_VERIFY_B]
     int32_t*  d_mtp_sync_toks = nullptr;
+    int32_t*  d_draft_rows    = nullptr; // [VOCAB_CARD] dynamic shortlist row indices
+    int       n_draft_rows_cap = 0;
+
+    static constexpr int PROF_MAX_EV = 768;
+    cudaEvent_t prof_ev[PROF_MAX_EV]{};
+    int         prof_ev_n = 0;
+    int         prof_ev_bkt[PROF_MAX_EV]{};
 
     std::vector<void*> dev_allocs;
 
@@ -255,6 +264,9 @@ struct NcEngine::CardState {
         }
         if (swap_stream) { (void) cudaStreamSynchronize(swap_stream); (void) cudaStreamDestroy(swap_stream); }
         if (swap_done_ev) (void) cudaEventDestroy(swap_done_ev);
+        for (int i = 0; i < PROF_MAX_EV; ++i) {
+            if (prof_ev[i]) { (void) cudaEventDestroy(prof_ev[i]); prof_ev[i] = nullptr; }
+        }
         for (void* p : dev_allocs) (void) cudaFree(p);
         if (h_tokens) (void) cudaFreeHost(h_tokens);
         if (h_pos)    (void) cudaFreeHost(h_pos);
@@ -266,6 +278,7 @@ struct NcEngine::CardState {
         if (h_pf_hist) (void) cudaFreeHost(h_pf_hist);
         if (h_argmax_id) (void) cudaFreeHost(h_argmax_id);
         if (h_argmax_val) (void) cudaFreeHost(h_argmax_val);
+        if (h_argmax_val2) (void) cudaFreeHost(h_argmax_val2);
         if (h_ar_err) (void) cudaFreeHost(h_ar_err);
         if (p2p_my_buf) (void) cudaFree(p2p_my_buf);
         if (p2p_my_fl) (void) cudaFree(p2p_my_fl);
@@ -283,6 +296,7 @@ NcEngine::NcEngine(NcModel& model, int max_ctx) : model_(model), max_ctx_(max_ct
         throw std::runtime_error("nemochonk: max_ctx must be positive");
     }
     prefill_chunk_ = env_int_clamped("FNX_PREFILL_CHUNK", PREFILL_MAX_B, 1, PREFILL_MAX_B);
+    verify_prof_   = (env_int_clamped("FNX_VERIFY_PROF", 0, 0, 1) != 0);
     const auto& arch = model_.arch();
 
     // Allocate host-pinned AllReduce buffers & logits buffer
@@ -339,10 +353,10 @@ NcEngine::NcEngine(NcModel& model, int max_ctx) : model_(model), max_ctx_(max_ct
         st.mqa_part_m   = st.alloc<float>((size_t) N_HEAD_CARD * MQA_SPLIT_K);
         st.mqa_part_l   = st.alloc<float>((size_t) N_HEAD_CARD * MQA_SPLIT_K);
         st.d_hc_done    = st.alloc<uint32_t>(1);
-        st.d_hc_ss      = st.alloc<float>(2);
+        st.d_hc_ss      = st.alloc<float>(2 * MAX_VERIFY_B);
         st.d_mqa_done   = st.alloc<uint32_t>(1);
         ck(cudaMemset(st.d_hc_done, 0, sizeof(uint32_t)), "zero d_hc_done");
-        ck(cudaMemset(st.d_hc_ss, 0, 2 * sizeof(float)), "zero d_hc_ss");
+        ck(cudaMemset(st.d_hc_ss, 0, 2 * MAX_VERIFY_B * sizeof(float)), "zero d_hc_ss");
         ck(cudaMemset(st.d_mqa_done, 0, sizeof(uint32_t)), "zero d_mqa_done");
 
         st.d_step_topk = st.alloc<int32_t>((size_t) MAX_VERIFY_B * NL * TOPK);
@@ -352,16 +366,16 @@ NcEngine::NcEngine(NcModel& model, int max_ctx) : model_(model), max_ctx_(max_ct
 
         st.logits     = st.alloc<float>(VOCAB_CARD);
 
-        st.act_xq      = st.alloc<int8_t>((size_t) PREFILL_MAX_B * FF_DENSE_CARD);
-        st.act_xd      = st.alloc<float>((size_t) PREFILL_MAX_B * (FF_DENSE_CARD / 32));
+        st.act_xq      = st.alloc<int8_t>((size_t) PREFILL_MAX_B * N);
+        st.act_xd      = st.alloc<float>((size_t) PREFILL_MAX_B * (N / 32));
         st.sh_xq       = st.alloc<int8_t>((size_t) MAX_VERIFY_B * FF_DENSE_CARD);
         st.sh_xd       = st.alloc<float>((size_t) MAX_VERIFY_B * (FF_DENSE_CARD / 32));
         st.shortcut_xq = st.alloc<int8_t>((size_t) MAX_VERIFY_B * N);
         st.shortcut_xd = st.alloc<float>((size_t) MAX_VERIFY_B * (N / 32));
         st.w_f16       = nullptr;  // lazy-allocated only if Q8 WMMA fallback runs
 
-        // Unified branch scratch arena (~180 MiB total vs ~310 MiB unaliased at PREFILL_MAX_B=2048)
-        constexpr size_t ARENA_BRANCH_BYTES = (size_t) 156 << 20;
+        // Unified branch scratch arena (~148 MiB branch + xf16 at PREFILL_MAX_B=2048)
+        constexpr size_t ARENA_BRANCH_BYTES = (size_t) 148 << 20;
         constexpr size_t XF16_BYTES         = (size_t) PREFILL_MAX_B * FF_DENSE_CARD * sizeof(__half);
         constexpr size_t ARENA_BYTES        = ARENA_BRANCH_BYTES + XF16_BYTES;
         st.branch_arena = st.alloc<uint8_t>(ARENA_BYTES);
@@ -383,8 +397,8 @@ NcEngine::NcEngine(NcModel& model, int max_ctx) : model_(model), max_ctx_(max_ct
             st.mqa_q     = static_cast<float*>(arena_take(off, (size_t) PREFILL_MAX_B * N_HEAD_CARD * HD, sizeof(float)));
             st.mqa_k     = static_cast<float*>(arena_take(off, (size_t) PREFILL_MAX_B * HD, sizeof(float)));
             st.mqa_v     = static_cast<float*>(arena_take(off, (size_t) PREFILL_MAX_B * HD, sizeof(float)));
-            st.mqa_out   = static_cast<float*>(arena_take(off, (size_t) PREFILL_MAX_B * N_HEAD_CARD * HD, sizeof(float)));
             st.idx_q_in  = static_cast<float*>(arena_take(off, (size_t) PREFILL_MAX_B * N, sizeof(float)));
+            st.mqa_out   = st.idx_q_in;  // disjoint lifetimes (mqa_out written only after idx_wq_b)
             st.idx_q     = static_cast<float*>(arena_take(off, (size_t) PREFILL_MAX_B * IDX_HEADS * IDX_DIM, sizeof(float)));
             st.idx_k_raw = static_cast<float*>(arena_take(off, (size_t) PREFILL_MAX_B * IDX_DIM, sizeof(float)));
             st.idx_k     = static_cast<float*>(arena_take(off, (size_t) PREFILL_MAX_B * IDX_DIM, sizeof(float)));
@@ -449,7 +463,12 @@ NcEngine::NcEngine(NcModel& model, int max_ctx) : model_(model), max_ctx_(max_ct
             st.moe_grp_tk   = static_cast<int32_t*>(arena_take(off, (size_t) PREFILL_MAX_B * TOPK, sizeof(int32_t)));
             st.moe_grp_w   = static_cast<float*>(arena_take(off, (size_t) PREFILL_MAX_B * TOPK, sizeof(float)));
         }
-        st.use_decode_graph = peer_on_ && (env_int_clamped("FNX_DECODE_GRAPH", 1, 0, 1) != 0);
+        st.use_decode_graph = !verify_prof_ && peer_on_ && (env_int_clamped("FNX_DECODE_GRAPH", 1, 0, 1) != 0);
+        if (verify_prof_ && c == 0) {
+            for (int i = 0; i < CardState::PROF_MAX_EV; ++i) {
+                ck(cudaEventCreate(&st.prof_ev[i]), "cudaEventCreate(prof_ev)");
+            }
+        }
 #if defined(__HIP_PLATFORM_AMD__) || defined(FNX_HIP)
         if (hipblasCreate(&st.blas) != HIPBLAS_STATUS_SUCCESS ||
             hipblasSetStream(st.blas, st.stream) != HIPBLAS_STATUS_SUCCESS) {
@@ -524,10 +543,12 @@ NcEngine::NcEngine(NcModel& model, int max_ctx) : model_(model), max_ctx_(max_ct
             st.d_gdp_ptrs = st.alloc<NcGdpLayerPtrs>((size_t) arch.n_gdp_layers);
             ck(cudaMemcpy(st.d_gdp_ptrs, h_gdp_ptrs.data(), (size_t) arch.n_gdp_layers * sizeof(NcGdpLayerPtrs), cudaMemcpyHostToDevice), "upload d_gdp_ptrs");
         }
-        st.d_argmax_id  = st.alloc<int32_t>(MAX_VERIFY_B);
-        st.d_argmax_val = st.alloc<float>(MAX_VERIFY_B);
+        st.d_argmax_id   = st.alloc<int32_t>(MAX_VERIFY_B);
+        st.d_argmax_val  = st.alloc<float>(MAX_VERIFY_B);
+        st.d_argmax_val2 = st.alloc<float>(MAX_VERIFY_B);
         ck(cudaHostAlloc((void**) &st.h_argmax_id, (size_t) MAX_VERIFY_B * sizeof(int32_t), cudaHostAllocPortable), "cudaHostAlloc(h_argmax_id)");
         ck(cudaHostAlloc((void**) &st.h_argmax_val, (size_t) MAX_VERIFY_B * sizeof(float), cudaHostAllocPortable), "cudaHostAlloc(h_argmax_val)");
+        ck(cudaHostAlloc((void**) &st.h_argmax_val2, (size_t) MAX_VERIFY_B * sizeof(float), cudaHostAllocPortable), "cudaHostAlloc(h_argmax_val2)");
 
         if (model_.has_mtp()) {
             st.mtp_k_q     = st.alloc<int8_t>((size_t) max_ctx_ * HD);
@@ -549,6 +570,7 @@ NcEngine::NcEngine(NcModel& model, int max_ctx) : model_(model), max_ctx_(max_ct
             ck(cudaHostGetDevicePointer((void**) &st.d_mtp_args, st.h_mtp_args, 0), "cudaHostGetDevicePointer(h_mtp_args)");
             ck(cudaHostAlloc((void**) &st.h_mtp_sync_toks, (size_t) MAX_VERIFY_B * sizeof(int32_t), cudaHostAllocMapped | cudaHostAllocPortable), "cudaHostAlloc(h_mtp_sync_toks)");
             ck(cudaHostGetDevicePointer((void**) &st.d_mtp_sync_toks, st.h_mtp_sync_toks, 0), "cudaHostGetDevicePointer(h_mtp_sync_toks)");
+            st.d_draft_rows = st.alloc<int32_t>(VOCAB_CARD);
         }
     }
 
@@ -568,6 +590,7 @@ NcEngine::NcEngine(NcModel& model, int max_ctx) : model_(model), max_ctx_(max_ct
 }
 
 NcEngine::~NcEngine() {
+    if (verify_prof_) dump_and_reset_prof("dtor");
     bar_.abort();
     {
         std::lock_guard<std::mutex> lk(cmd_mu_);
@@ -630,7 +653,7 @@ void NcEngine::worker_loop(int c) {
                     ck(cudaMemsetAsync(st.moe_pf_hist, 0, (size_t) model_.arch().n_moe_layers * NEXP * sizeof(uint32_t), st.stream), "zero pf_hist");
                 }
                 ck(cudaMemsetAsync(st.d_hc_done, 0, sizeof(uint32_t), st.stream), "reset hc_done");
-                ck(cudaMemsetAsync(st.d_hc_ss, 0, 2 * sizeof(float), st.stream), "reset hc_ss");
+                ck(cudaMemsetAsync(st.d_hc_ss, 0, 2 * MAX_VERIFY_B * sizeof(float), st.stream), "reset hc_ss");
                 ck(cudaMemsetAsync(st.d_mqa_done, 0, sizeof(uint32_t), st.stream), "reset mqa_done");
                 ck(cudaStreamSynchronize(st.stream), "reset sync");
             } else if (cmd == Cmd::RollbackVerify) {
@@ -813,7 +836,8 @@ static void gemm_q8s(
             const int nb = n_in >> 5;
             k_quantize_q8_1_batch<<<dim3((unsigned) ((nb + 3) / 4), (unsigned) B), 128, 0, s>>>(x, st.act_xq, st.act_xd, n_in, nb);
         }
-        const int grid = (n_out + 7) / 8;
+        const int rows_w = (B <= 4) ? 2 : 1;
+        const int grid = (n_out + 8 * rows_w - 1) / (8 * rows_w);
         switch (B) {
             case 2: k_q8s_gemm_small_b_sudot4<2><<<grid, 256, 0, s>>>(W.q, W.d, xq, xd, y, n_in, n_out, 2, y_stride, y_offset, scale, add_to_y, apply_relu2); break;
             case 3: k_q8s_gemm_small_b_sudot4<3><<<grid, 256, 0, s>>>(W.q, W.d, xq, xd, y, n_in, n_out, 3, y_stride, y_offset, scale, add_to_y, apply_relu2); break;
@@ -1149,13 +1173,15 @@ void NcEngine::run_forward_verify_body(int c, bool long_ctx, bool full_logits) {
     const NcArch& arch = model_.arch();
     cudaStream_t s = st.stream;
     int ar_call = 0;
+    const bool do_prof = (verify_prof_ && c == 0);
+    auto prof_mark = [&](int bkt) {
+        if (do_prof && st.prof_ev_n < CardState::PROF_MAX_EV) {
+            (void) cudaEventRecord(st.prof_ev[st.prof_ev_n], s);
+            st.prof_ev_bkt[st.prof_ev_n] = bkt;
+            st.prof_ev_n++;
+        }
+    };
 
-    if (arch.n_gdp_layers > 0) {
-        const size_t conv_bytes  = (size_t) arch.n_gdp_layers * 3 * GDP_C_CARD * sizeof(float);
-        const size_t state_bytes = (size_t) arch.n_gdp_layers * GDP_H_CARD * GDP_D * GDP_V * sizeof(float);
-        ck(cudaMemcpyAsync(st.gdp_conv_bak, st.gdp_conv_state_buf, conv_bytes, cudaMemcpyDeviceToDevice, s), "backup gdp conv");
-        ck(cudaMemcpyAsync(st.gdp_state_bak, st.gdp_state_buf, state_bytes, cudaMemcpyDeviceToDevice, s), "backup gdp state");
-    }
 #if defined(__HIP_PLATFORM_AMD__) || defined(FNX_HIP)
     if (peer_on_) {
         k_inc_u64<<<1, 1, 0, s>>>(st.d_ar_seq);
@@ -1164,11 +1190,13 @@ void NcEngine::run_forward_verify_body(int c, bool long_ctx, bool full_logits) {
     bool cur_ready  = false;
     bool pair_ready = false;
     bool head_ready = false;
+    prof_mark(0);
     k_embd_init_streams_batch<<<dim3((unsigned) grid_256(N), (unsigned) B_VAL), 256, 0, s>>>(
         model_.embd_dev_ptr(c), st.d_verify_args, st.streams);
     for (int l = 0; l < NL; ++l) {
         const NcLayerMeta& lm = arch.layers[l];
         const NcLayerW& lw = cw.L[l];
+        if (l > 0) prof_mark(0);
 
         if (lm.ffn_exp > 0) {
             if (!pair_ready) {
@@ -1193,7 +1221,7 @@ void NcEngine::run_forward_verify_body(int c, bool long_ctx, bool full_logits) {
         auto emit_p2p_after_attn = [&]() {
             if (peer_on_) {
                 if (has_ffn) {
-                    k_p2p_allreduce_f32_hc_write_rmsnorm_batch_bblk<false><<<B_VAL, 1024, 0, s>>>(
+                    k_p2p_allreduce_f32_hc_write_rmsnorm_batch_bblk<false><<<B_VAL, 512, 0, s>>>(
                         st.streams, lw.hc_attn_mix, lw.hc_attn_write, st.upd,
                         lw.hc_ffn_read, lw.ffn_norm, st.cur, st.act_xq, st.act_xd,
                         HcVec3{}, nullptr, nullptr, nullptr, nullptr,
@@ -1202,7 +1230,7 @@ void NcEngine::run_forward_verify_body(int c, bool long_ctx, bool full_logits) {
                     cur_ready = true;
                 } else if (l + 1 < NL && arch.layers[l + 1].ffn_exp == 0) {
                     const NcLayerW& lw_n = cw.L[l + 1];
-                    k_p2p_allreduce_f32_hc_write_rmsnorm_batch_bblk<false><<<B_VAL, 1024, 0, s>>>(
+                    k_p2p_allreduce_f32_hc_write_rmsnorm_batch_bblk<false><<<B_VAL, 512, 0, s>>>(
                         st.streams, lw.hc_attn_mix, lw.hc_attn_write, st.upd,
                         lw_n.hc_attn_read, lw_n.attn_norm, st.cur, st.act_xq, st.act_xd,
                         HcVec3{}, nullptr, nullptr, nullptr, nullptr,
@@ -1211,7 +1239,7 @@ void NcEngine::run_forward_verify_body(int c, bool long_ctx, bool full_logits) {
                     cur_ready = true;
                 } else if (l + 1 < NL && arch.layers[l + 1].ffn_exp > 0) {
                     const NcLayerW& lw_n = cw.L[l + 1];
-                    k_p2p_allreduce_f32_hc_write_rmsnorm_batch_bblk<true><<<B_VAL, 1024, 0, s>>>(
+                    k_p2p_allreduce_f32_hc_write_rmsnorm_batch_bblk<true><<<B_VAL, 512, 0, s>>>(
                         st.streams, lw.hc_attn_mix, lw.hc_attn_write, st.upd,
                         lw_n.hc_attn_read, lw_n.attn_norm, st.cur, st.act_xq, st.act_xd,
                         lw_n.hc_moe_read, lw_n.ffn_pre_exp_norm, st.shortcut, st.shortcut_xq, st.shortcut_xd,
@@ -1219,7 +1247,7 @@ void NcEngine::run_forward_verify_body(int c, bool long_ctx, bool full_logits) {
                         AR_CHUNK, P2P_AR_BLKS, st.d_ar_seq, ar_call++, st.d_ar_err);
                     pair_ready = true;
                 } else if (l == NL - 1) {
-                    k_p2p_allreduce_f32_hc_write_rmsnorm_batch_bblk<false><<<B_VAL, 1024, 0, s>>>(
+                    k_p2p_allreduce_f32_hc_write_rmsnorm_batch_bblk<false><<<B_VAL, 512, 0, s>>>(
                         st.streams, lw.hc_attn_mix, lw.hc_attn_write, st.upd,
                         cw.hc_head_read, cw.output_norm, st.cur, st.act_xq, st.act_xd,
                         HcVec3{}, nullptr, nullptr, nullptr, nullptr,
@@ -1227,7 +1255,7 @@ void NcEngine::run_forward_verify_body(int c, bool long_ctx, bool full_logits) {
                         AR_CHUNK, P2P_AR_BLKS, st.d_ar_seq, ar_call++, st.d_ar_err);
                     head_ready = true;
                 } else {
-                    k_p2p_allreduce_f32_hc_write_batch_bblk<<<B_VAL, 1024, 0, s>>>(
+                    k_p2p_allreduce_f32_hc_write_batch_bblk<<<B_VAL, 512, 0, s>>>(
                         st.streams, lw.hc_attn_mix, lw.hc_attn_write, st.upd, c,
                         st.p2p_my_buf, st.p2p_peer_buf, st.p2p_my_fl, st.p2p_peer_fl,
                         AR_CHUNK, P2P_AR_BLKS, st.d_ar_seq, ar_call++, st.d_ar_err);
@@ -1239,13 +1267,15 @@ void NcEngine::run_forward_verify_body(int c, bool long_ctx, bool full_logits) {
 
         if (lm.is_attn) {
             const int ai = lm.attn_idx;
+            prof_mark(1);
             if (!long_ctx) {
                 NcQ8BatchSegDesc<4> desc{};
                 desc.q[0] = lw.mqa_wq.q; desc.d[0] = lw.mqa_wq.d; desc.out[0] = st.mqa_q;     desc.out_stride[0] = N_HEAD_CARD * HD; desc.end[0] = N_HEAD_CARD * HD;
                 desc.q[1] = lw.mqa_wk.q; desc.d[1] = lw.mqa_wk.d; desc.out[1] = st.mqa_k;     desc.out_stride[1] = HD;               desc.end[1] = desc.end[0] + HD;
                 desc.q[2] = lw.mqa_wv.q; desc.d[2] = lw.mqa_wv.d; desc.out[2] = st.mqa_v;     desc.out_stride[2] = HD;               desc.end[2] = desc.end[1] + HD;
                 desc.q[3] = lw.idx_wk.q; desc.d[3] = lw.idx_wk.d; desc.out[3] = st.idx_k_raw; desc.out_stride[3] = IDX_DIM;          desc.end[3] = desc.end[2] + IDX_DIM;
-                k_q8s_gemm_segs_small_b_sudot4<4, B_VAL><<<(desc.end[3] + 7) / 8, 256, 0, s>>>(desc, st.act_xq, st.act_xd, N);
+                constexpr int RW = (B_VAL <= 4) ? 2 : 1;
+                k_q8s_gemm_segs_small_b_sudot4<4, B_VAL><<<(desc.end[3] + 4 * RW - 1) / (4 * RW), 128, 0, s>>>(desc, st.act_xq, st.act_xd, N);
 
                 k_mqa_ln_store_kv_q8_batch_dpos<false><<<B_VAL, 512, 0, s>>>(
                     st.mqa_k, st.mqa_v, st.idx_k_raw, lw.idx_k_norm, lw.idx_k_norm_b,
@@ -1254,6 +1284,7 @@ void NcEngine::run_forward_verify_body(int c, bool long_ctx, bool full_logits) {
                     st.k_idx_cache_q[(size_t) ai], st.k_idx_cache_d[(size_t) ai], st.d_verify_args + MAX_VERIFY_B,
                     nullptr, nullptr, nullptr, arch.ln_eps, nullptr, nullptr, nullptr, nullptr);
 
+                prof_mark(4);
                 k_mqa_split_kv_shared_q8_batch<false><<<dim3(MQA_SPLIT_K_V, B_VAL), 256, 0, s>>>(
                     st.mqa_q,
                     st.k_cache_q[(size_t) ai], st.k_cache_d[(size_t) ai],
@@ -1267,7 +1298,8 @@ void NcEngine::run_forward_verify_body(int c, bool long_ctx, bool full_logits) {
                 desc.q[2] = lw.mqa_wv.q;   desc.d[2] = lw.mqa_wv.d;   desc.out[2] = st.mqa_v;     desc.out_stride[2] = HD;               desc.end[2] = desc.end[1] + HD;
                 desc.q[3] = lw.idx_wk.q;   desc.d[3] = lw.idx_wk.d;   desc.out[3] = st.idx_k_raw; desc.out_stride[3] = IDX_DIM;          desc.end[3] = desc.end[2] + IDX_DIM;
                 desc.q[4] = lw.idx_proj.q; desc.d[4] = lw.idx_proj.d; desc.out[4] = st.idx_w;     desc.out_stride[4] = IDX_HEADS;        desc.end[4] = desc.end[3] + IDX_HEADS;
-                k_q8s_gemm_segs_small_b_sudot4<5, B_VAL><<<(desc.end[4] + 7) / 8, 256, 0, s>>>(desc, st.act_xq, st.act_xd, N, IDX_W_SCALE);
+                constexpr int RW = (B_VAL <= 4) ? 2 : 1;
+                k_q8s_gemm_segs_small_b_sudot4<5, B_VAL><<<(desc.end[4] + 4 * RW - 1) / (4 * RW), 128, 0, s>>>(desc, st.act_xq, st.act_xd, N, IDX_W_SCALE);
 
                 k_mqa_ln_store_kv_q8_batch_dpos<true><<<B_VAL, 512, 0, s>>>(
                     st.mqa_k, st.mqa_v, st.idx_k_raw, lw.idx_k_norm, lw.idx_k_norm_b,
@@ -1278,9 +1310,11 @@ void NcEngine::run_forward_verify_body(int c, bool long_ctx, bool full_logits) {
                     st.v_idx_hist, st.v_idx_meta);
                 gemm_q8s(st, lw.idx_wq_b, st.idx_q_in, st.idx_q, N, IDX_HEADS * IDX_DIM, B_VAL, IDX_HEADS * IDX_DIM, 0, 1.0f, false, false, true, false, st.sh_xq, st.sh_xd);
 
-                k_indexer_scores_and_hist_q8_batch<B_VAL><<<256, 256, 0, s>>>(
+                prof_mark(2);
+                k_indexer_scores_and_hist_q8_batch<B_VAL><<<512, 256, 0, s>>>(
                     st.idx_q, st.idx_w, st.k_idx_cache_q[(size_t) ai], st.k_idx_cache_d[(size_t) ai],
                     st.idx_scores, max_ctx_, st.d_verify_args + MAX_VERIFY_B, st.v_idx_hist);
+                prof_mark(3);
                 k_indexer_hist_thresh_batch<<<B_VAL, 512, 0, s>>>(
                     st.v_idx_hist, st.d_verify_args + MAX_VERIFY_B, st.v_idx_meta);
                 k_indexer_filter_batch<<<dim3(64, B_VAL), 256, 0, s>>>(
@@ -1290,6 +1324,7 @@ void NcEngine::run_forward_verify_body(int c, bool long_ctx, bool full_logits) {
                     st.idx_scores, max_ctx_, st.d_verify_args + MAX_VERIFY_B, st.v_idx_meta,
                     st.v_idx_cand_i, st.v_idx_cand_u, st.idx_topk);
 
+                prof_mark(4);
                 k_mqa_split_kv_shared_q8_batch<true><<<dim3(MQA_SPLIT_K_V, B_VAL), 256, 0, s>>>(
                     st.mqa_q,
                     st.k_cache_q[(size_t) ai], st.k_cache_d[(size_t) ai],
@@ -1298,6 +1333,7 @@ void NcEngine::run_forward_verify_body(int c, bool long_ctx, bool full_logits) {
             }
             k_mqa_combine_q8_batch<<<dim3(N_HEAD_CARD, B_VAL), 256, 0, s>>>(
                 st.v_mqa_part_out, st.v_mqa_part_m, st.v_mqa_part_l, st.act_xq, st.act_xd);
+            prof_mark(5);
             gemm_q8s(st, lw.mqa_wo, st.mqa_out, st.upd, N_HEAD_CARD * HD, N, B_VAL, N, 0, 1.0f, false, false, true);
             emit_p2p_after_attn();
         } else {
@@ -1309,6 +1345,7 @@ void NcEngine::run_forward_verify_body(int c, bool long_ctx, bool full_logits) {
             float* alpha_buf = st.gdp_alpha_save + (size_t) gi * MAX_VERIFY_B * GDP_H_CARD;
             float* beta_buf  = st.gdp_beta_save  + (size_t) gi * MAX_VERIFY_B * GDP_R * GDP_H_CARD;
 
+            prof_mark(6);
             NcQ8BatchSegDesc<6> desc{};
             desc.q[0] = lw.gdp_wq.q;    desc.d[0] = lw.gdp_wq.d;    desc.out[0] = qkv_buf;           desc.out_stride[0] = GDP_C_CARD;         desc.end[0] = Q_SZ;
             desc.q[1] = lw.gdp_wk.q;    desc.d[1] = lw.gdp_wk.d;    desc.out[1] = qkv_buf + Q_SZ;    desc.out_stride[1] = GDP_C_CARD;         desc.end[1] = desc.end[0] + K_SZ;
@@ -1316,22 +1353,25 @@ void NcEngine::run_forward_verify_body(int c, bool long_ctx, bool full_logits) {
             desc.q[3] = lw.gdp_wg.q;    desc.d[3] = lw.gdp_wg.d;    desc.out[3] = st.gdp_gate;       desc.out_stride[3] = GDP_H_CARD * GDP_V; desc.end[3] = desc.end[2] + GDP_H_CARD * GDP_V;
             desc.q[4] = lw.gdp_alpha.q; desc.d[4] = lw.gdp_alpha.d; desc.out[4] = alpha_buf;         desc.out_stride[4] = GDP_H_CARD;         desc.end[4] = desc.end[3] + GDP_H_CARD;
             desc.q[5] = lw.gdp_beta.q;  desc.d[5] = lw.gdp_beta.d;  desc.out[5] = beta_buf;          desc.out_stride[5] = GDP_R * GDP_H_CARD; desc.end[5] = desc.end[4] + GDP_R * GDP_H_CARD;
-            k_q8s_gemm_segs_small_b_sudot4<6, B_VAL><<<(desc.end[5] + 7) / 8, 256, 0, s>>>(desc, st.act_xq, st.act_xd, N);
+            constexpr int RW = (B_VAL <= 4) ? 2 : 1;
+            k_q8s_gemm_segs_small_b_sudot4<6, B_VAL><<<(desc.end[5] + 4 * RW - 1) / (4 * RW), 128, 0, s>>>(desc, st.act_xq, st.act_xd, N);
 
-            k_gdp_conv1d_silu_batch<<<grid_256(GDP_C_CARD), 256, 0, s>>>(
-                st.gdp_conv_state[(size_t) gi], lw.gdp_conv1d, qkv_buf, st.gdp_mixed, GDP_C_CARD, B_VAL);
-            k_gdp_l2norm_batch<<<dim3((unsigned) (GDP_H_CARD * 4), (unsigned) B_VAL), 128, 0, s>>>(
-                st.gdp_mixed, B_VAL);
-            k_gdp_scan_wave32<<<dim3((unsigned) GDP_H_CARD, (unsigned) (GDP_V / 4)), 128, 0, s>>>(
-                st.gdp_mixed, alpha_buf, beta_buf, lw.gdp_ssm_a, lw.gdp_dt_b,
-                arch.ssm_decay_min, st.gdp_state[(size_t) gi], st.gdp_out, B_VAL);
-            k_gdp_out_norm_silu_q8_batch<<<dim3((unsigned) GDP_H_CARD, (unsigned) B_VAL), GDP_V, 0, s>>>(
-                st.gdp_out, st.gdp_gate, lw.gdp_ssm_norm, arch.rms_eps, st.act_xq, st.act_xd);
+            prof_mark(7);
+            k_gdp_fused_verify<B_VAL><<<GDP_H_CARD, 512, 0, s>>>(
+                st.gdp_conv_state[(size_t) gi],
+                st.gdp_conv_bak + (size_t) gi * 3 * GDP_C_CARD,
+                lw.gdp_conv1d, qkv_buf, alpha_buf, beta_buf,
+                lw.gdp_ssm_a, lw.gdp_dt_b, arch.ssm_decay_min,
+                st.gdp_state[(size_t) gi],
+                st.gdp_state_bak + (size_t) gi * GDP_H_CARD * GDP_D * GDP_V,
+                st.gdp_gate, lw.gdp_ssm_norm, arch.rms_eps, st.act_xq, st.act_xd);
+            prof_mark(8);
             gemm_q8s(st, lw.gdp_wo, st.gdp_out, st.upd, GDP_H_CARD * GDP_V, N, B_VAL, N, 0, 1.0f, false, false, true);
             emit_p2p_after_attn();
         }
 
         if (lm.ffn_dense > 0) {
+            prof_mark(9);
             if (!cur_ready) {
                 k_hc_read_rmsnorm_q8_batch<<<B_VAL, 512, 0, s>>>(
                     st.streams, lw.hc_ffn_read, lw.ffn_norm, arch.rms_eps, st.cur, st.act_xq, st.act_xd);
@@ -1343,7 +1383,7 @@ void NcEngine::run_forward_verify_body(int c, bool long_ctx, bool full_logits) {
             if (peer_on_) {
                 if (l + 1 < NL && arch.layers[l + 1].ffn_exp == 0) {
                     const NcLayerW& lw_n = cw.L[l + 1];
-                    k_p2p_allreduce_f32_hc_write_rmsnorm_batch_bblk<false><<<B_VAL, 1024, 0, s>>>(
+                    k_p2p_allreduce_f32_hc_write_rmsnorm_batch_bblk<false><<<B_VAL, 512, 0, s>>>(
                         st.streams, lw.hc_ffn_mix, lw.hc_ffn_write, st.upd,
                         lw_n.hc_attn_read, lw_n.attn_norm, st.cur, st.act_xq, st.act_xd,
                         HcVec3{}, nullptr, nullptr, nullptr, nullptr,
@@ -1352,7 +1392,7 @@ void NcEngine::run_forward_verify_body(int c, bool long_ctx, bool full_logits) {
                     cur_ready = true;
                 } else if (l + 1 < NL && arch.layers[l + 1].ffn_exp > 0) {
                     const NcLayerW& lw_n = cw.L[l + 1];
-                    k_p2p_allreduce_f32_hc_write_rmsnorm_batch_bblk<true><<<B_VAL, 1024, 0, s>>>(
+                    k_p2p_allreduce_f32_hc_write_rmsnorm_batch_bblk<true><<<B_VAL, 512, 0, s>>>(
                         st.streams, lw.hc_ffn_mix, lw.hc_ffn_write, st.upd,
                         lw_n.hc_attn_read, lw_n.attn_norm, st.cur, st.act_xq, st.act_xd,
                         lw_n.hc_moe_read, lw_n.ffn_pre_exp_norm, st.shortcut, st.shortcut_xq, st.shortcut_xd,
@@ -1360,7 +1400,7 @@ void NcEngine::run_forward_verify_body(int c, bool long_ctx, bool full_logits) {
                         AR_CHUNK, P2P_AR_BLKS, st.d_ar_seq, ar_call++, st.d_ar_err);
                     pair_ready = true;
                 } else if (l == NL - 1) {
-                    k_p2p_allreduce_f32_hc_write_rmsnorm_batch_bblk<false><<<B_VAL, 1024, 0, s>>>(
+                    k_p2p_allreduce_f32_hc_write_rmsnorm_batch_bblk<false><<<B_VAL, 512, 0, s>>>(
                         st.streams, lw.hc_ffn_mix, lw.hc_ffn_write, st.upd,
                         cw.hc_head_read, cw.output_norm, st.cur, st.act_xq, st.act_xd,
                         HcVec3{}, nullptr, nullptr, nullptr, nullptr,
@@ -1368,7 +1408,7 @@ void NcEngine::run_forward_verify_body(int c, bool long_ctx, bool full_logits) {
                         AR_CHUNK, P2P_AR_BLKS, st.d_ar_seq, ar_call++, st.d_ar_err);
                     head_ready = true;
                 } else {
-                    k_p2p_allreduce_f32_hc_write_batch_bblk<<<B_VAL, 1024, 0, s>>>(
+                    k_p2p_allreduce_f32_hc_write_batch_bblk<<<B_VAL, 512, 0, s>>>(
                         st.streams, lw.hc_ffn_mix, lw.hc_ffn_write, st.upd, c,
                         st.p2p_my_buf, st.p2p_peer_buf, st.p2p_my_fl, st.p2p_peer_fl,
                         AR_CHUNK, P2P_AR_BLKS, st.d_ar_seq, ar_call++, st.d_ar_err);
@@ -1378,6 +1418,7 @@ void NcEngine::run_forward_verify_body(int c, bool long_ctx, bool full_logits) {
             }
         } else if (lm.ffn_exp > 0) {
             constexpr int MOE_UPD_STRIDE = N + MOE_LATENT;
+            prof_mark(10);
             if (!cur_ready) {
                 k_hc_read_rmsnorm_q8_batch<<<B_VAL, 512, 0, s>>>(
                     st.streams, lw.hc_ffn_read, lw.ffn_norm, arch.rms_eps, st.cur, st.act_xq, st.act_xd);
@@ -1391,18 +1432,21 @@ void NcEngine::run_forward_verify_body(int c, bool long_ctx, bool full_logits) {
                 lw.ffn_up_shexp.q, lw.ffn_up_shexp.d, st.act_xq, st.act_xd, st.sh_xq, st.sh_xd,
                 lw.ffn_latent_down.q, lw.ffn_latent_down.d, st.shortcut_xq, st.shortcut_xd, st.moe_lat_xq, st.moe_lat_xd);
 
-            k_router_topk_and_shexp_down_batch<B_VAL><<<B_VAL + (N / 8), 256, 0, s>>>(
+            constexpr int RW_SH = (B_VAL <= 4) ? 2 : 1;
+            k_router_topk_and_shexp_down_batch<B_VAL><<<B_VAL + (N / (4 * RW_SH)), 128, 0, s>>>(
                 st.router_lg, st.router_prob, arch.expert_norm, arch.expert_scale, st.d_topk_id, st.d_topk_w,
                 lw.ffn_down_shexp.q, lw.ffn_down_shexp.d, st.sh_xq, st.sh_xd, st.upd, MOE_UPD_STRIDE,
                 st.d_step_topk + (size_t) lm.moe_idx * B_VAL * TOPK);
             float* v_part_dn = reinterpret_cast<float*>(reinterpret_cast<uint8_t*>(st.moe_h_f16) + ((size_t) 48 << 20));
+            prof_mark(11);
             k_mxfp4_moe_up_relu2_q8_out_batch<B_VAL><<<dim3((unsigned) (FF_EXP_CARD / 32), (unsigned) (B_VAL * TOPK)), 256, 0, s>>>(
                 lw.d_ep_up, st.d_topk_id, st.moe_lat_xq, st.moe_lat_xd, st.moe_h_xq, st.moe_h_xd);
             k_mxfp4_moe_down_q8_batch_10<B_VAL><<<dim3((unsigned) (MOE_LATENT / 8), (unsigned) (B_VAL * TOPK)), 128, 0, s>>>(
                 lw.d_ep_dn, st.d_topk_id, st.d_topk_w, st.moe_h_xq, st.moe_h_xd, v_part_dn);
 
+            prof_mark(12);
             if (peer_on_) {
-                k_p2p_allreduce_f32_moe_latent_q8_batch_bblk<TOPK><<<B_VAL, 1024, 0, s>>>(
+                k_p2p_allreduce_f32_moe_latent_q8_batch_bblk<TOPK><<<B_VAL, 512, 0, s>>>(
                     st.upd, lw.ffn_routed_norm, arch.rms_eps, st.moe_lat_xq, st.moe_lat_xd, c,
                     st.p2p_my_buf, st.p2p_peer_buf, st.p2p_my_fl, st.p2p_peer_fl,
                     AR_CHUNK, P2P_AR_BLKS, st.d_ar_seq, ar_call++, st.d_ar_err, v_part_dn);
@@ -1425,6 +1469,7 @@ void NcEngine::run_forward_verify_body(int c, bool long_ctx, bool full_logits) {
         }
     }
 
+    prof_mark(13);
     if (!head_ready) {
         k_hc_read_rmsnorm_q8_batch<<<B_VAL, 512, 0, s>>>(
             st.streams, cw.hc_head_read, cw.output_norm, arch.rms_eps, st.cur, st.act_xq, st.act_xd);
@@ -1571,10 +1616,25 @@ void NcEngine::run_forward_card(int c, const int32_t* tokens, int B, int pos0, b
             }
             ck(cudaGraphLaunch(gexec, s), "verify graph launch");
         } else {
+            if (verify_prof_ && c == 0) st.prof_ev_n = 0;
             run_forward_verify_dispatch(c, B, long_ctx, cur_verify_full_logits_);
+            if (verify_prof_ && c == 0 && st.prof_ev_n > 0 && st.prof_ev_n < CardState::PROF_MAX_EV) {
+                (void) cudaEventRecord(st.prof_ev[st.prof_ev_n], s);
+                st.prof_ev_n++;
+            }
             ck(cudaGetLastError(), "verify forward launch");
         }
         ck(cudaStreamSynchronize(s), "verify forward sync");
+        if (verify_prof_ && c == 0 && st.prof_ev_n >= 2) {
+            for (int i = 0; i < st.prof_ev_n - 1; ++i) {
+                float ems = 0.0f;
+                if (cudaEventElapsedTime(&ems, st.prof_ev[i], st.prof_ev[i + 1]) == cudaSuccess) {
+                    prof_ms_[st.prof_ev_bkt[i]] += (double) ems;
+                }
+            }
+            prof_verify_calls_++;
+            st.prof_ev_n = 0;
+        }
         if (peer_on_ && *st.h_ar_err != 0) {
             const uint32_t eb = *st.h_ar_err;
             std::fprintf(stderr, "nemochonk: card %d peer allreduce error bits=0x%x (call_id=%u, B=%d, pos0=%d)\n",
@@ -1972,6 +2032,7 @@ void NcEngine::run_forward_card(int c, const int32_t* tokens, int B, int pos0, b
 }
 
 void NcEngine::reset() {
+    if (verify_prof_) dump_and_reset_prof("reset");
     {
         std::lock_guard<std::mutex> lk(worker_err_mu_);
         worker_err_ = nullptr;
@@ -1983,6 +2044,9 @@ void NcEngine::reset() {
     mtp_pos_ = 0;
     dirty_state_ = false;
     history_.clear();
+    if (model_.has_mtp() && draft_vocab_base_ > 0) {
+        set_mtp_draft_vocab(draft_vocab_base_);
+    }
 }
 
 const float* NcEngine::forward_batch(const int* token_ids, int B, bool compute_logits_last) {
@@ -2189,6 +2253,9 @@ int NcEngine::eval_prompt(const std::vector<int>& tokens,
         if (worker_err_) std::rethrow_exception(worker_err_);
     }
     if (out_processed) *out_processed = done;
+    if (model_.has_mtp() && draft_vocab_base_ > 0 && done > 0) {
+        register_draft_tokens(tokens.data(), done);
+    }
     return reused;
 }
 
@@ -2478,6 +2545,14 @@ void NcEngine::run_mtp_forward_step_body(int c, bool long_ctx, bool compute_logi
     const NcArch& arch = model_.arch();
     cudaStream_t s = st.stream;
     int ar_call = 0;
+    const bool do_prof = (verify_prof_ && c == 0 && compute_logits);
+    auto prof_mark = [&](int bkt) {
+        if (do_prof && st.prof_ev_n < CardState::PROF_MAX_EV) {
+            (void) cudaEventRecord(st.prof_ev[st.prof_ev_n], s);
+            st.prof_ev_bkt[st.prof_ev_n] = bkt;
+            st.prof_ev_n++;
+        }
+    };
 
 #if defined(__HIP_PLATFORM_AMD__) || defined(FNX_HIP)
     if (peer_on_) {
@@ -2486,6 +2561,7 @@ void NcEngine::run_mtp_forward_step_body(int c, bool long_ctx, bool compute_logi
 #endif
 
     // 1. Input norm: Card 0 normalizes token_embd[tok] (norm_e); Card 1 normalizes mtp_h_draft (norm_h)
+    prof_mark(14);
     if (c == 0) {
         k_mtp_prep_in_batch<true><<<1, 512, 0, s>>>(
             model_.embd_dev_ptr(0), st.d_mtp_args, nullptr, mw.norm_e, arch.rms_eps, nullptr, st.act_xq, st.act_xd);
@@ -2509,6 +2585,7 @@ void NcEngine::run_mtp_forward_step_body(int c, bool long_ctx, bool compute_logi
     }
 
     // 2. Single-layer Sparse MQA + DSA Indexer
+    prof_mark(15);
     if (!long_ctx) {
         NcQ8SegDesc<4, 2> desc{};
         desc.q[0] = mw.mqa_wq.q; desc.d[0] = mw.mqa_wq.d; desc.out[0] = st.mqa_q;     desc.end[0] = N_HEAD_CARD * HD;
@@ -2520,6 +2597,7 @@ void NcEngine::run_mtp_forward_step_body(int c, bool long_ctx, bool compute_logi
         k_mqa_ln_store_kv_q8_decode<<<1, 256, 0, s>>>(
             st.mqa_k, st.mqa_v, st.idx_k_raw, mw.idx_k_norm, mw.idx_k_norm_b, arch.ln_eps,
             st.mtp_k_q, st.mtp_k_d, st.mtp_v_q, st.mtp_v_d, st.mtp_k_idx_q, st.mtp_k_idx_d, st.d_mtp_args + 1);
+        prof_mark(16);
         k_mqa_split_kv_shared_q8_decode<false><<<MQA_SPLIT_K, 256, 0, s>>>(
             st.mqa_q, st.mtp_k_q, st.mtp_k_d, st.mtp_v_q, st.mtp_v_d,
             nullptr, st.d_mtp_args + 1, st.mqa_part_out, st.mqa_part_m, st.mqa_part_l);
@@ -2546,6 +2624,7 @@ void NcEngine::run_mtp_forward_step_body(int c, bool long_ctx, bool compute_logi
         k_indexer_filter_decode<<<64, 256, 0, s>>>(st.idx_scores, st.d_mtp_args + 1, st.idx_meta, st.idx_topk, st.idx_cand_i, st.idx_cand_u);
         k_indexer_finish_decode<<<1, 1024, 0, s>>>(st.idx_scores, st.d_mtp_args + 1, st.idx_meta, st.idx_cand_i, st.idx_cand_u, st.idx_topk);
 
+        prof_mark(16);
         k_mqa_split_kv_shared_q8_decode<true><<<MQA_SPLIT_K, 256, 0, s>>>(
             st.mqa_q, st.mtp_k_q, st.mtp_k_d, st.mtp_v_q, st.mtp_v_d,
             st.idx_topk, st.d_mtp_args + 1, st.mqa_part_out, st.mqa_part_m, st.mqa_part_l);
@@ -2565,6 +2644,7 @@ void NcEngine::run_mtp_forward_step_body(int c, bool long_ctx, bool compute_logi
     }
 
     // 3. Shortcut Latent MoE (10 routed + 1 shared)
+    prof_mark(17);
     constexpr int PREP_BLKS = ((NEXP + 15) / 16) + (FF_SH_CARD / 32) + (MOE_LATENT / 32);
     k_moe_prep_3way_decode<<<PREP_BLKS, 256, 0, s>>>(
         mw.ffn_gate_inp, mw.exp_probs_b, st.shortcut, arch.router_bias_on_logits,
@@ -2598,14 +2678,28 @@ void NcEngine::run_mtp_forward_step_body(int c, bool long_ctx, bool compute_logi
         st.mtp_res, st.upd, N, mw.norm_out, arch.rms_eps, st.mtp_h_draft, st.act_xq, st.act_xd);
 
     if (compute_logits) {
-        constexpr int N_PARTS = (VOCAB_CARD + 31) / 32;  // 4096
-        float*   part_val = st.logits;
-        int32_t* part_id  = reinterpret_cast<int32_t*>(st.logits + N_PARTS);
-        k_q8s_gemv_argmax_part_sudot4<4><<<N_PARTS, 256, 0, s>>>(
-            cw.output_w.q, cw.output_w.d, st.act_xq, st.act_xd, N, VOCAB_CARD, part_val, part_id);
-        k_argmax_reduce_part<<<1, 256, 0, s>>>(part_val, part_id, N_PARTS, st.d_argmax_id, st.d_argmax_val);
+        prof_mark(18);
+        if (draft_vocab_base_ > 0) {
+            const int n_rows = st.n_draft_rows_cap;
+            const int n_parts = (n_rows + 31) / 32;
+            float*   part_val  = st.logits;
+            int32_t* part_id   = reinterpret_cast<int32_t*>(st.logits + n_parts);
+            float*   part_val2 = st.logits + 2 * n_parts;
+            k_q8s_gemv_argmax_indexed_part_sudot4<4><<<n_parts, 256, 0, s>>>(
+                cw.output_w.q, cw.output_w.d, st.act_xq, st.act_xd, N, st.d_draft_rows, n_rows, part_val, part_id, part_val2);
+            k_argmax_reduce_part<<<1, 256, 0, s>>>(part_val, part_id, n_parts, st.d_argmax_id, st.d_argmax_val, part_val2, st.d_argmax_val2);
+        } else {
+            constexpr int N_PARTS = (VOCAB_CARD + 31) / 32;  // 4096
+            float*   part_val  = st.logits;
+            int32_t* part_id   = reinterpret_cast<int32_t*>(st.logits + N_PARTS);
+            float*   part_val2 = st.logits + 2 * N_PARTS;
+            k_q8s_gemv_argmax_part_sudot4<4><<<N_PARTS, 256, 0, s>>>(
+                cw.output_w.q, cw.output_w.d, st.act_xq, st.act_xd, N, VOCAB_CARD, part_val, part_id, part_val2);
+            k_argmax_reduce_part<<<1, 256, 0, s>>>(part_val, part_id, N_PARTS, st.d_argmax_id, st.d_argmax_val, part_val2, st.d_argmax_val2);
+        }
         ck(cudaMemcpyAsync(st.h_argmax_id, st.d_argmax_id, sizeof(int32_t), cudaMemcpyDeviceToHost, s), "mtp argmax id");
         ck(cudaMemcpyAsync(st.h_argmax_val, st.d_argmax_val, sizeof(float), cudaMemcpyDeviceToHost, s), "mtp argmax val");
+        ck(cudaMemcpyAsync(st.h_argmax_val2, st.d_argmax_val2, sizeof(float), cudaMemcpyDeviceToHost, s), "mtp argmax val2");
     }
 }
 
@@ -2655,13 +2749,28 @@ void NcEngine::run_mtp_forward_step_card(int c, int tok, const float* d_h_in, in
         }
         ck(cudaGraphLaunch(gexec, s), "mtp step graph launch");
     } else {
+        if (verify_prof_ && c == 0 && compute_logits) st.prof_ev_n = 0;
         run_mtp_forward_step_body(c, long_ctx, compute_logits);
+        if (verify_prof_ && c == 0 && compute_logits && st.prof_ev_n > 0 && st.prof_ev_n < CardState::PROF_MAX_EV) {
+            (void) cudaEventRecord(st.prof_ev[st.prof_ev_n], s);
+            st.prof_ev_n++;
+        }
         ck(cudaGetLastError(), "mtp step launch");
     }
     if (d_h_out && d_h_out != st.mtp_h_draft) {
         ck(cudaMemcpyAsync(d_h_out, st.mtp_h_draft, (size_t) N * sizeof(float), cudaMemcpyDeviceToDevice, s), "mtp h_out copy");
     }
     ck(cudaStreamSynchronize(s), "mtp step sync");
+    if (verify_prof_ && c == 0 && compute_logits && st.prof_ev_n >= 2) {
+        for (int i = 0; i < st.prof_ev_n - 1; ++i) {
+            float ems = 0.0f;
+            if (cudaEventElapsedTime(&ems, st.prof_ev[i], st.prof_ev[i + 1]) == cudaSuccess) {
+                prof_ms_[st.prof_ev_bkt[i]] += (double) ems;
+            }
+        }
+        prof_mtp_calls_++;
+        st.prof_ev_n = 0;
+    }
 #if defined(__HIP_PLATFORM_AMD__) || defined(FNX_HIP)
     if (peer_on_ && *st.h_ar_err != 0) {
         const uint32_t eb = *st.h_ar_err;
@@ -2826,7 +2935,8 @@ void NcEngine::run_mtp_kv_only_batch_body(int c) {
         desc.q[0] = mw.mqa_wk.q; desc.d[0] = mw.mqa_wk.d; desc.out[0] = st.mqa_k;     desc.out_stride[0] = HD;      desc.end[0] = HD;
         desc.q[1] = mw.mqa_wv.q; desc.d[1] = mw.mqa_wv.d; desc.out[1] = st.mqa_v;     desc.out_stride[1] = HD;      desc.end[1] = desc.end[0] + HD;
         desc.q[2] = mw.idx_wk.q; desc.d[2] = mw.idx_wk.d; desc.out[2] = st.idx_k_raw; desc.out_stride[2] = IDX_DIM; desc.end[2] = desc.end[1] + IDX_DIM;
-        k_q8s_gemm_segs_small_b_sudot4<3, B_VAL><<<(desc.end[2] + 7) / 8, 256, 0, s>>>(desc, st.act_xq, st.act_xd, N);
+        constexpr int RW = (B_VAL <= 4) ? 2 : 1;
+        k_q8s_gemm_segs_small_b_sudot4<3, B_VAL><<<(desc.end[2] + 4 * RW - 1) / (4 * RW), 128, 0, s>>>(desc, st.act_xq, st.act_xd, N);
 
         k_mqa_ln_store_kv_q8_batch_dpos<false><<<B_VAL, 512, 0, s>>>(
             st.mqa_k, st.mqa_v, st.idx_k_raw, mw.idx_k_norm, mw.idx_k_norm_b,
@@ -3157,21 +3267,33 @@ void NcEngine::run_mtp_draft_card(int c) {
         if (c == 0) {
             int32_t best_id = 0;
             float best_val = -INFINITY;
+            float best_val2 = -INFINITY;
             bool has_finite = false;
             for (int card = 0; card < NCARD; ++card) {
                 const float v    = cs_[card]->h_argmax_val[0];
+                const float v2   = cs_[card]->h_argmax_val2[0];
                 const int32_t id = card * VOCAB_CARD + cs_[card]->h_argmax_id[0];
-                if (std::isfinite(v) && (!has_finite || v > best_val || (v == best_val && id < best_id))) {
-                    has_finite = true;
-                    best_val   = v;
-                    best_id    = id;
+                if (std::isfinite(v)) {
+                    if (!has_finite || v > best_val || (v == best_val && id < best_id)) {
+                        if (has_finite && best_val > best_val2) best_val2 = best_val;
+                        has_finite = true;
+                        best_val   = v;
+                        best_id    = id;
+                    } else if (v > best_val2) {
+                        best_val2 = v;
+                    }
                 }
+                if (std::isfinite(v2) && v2 > best_val2) best_val2 = v2;
             }
             mtp_out_toks_[(size_t) k] = best_id;
+            mtp_actual_k_ = k + 1;
+            mtp_stop_early_ = (mtp_stop_margin_ > 0.0f && has_finite && std::isfinite(best_val2) &&
+                               (best_val - best_val2) < mtp_stop_margin_);
         }
         if (!bar_.wait(NCARD)) {
             throw std::runtime_error("nemochonk: peer aborted after mtp_draft argmax");
         }
+        if (mtp_stop_early_) break;
         tok = mtp_out_toks_[(size_t) k];
     }
 }
@@ -3244,6 +3366,8 @@ void NcEngine::mtp_draft(int anchor_tok, int K, std::vector<int>& out_drafts, fl
     bar_.reset_abort();
     mtp_anchor_tok_ = anchor_tok;
     mtp_K_ = K;
+    mtp_actual_k_ = 0;
+    mtp_stop_early_ = false;
     mtp_out_toks_.assign((size_t) K, 0);
     mtp_step0_hidden_out_ = out_step0_hidden;
     dispatch_cmd(Cmd::MtpDraft);
@@ -3252,7 +3376,7 @@ void NcEngine::mtp_draft(int anchor_tok, int K, std::vector<int>& out_drafts, fl
         dirty_state_ = true;
         std::rethrow_exception(worker_err_);
     }
-    out_drafts.assign(mtp_out_toks_.begin(), mtp_out_toks_.end());
+    out_drafts.assign(mtp_out_toks_.begin(), mtp_out_toks_.begin() + mtp_actual_k_);
 }
 
 void NcEngine::mtp_sync_after_verify(const int32_t* verify_toks, int n_matched_kv, bool used_mtp_step0) {
@@ -3338,6 +3462,116 @@ void NcEngine::rollback_and_mtp_sync(int n_keep, const int32_t* verify_toks, int
         history_.resize((size_t) pos_);
     }
     mtp_pos_ += 1 + n_matched_kv;
+}
+
+void NcEngine::set_mtp_draft_vocab(int base_v) {
+    if (!model_.has_mtp()) return;
+    base_v = std::max(0, std::min(VOCAB, base_v));
+    if (base_v != draft_vocab_base_) {
+        for (int c = 0; c < NCARD; ++c) {
+            CardState& st = *cs_[c];
+            ck(cudaSetDevice(st.dev), "cudaSetDevice(set_mtp_draft_vocab)");
+            for (int lc = 0; lc < 2; ++lc) {
+                for (int cl = 0; cl < 2; ++cl) {
+                    if (st.mtp_step_graph[lc][cl]) {
+                        (void) cudaGraphExecDestroy(st.mtp_step_graph[lc][cl]);
+                        st.mtp_step_graph[lc][cl] = nullptr;
+                    }
+                }
+            }
+        }
+    }
+    draft_vocab_base_ = base_v;
+    if (base_v == 0) {
+        draft_seen_.clear();
+        for (int c = 0; c < NCARD; ++c) {
+            cs_[c]->n_draft_rows_cap = 0;
+            draft_extra_cnt_[c] = 0;
+        }
+        return;
+    }
+    draft_seen_.assign((size_t) VOCAB, 0);
+    constexpr int DYN_SLOTS = 4096;
+    for (int c = 0; c < NCARD; ++c) {
+        CardState& st = *cs_[c];
+        const int base_cnt = std::max(0, std::min(VOCAB_CARD, base_v - c * VOCAB_CARD));
+        const int cap = std::min(VOCAB_CARD, base_cnt + DYN_SLOTS);
+        std::vector<int32_t> rows((size_t) cap, -1);
+        for (int r = 0; r < base_cnt; ++r) {
+            rows[(size_t) r] = r;
+            draft_seen_[(size_t) (c * VOCAB_CARD + r)] = 1;
+        }
+        st.n_draft_rows_cap = cap;
+        draft_extra_cnt_[c] = 0;
+        ck(cudaSetDevice(st.dev), "cudaSetDevice(upload d_draft_rows)");
+        ck(cudaMemcpy(st.d_draft_rows, rows.data(), (size_t) cap * sizeof(int32_t), cudaMemcpyHostToDevice), "upload d_draft_rows");
+    }
+}
+
+void NcEngine::register_draft_tokens(const int* toks, int n) {
+    if (!model_.has_mtp() || draft_vocab_base_ <= 0 || !toks || n <= 0) return;
+    if (draft_seen_.size() != (size_t) VOCAB) return;
+    std::vector<int32_t> add[NCARD];
+    int start_off[NCARD]{};
+    for (int c = 0; c < NCARD; ++c) {
+        const int base_cnt = std::max(0, std::min(VOCAB_CARD, draft_vocab_base_ - c * VOCAB_CARD));
+        start_off[c] = base_cnt + draft_extra_cnt_[c];
+    }
+    for (int i = 0; i < n; ++i) {
+        const int t = toks[i];
+        if (t < 0 || t >= VOCAB || draft_seen_[(size_t) t]) continue;
+        const int c = t / VOCAB_CARD;
+        const int base_cnt = std::max(0, std::min(VOCAB_CARD, draft_vocab_base_ - c * VOCAB_CARD));
+        if (base_cnt + draft_extra_cnt_[c] >= cs_[c]->n_draft_rows_cap) continue;
+        draft_seen_[(size_t) t] = 1;
+        add[c].push_back(t - c * VOCAB_CARD);
+        draft_extra_cnt_[c]++;
+    }
+    for (int c = 0; c < NCARD; ++c) {
+        if (add[c].empty()) continue;
+        CardState& st = *cs_[c];
+        ck(cudaSetDevice(st.dev), "cudaSetDevice(register_draft_tokens)");
+        ck(cudaMemcpy(st.d_draft_rows + start_off[c], add[c].data(),
+                      add[c].size() * sizeof(int32_t), cudaMemcpyHostToDevice), "append d_draft_rows");
+    }
+}
+
+void NcEngine::set_mtp_stop_margin(float margin) {
+    mtp_stop_margin_ = std::max(0.0f, margin);
+}
+
+void NcEngine::dump_and_reset_prof(const char* tag) {
+    if (prof_verify_calls_ > 0) {
+        static const char* kVNames[14] = {
+            "embd_norm", "attn_proj", "idx_score", "idx_sel", "mqa_kv", "attn_wo_p2p",
+            "gdp_proj", "gdp_fused", "gdp_wo_p2p", "dense_ffn", "moe_prep", "moe_exp",
+            "moe_post", "lm_head"
+        };
+        double sum = 0.0;
+        std::fprintf(stderr, "[verify-prof %s] calls=%d", tag, prof_verify_calls_);
+        for (int b = 0; b < 14; ++b) {
+            const double v = prof_ms_[b] / (double) prof_verify_calls_;
+            sum += v;
+            std::fprintf(stderr, " %s=%.3f", kVNames[b], v);
+        }
+        std::fprintf(stderr, " SUM=%.3f ms/call\n", sum);
+    }
+    if (prof_mtp_calls_ > 0) {
+        static const char* kMNames[5] = {
+            "mtp_in", "mtp_idx", "mtp_mqa", "mtp_moe", "mtp_lm"
+        };
+        double sum = 0.0;
+        std::fprintf(stderr, "[mtp-step-prof %s] calls=%d", tag, prof_mtp_calls_);
+        for (int b = 0; b < 5; ++b) {
+            const double v = prof_ms_[14 + b] / (double) prof_mtp_calls_;
+            sum += v;
+            std::fprintf(stderr, " %s=%.3f", kMNames[b], v);
+        }
+        std::fprintf(stderr, " SUM=%.3f ms/call\n", sum);
+    }
+    for (int b = 0; b < PROF_BUCKETS; ++b) prof_ms_[b] = 0.0;
+    prof_verify_calls_ = 0;
+    prof_mtp_calls_ = 0;
 }
 
 }  // namespace fnx::nc
