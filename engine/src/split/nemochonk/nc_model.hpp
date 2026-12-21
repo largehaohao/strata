@@ -5,7 +5,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <memory>
-#include <string>
+#include <cstring>
 #include <vector>
 
 #include "../src/gguf.hpp"
@@ -82,7 +82,7 @@ struct NcLayerW {
 };
 
 // Per-card Bidirectional Swap-Pool for Split-MXFP4 routed experts.
-// Total per-card experts across 28 MoE layers = 14,336 slots * 1.594 MiB = 22.31 GiB.
+// Total per-card experts across 28 MoE layers = 28 * 512 = 14,336 slots * 1.594 MiB = 22.31 GiB.
 // Resident experts (~85-90% on 24 GiB RX 7900 XTX) live in VRAM (`d_pool`).
 // Only the spill experts + 1 swap slot live in mapped pinned host RAM (`h_pool`: ~2.4 GiB/card,
 // staying well inside the 30.98 GiB AMD TTM GTT cap across both cards!).
@@ -218,6 +218,7 @@ private:
     int eos_id_ = EOS_ID;
     bool has_mtp_ = false;
 
+    void cleanup_resources() noexcept;
     void parse_arch(const fnx::Gguf& g);
     void load_card(int c, const fnx::Gguf& g, int max_ctx, const fnx::Gguf* mtp_g);
     void load_mtp_card(int c, const fnx::Gguf& mg, int mtp_vram_slots);

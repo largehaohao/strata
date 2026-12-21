@@ -138,6 +138,7 @@ struct NcArch {
 #endif
 
 NC_HD float e8m0_to_fp32_half(uint8_t x) {
+    if (x == 255) return 0.0f;  // OCP MXFP4 E8M0 NaN sentinel
     const uint32_t bits = (x < 2) ? (0x00200000u << x) : (uint32_t(x - 1) << 23);
 #if defined(__CUDA_ARCH__) || defined(__HIP_DEVICE_COMPILE__)
     return __uint_as_float(bits);
@@ -206,7 +207,7 @@ inline float fp16_to_fp32_host(uint16_t h) {
     return f;
 }
 
-// IEEE-754 float32 -> half-precision (uint16_t) conversion (host-safe, RNE)
+// IEEE-754 float32 -> half-precision (uint16_t) conversion (host-safe, RNE with monotonic finite saturation)
 inline uint16_t fp32_to_fp16_host(float f) {
     uint32_t x;
     std::memcpy(&x, &f, sizeof(x));
@@ -215,14 +216,20 @@ inline uint16_t fp32_to_fp16_host(float f) {
     if (abs_x >= 0x7F800000u) {
         return (uint16_t) (sign | 0x7C00u | ((abs_x > 0x7F800000u) ? 0x0200u : 0u));
     }
-    if (abs_x < 0x38800000u) {
-        if (abs_x < 0x33000000u) return (uint16_t) sign;
-        const int shift = 113 - (int) (abs_x >> 23);
-        uint32_t mant = 0x00800000u | (x & 0x007FFFFFu);
-        return (uint16_t) (sign | (mant >> (shift + 13)));
-    }
-    if (abs_x >= 0x47800000u) {
+    // Saturate monotonically at max finite FP16 (65504.0f) for any finite input >= 65520.0f (0x477FE000)
+    if (abs_x >= 0x477FE000u) {
         return (uint16_t) (sign | 0x7BFFu);
+    }
+    if (abs_x < 0x38800000u) {
+        // Underflow to signed zero when <= 2^-25 (halfway to smallest subnormal 2^-24 rounds to even 0)
+        if (abs_x <= 0x33000000u) return (uint16_t) sign;
+        const int rshift = (113 - (int) (abs_x >> 23)) + 13;  // [14, 24]
+        const uint32_t mant = 0x00800000u | (x & 0x007FFFFFu);
+        uint32_t q = mant >> rshift;
+        const uint32_t rem = mant & ((1u << rshift) - 1u);
+        const uint32_t half = 1u << (rshift - 1);
+        if (rem > half || (rem == half && (q & 1u))) q += 1u;
+        return (uint16_t) (sign | q);
     }
     const uint32_t exp = ((abs_x >> 23) - 112u) << 10;
     const uint32_t mant = (abs_x >> 13) & 0x03FFu;
