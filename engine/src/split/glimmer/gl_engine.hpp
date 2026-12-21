@@ -1,0 +1,178 @@
+// Dual-GPU tensor-parallel execution engine for Muse-Glimmer-1.5-30B (+ DFlash-2 speculative decoding).
+// Zero peer-to-peer GPU APIs: cross-card AllReduce uses page-locked host FP16 staging.
+#pragma once
+
+#include <atomic>
+#include <cstdint>
+#include <functional>
+#include <memory>
+#include <random>
+#include <string>
+#include <thread>
+#include <vector>
+
+#include "gl_config.hpp"
+#include "gl_model.hpp"
+
+namespace fnx::gl {
+
+struct SampleParams {
+    float temperature       = 1.0f;
+    float top_p             = 0.95f;
+    float min_p             = 0.0f;
+    int   top_k             = 64;
+    float repeat_penalty    = 1.0f;
+    float presence_penalty  = 0.0f;
+    float frequency_penalty = 0.0f;
+    int   repeat_last_n     = 64;
+    uint64_t seed           = 0;
+};
+
+struct VramCardInfo {
+    int    dev           = 0;
+    size_t free_b        = 0;
+    size_t total_b       = 0;
+    size_t used_b        = 0;
+    size_t static_vram_b = 0;
+};
+
+class GlEngine {
+public:
+    GlEngine(GlModel& model, int max_ctx);
+    ~GlEngine();
+
+    GlEngine(const GlEngine&) = delete;
+    GlEngine& operator=(const GlEngine&) = delete;
+
+    void reset();
+
+    // Evaluate prompt tokens with prefix reuse (ring-safe for SWA). Returns reused token count.
+    int eval_prompt(const std::vector<int>& tokens,
+                    const std::atomic<bool>& cancel_flag,
+                    const std::function<void(int, int)>& on_progress,
+                    int* out_processed = nullptr);
+
+    // Forward a single token at current pos_ (advances pos_ and ingests DFlash tap if enabled).
+    const float* forward_one(int token_id, bool compute_logits);
+
+    // Sample next token from host_logits_ (row 0).
+    int sample(const SampleParams& sp, const std::vector<int>& history, std::mt19937_64& rng) const;
+
+    // DFlash-2 speculative decoding API:
+    bool has_dflash() const { return model_.has_dflash(); }
+
+    // Run 5-layer TP2 DFlash-2 on [anchor_tok, mask*15] -> returns 16 tokens [anchor, d1..d15].
+    std::vector<int32_t> draft_propose(int32_t anchor_tok);
+
+    // Run 52-layer TP2 target forward on B tokens (1 <= B <= MAX_VERIFY_B) starting at pos_,
+    // capturing taps for all B tokens without advancing pos_ yet.
+    void verify_batch(const int32_t* token_ids, int B, bool need_full_logits);
+
+    // Sample/verify step for row in [0, B): checks if draft_tok is accepted; returns target token.
+    int verify_sample_step(int row, int draft_tok, const SampleParams& sp,
+                           const std::vector<int>& history,
+                           std::mt19937_64& rng, bool& accepted_draft) const;
+
+    // Commit the first n_keep tokens of the last verify_batch (1 <= n_keep <= B):
+    // advances pos_ and df_pos_ by n_keep and ingests accepted taps into DFlash-2 KV cache.
+    void commit_verify(const int32_t* committed_toks, int n_keep);
+
+    int pos() const { return pos_; }
+    int df_pos() const { return df_pos_; }
+    int max_ctx() const { return max_ctx_; }
+    const std::vector<int>& history() const { return history_; }
+    int verify_argmax(int row) const { return verify_argmax_id_[row]; }
+    const float* verify_logits(int row) const { return host_verify_logits_ + (size_t) row * VOCAB; }
+
+    std::vector<VramCardInfo> vram_info() const;
+
+    struct CardState;
+
+private:
+    enum class JobKind {
+        None,
+        Quit,
+        TargetForward,
+        DraftIngestTaps,
+        DraftPropose,
+    };
+
+    GlModel& model_;
+    int max_ctx_  = 0;
+    int pos_      = 0;
+    int df_pos_   = 0;
+    std::vector<int> history_;
+    mutable std::vector<float> sample_buf_;
+
+    std::unique_ptr<CardState> cs_[NCARD];
+
+    // Zero-peer host-pinned AllReduce staging (FP16) & logit/candidate exchange
+    static constexpr int AR_MAX_ELEMS = PREFILL_MAX_B * N;
+    uint16_t* ar_in_f16_[NCARD]   = {};  // host-pinned [AR_MAX_ELEMS] per card
+    uint16_t* ar_out_f16_         = nullptr;
+    float*    host_emb_           = nullptr;  // host-pinned [PREFILL_MAX_B * N]
+    float*    host_logits_        = nullptr;  // host-pinned [VOCAB]
+    float*    host_verify_logits_ = nullptr;  // host-pinned [MAX_VERIFY_B * VOCAB]
+    int32_t   verify_argmax_id_[MAX_VERIFY_B]{};
+
+    // Per-card top-16 / argmax staging on host
+    struct HostCand { float score; int32_t id; };
+    HostCand  host_argmax_[NCARD][MAX_VERIFY_B]{};
+    HostCand  host_df_topk_[NCARD][DF_DRAFT_K * DF_SEL_TOPK]{};
+    HostCand  host_df_merged_[DF_DRAFT_K * DF_SEL_TOPK]{};
+    int32_t   host_df_out_ids_[DF_BLOCK_SIZE]{};
+
+    // Abort-safe spin barrier for NCARD worker threads
+    struct Barrier {
+        std::atomic<int>  arrived{0};
+        std::atomic<int>  phase{0};
+        std::atomic<bool> aborted{false};
+
+        void reset_abort() {
+            arrived.store(0, std::memory_order_relaxed);
+            aborted.store(false, std::memory_order_release);
+        }
+        void abort() { aborted.store(true, std::memory_order_release); }
+
+        bool wait(int n) {
+            if (aborted.load(std::memory_order_acquire)) return false;
+            const int p = phase.load(std::memory_order_relaxed);
+            if (arrived.fetch_add(1, std::memory_order_acq_rel) == n - 1) {
+                arrived.store(0, std::memory_order_relaxed);
+                phase.store(p + 1, std::memory_order_release);
+                return !aborted.load(std::memory_order_acquire);
+            }
+            while (phase.load(std::memory_order_acquire) == p) {
+                if (aborted.load(std::memory_order_acquire)) return false;
+            }
+            return !aborted.load(std::memory_order_acquire);
+        }
+    };
+
+    Barrier  ar_bar_;
+    Barrier  job_start_bar_;
+    Barrier  job_done_bar_;
+    std::thread workers_[NCARD];
+    std::exception_ptr worker_err_;
+    std::atomic<bool>  worker_has_err_{false};
+
+    // Current job parameters
+    JobKind job_kind_       = JobKind::None;
+    int     job_B_          = 0;
+    int     job_pos0_       = 0;
+    bool    job_logits_     = false;
+    bool    job_all_logits_ = false;
+    bool    job_full_copy_  = false;
+    bool    job_taps_       = false;
+    int     job_tap_off_    = 0;
+    int32_t job_anchor_     = 0;
+
+    void worker_loop(int c);
+    void dispatch_job(JobKind kind);
+    void allreduce_f16(int c, float* d_buf, int n_elems);
+    void run_target_forward(int c);
+    void run_draft_ingest_taps(int c);
+    void run_draft_propose(int c);
+};
+
+}  // namespace fnx::gl
