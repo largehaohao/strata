@@ -1,0 +1,73 @@
+diff --git a/engine/src/split/CMakeLists.txt b/engine/src/split/CMakeLists.txt
+index 1e1f025..1573452 100644
+--- a/engine/src/split/CMakeLists.txt
++++ b/engine/src/split/CMakeLists.txt
+@@ -19,6 +19,7 @@ set(STRATA_SPLIT_PF_JOB "64" CACHE STRING "rows of one expert per prompt-path jo
+ option(STRATA_BUILD_SPLIT_FLASH_NEXT "Build strata-split-N for Qwen3.8-Flash-Next (2, 3 or 4 cards)" ON)
+ option(STRATA_BUILD_SPLIT_QWEN4_35B "Build strata-split-qwen4-35b-N for Qwen4-35B-A3B (2 or 4 cards)" ON)
+ option(STRATA_BUILD_SPLIT_NEMOCHONK "Build strata-split-nemochonk-N for Mistral NemoChonk-Nano-95B-A7B MXFP4_MOE (2 or 4 cards)" ON)
++option(STRATA_BUILD_SPLIT_GLIMMER "Build strata-split-glimmer-N for Meta Muse-Glimmer-1.5-30B + DFlash-2 (2 or 4 cards)" ON)
+ 
+ set(_fnx_hip OFF)
+ if(STRATA_ENABLE_HIP AND NOT STRATA_ENABLE_CUDA AND NOT APPLE)
+@@ -326,6 +327,45 @@ if(STRATA_BUILD_SPLIT_NEMOCHONK)
+   endforeach()
+ endif()
+ 
++if(STRATA_BUILD_SPLIT_GLIMMER)
++  set(_gl_src
++      ${_sp}/src/gguf.cpp
++      ${_sp}/glimmer/gl_model.cpp
++      ${_sp}/glimmer/gl_engine.cu
++      ${_sp}/glimmer/gl_main.cpp)
++  if(_fnx_hip)
++    set_source_files_properties(${_sp}/glimmer/gl_model.cpp ${_sp}/glimmer/gl_engine.cu ${_sp}/glimmer/gl_main.cpp PROPERTIES LANGUAGE HIP)
++  else()
++    set_source_files_properties(${_sp}/glimmer/gl_model.cpp ${_sp}/glimmer/gl_main.cpp PROPERTIES LANGUAGE CUDA)
++  endif()
++  foreach(_n ${STRATA_SPLIT_CARDS})
++    if(NOT _n MATCHES "^[24]$")
++      continue()
++    endif()
++    set(_t strata-split-glimmer-${_n})
++    add_executable(${_t} ${_gl_src})
++    target_include_directories(${_t} PRIVATE ${PROJECT_SOURCE_DIR}/include)
++    if(_fnx_hip)
++      target_include_directories(${_t} PRIVATE ${_sp}/src/hip ${_sp}/src ${_sp}/glimmer ${_sp_quant})
++      target_compile_definitions(${_t} PRIVATE FNX_NCARD=${_n} FNX_ARCH=${STRATA_SPLIT_ARCH} FNX_27B=0 FNX_HIP=1 STRATA_USE_HIP=1 FNX_DIR="${_sp}")
++      target_compile_options(${_t} PRIVATE "$<$<COMPILE_LANGUAGE:HIP>:SHELL:-include ${_sp}/src/hip/fnx_hip.h>")
++      target_link_libraries(${_t} PRIVATE strata_hip_runtime ${STRATA_HIP_BLAS_TARGETS})
++      set_target_properties(${_t} PROPERTIES CXX_STANDARD 17 HIP_STANDARD 17 HIP_STANDARD_REQUIRED ON HIP_ARCHITECTURES "${_fnx_hip_archs}")
++      find_package(Threads REQUIRED)
++      target_link_libraries(${_t} PRIVATE Threads::Threads strata_split_spec)
++      continue()
++    endif()
++    target_include_directories(${_t} PRIVATE ${_sp}/src ${_sp}/glimmer ${_sp_quant})
++    target_compile_definitions(${_t} PRIVATE FNX_NCARD=${_n} FNX_ARCH=${STRATA_SPLIT_ARCH} FNX_27B=0 FNX_DIR="${_sp}")
++    target_compile_options(${_t} PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:--use_fast_math --expt-relaxed-constexpr -Wno-deprecated-gpu-targets>)
++    set_target_properties(${_t} PROPERTIES CUDA_ARCHITECTURES "${STRATA_SPLIT_ARCH}-real" CUDA_STANDARD 17 CUDA_STANDARD_REQUIRED ON CXX_STANDARD 17)
++    find_package(Threads REQUIRED)
++    find_package(CUDAToolkit REQUIRED)
++    target_link_libraries(${_t} PRIVATE CUDA::cuda_driver Threads::Threads strata_split_spec)
++    set_target_properties(${_t} PROPERTIES CUDA_RUNTIME_LIBRARY Shared)
++  endforeach()
++endif()
++
+ # Standalone byte/graph check, built explicitly; it does not load model weights.
+ add_executable(split_moe_stage_test EXCLUDE_FROM_ALL ${_sp}/tools/moe_stage_test.cu)
+ target_include_directories(split_moe_stage_test PRIVATE ${_sp}/src)
+@@ -549,6 +589,14 @@ if(STRATA_BUILD_TESTS)
+   find_package(Threads REQUIRED)
+   target_link_libraries(split_nemochonk_test PRIVATE Threads::Threads)
+   add_test(NAME split_nemochonk_test COMMAND split_nemochonk_test)
++  add_executable(split_glimmer_test ${_sp}/tools/glimmer_test.cpp ${_sp}/src/gguf.cpp)
++  target_include_directories(split_glimmer_test PRIVATE ${_sp}/src ${_sp}/glimmer ${_sp}/tools)
++  target_compile_definitions(split_glimmer_test PRIVATE FNX_NCARD=2 FNX_27B=0)
++  target_compile_features(split_glimmer_test PRIVATE cxx_std_17)
++  set_target_properties(split_glimmer_test PROPERTIES CUDA_ARCHITECTURES OFF)
++  find_package(Threads REQUIRED)
++  target_link_libraries(split_glimmer_test PRIVATE Threads::Threads)
++  add_test(NAME split_glimmer_test COMMAND split_glimmer_test)
+   if(TARGET strata-split-nemochonk-2)
+     add_executable(split_nemochonk_gpu_test EXCLUDE_FROM_ALL
+                    ${_sp}/tools/nemochonk_gpu_test.cu
