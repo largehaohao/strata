@@ -67,10 +67,10 @@ struct NcLayerW {
 
     // Latent MoE (valid when arch.layers[l].ffn_exp > 0)
     HcVec3  hc_moe_read{};
-    float*  ffn_pre_exp_norm = nullptr;  // [N] F32
-    float*  ffn_routed_norm  = nullptr;  // [MOE_LATENT] F32
-    float*  ffn_gate_inp     = nullptr;  // [NEXP, N] F32
-    float*  exp_probs_b      = nullptr;  // [NEXP] F32
+    float*    ffn_pre_exp_norm = nullptr;  // [N] F32
+    float*    ffn_routed_norm  = nullptr;  // [MOE_LATENT] F32
+    uint16_t* ffn_gate_inp     = nullptr;  // [NEXP, N] F16
+    float*    exp_probs_b      = nullptr;  // [NEXP] F32
     Q8Split ffn_latent_down{}; // [MOE_LATENT, N]
     Q8Split ffn_latent_up{};   // [N, MOE_LATENT]
     Q8Split ffn_up_shexp{};    // [FF_SH_CARD, N]
@@ -120,6 +120,44 @@ struct NcExpertCache {
     std::atomic<uint64_t> swaps{0};
 };
 
+struct NcMtpCardW {
+    bool      loaded            = false;
+    float*    norm_e            = nullptr;  // [N] F32 (used on card 0)
+    float*    norm_h            = nullptr;  // [N] F32 (used on card 1)
+    float*    norm_out          = nullptr;  // [N] F32 (replicated mtp.norm.weight)
+    Q8Split   linear_half{};                // [N, N] col-split half of mtp.linear.weight
+
+    float*    attn_norm         = nullptr;  // [N] F32
+    Q8Split   mqa_wq{};                     // [N_HEAD_CARD * HD, N]
+    Q8Split   mqa_wk{};                     // [HD, N]
+    Q8Split   mqa_wv{};                     // [HD, N]
+    Q8Split   mqa_wo{};                     // [N, N_HEAD_CARD * HD]
+    float*    idx_q_norm        = nullptr;  // [N] F32
+    float*    idx_q_norm_b      = nullptr;  // [N] F32
+    float*    idx_k_norm        = nullptr;  // [IDX_DIM] F32
+    float*    idx_k_norm_b      = nullptr;  // [IDX_DIM] F32
+    Q8Split   idx_wq_b{};                   // [IDX_HEADS * IDX_DIM, N]
+    Q8Split   idx_wk{};                     // [IDX_DIM, N]
+    Q8Split   idx_proj{};                   // [IDX_HEADS, N]
+
+    float*    ffn_norm          = nullptr;  // [N] F32
+    float*    ffn_pre_exp_norm  = nullptr;  // [N] F32
+    float*    ffn_routed_norm   = nullptr;  // [MOE_LATENT] F32
+    uint16_t* ffn_gate_inp      = nullptr;  // [NEXP, N] F16
+    float*    exp_probs_b       = nullptr;  // [NEXP] F32
+    Q8Split   ffn_latent_down{};            // [MOE_LATENT, N]
+    Q8Split   ffn_latent_up{};              // [N, MOE_LATENT]
+    Q8Split   ffn_up_shexp{};               // [FF_SH_CARD, N]
+    Q8Split   ffn_down_shexp{};             // [N, FF_SH_CARD]
+
+    const char** d_ep_up        = nullptr;  // [NEXP]
+    const char** d_ep_dn        = nullptr;  // [NEXP]
+    char*        ep_vpool       = nullptr;
+    char*        ep_hpool       = nullptr;
+    char*        ep_hpool_dev   = nullptr;
+    int          ep_vram_slots  = 0;
+};
+
 struct NcCardW {
     int dev = 0;
     std::vector<void*> dev_allocs;
@@ -128,16 +166,19 @@ struct NcCardW {
     Q8Split  output_w{};             // [VOCAB_CARD, N]
     HcVec3   hc_head_read{};
     NcExpertCache ecache;
+    NcMtpCardW mtp;
     size_t static_vram_bytes = 0;
 };
 
 class NcModel {
 public:
-    NcModel(const std::string& gguf_path, const int devs[NCARD], int max_ctx);
+    NcModel(const std::string& gguf_path, const int devs[NCARD], int max_ctx,
+            const std::string& mtp_gguf_path = "");
     // Construct an empty NcModel shell for unit/GPU testing (without opening a 53 GB GGUF)
     struct TestTag {};
     NcModel(TestTag, const NcArch& arch, const int devs[NCARD]);
     void init_test_embd();
+    void init_test_mtp();
     ~NcModel();
 
     NcModel(const NcModel&) = delete;
@@ -146,13 +187,17 @@ public:
     const NcArch& arch() const { return arch_; }
     NcCardW& card(int c) { return cards_[c]; }
     const NcCardW& card(int c) const { return cards_[c]; }
+    bool has_mtp() const { return has_mtp_; }
 
     // Mapped pinned host pointer for token_embd.weight ([VOCAB, N] raw Q8_0)
     const uint8_t* embd_dev_ptr(int c) const { return embd_dev_ptr_[c]; }
 
     // End-of-decode-step hot-expert promotion (zero mid-layer syncs!).
-    // `step_topk` has `arch_.n_moe_layers * TOPK` expert IDs for this decode step.
-    void finish_decode_step(int c, const int32_t* step_topk, void* stream);
+    // `step_topk` has `arch_.n_moe_layers * B * TOPK` expert IDs for this decode/verify step.
+    void finish_decode_step(int c, const int32_t* step_topk, void* stream, int B = 1);
+
+    // End-of-prefill batch promotion of hottest host experts based on per-expert activation histogram [n_moe * NEXP]
+    void promote_hot_from_prefill(int c, const uint32_t* pf_hist, void* stream);
 
     // Record prefill cache telemetry without swapping/stalling
     void record_prefill_hits(int c, int moe_idx, const int32_t* topk_ids, int k);
@@ -171,9 +216,11 @@ private:
     const uint8_t* embd_dev_ptr_[NCARD] = {};
     int bos_id_ = BOS_ID;
     int eos_id_ = EOS_ID;
+    bool has_mtp_ = false;
 
     void parse_arch(const fnx::Gguf& g);
-    void load_card(int c, const fnx::Gguf& g, int max_ctx);
+    void load_card(int c, const fnx::Gguf& g, int max_ctx, const fnx::Gguf* mtp_g);
+    void load_mtp_card(int c, const fnx::Gguf& mg, int mtp_vram_slots);
 };
 
 }  // namespace fnx::nc

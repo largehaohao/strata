@@ -18,7 +18,12 @@ namespace fnx::nc {
 
 constexpr int NCARD = FNX_NCARD;
 static_assert(NCARD == 2 || NCARD == 4, "strata-split-nemochonk supports 2 or 4 cards");
-constexpr int PREFILL_MAX_B = 512;
+constexpr int PREFILL_MAX_B = 2048;
+constexpr int MAX_VERIFY_B    = 8;
+constexpr int IDX_SUB_B       = 64;
+constexpr int MQA_SPLIT_K_V   = 32;
+constexpr int IDX_VERIFY_HIST_BINS = 1024;
+constexpr uint64_t P2P_AR_TAG_STRIDE = 1024ULL;
 
 // NemoChonk-Nano-95B-A7B canonical geometry (verified against AtomicChat MXFP4_MOE GGUF & llama.cpp PR #35028)
 constexpr int N           = 3072;    // embedding_length
@@ -93,6 +98,7 @@ constexpr size_t EXP_DN_ROW_BYTES    = EXP_DN_NB * MXFP4_BLOCK_SIZE;            
 constexpr size_t EXP_DN_BYTES        = EXP_DN_QS_BYTES + EXP_DN_SC_BYTES;           // 835,584 B
 
 constexpr size_t EXP_SLOT_BYTES      = EXP_UP_BYTES + EXP_DN_BYTES;                 // 1,671,168 B (~1.594 MiB, 16B-aligned)
+constexpr int    MOE_MAX_TILES       = 1024;                                        // >= ceil(PREFILL_MAX_B * TOPK / 64) + NEXP (832)
 
 // Split-Q8_0 matrix on device: 16B-aligned int8 weights [n_out, n_in] + uint16_t fp16 scales [n_out, n_in / 32]
 struct Q8Split {
@@ -198,6 +204,32 @@ inline float fp16_to_fp32_host(uint16_t h) {
     float f;
     std::memcpy(&f, &bits, sizeof(f));
     return f;
+}
+
+// IEEE-754 float32 -> half-precision (uint16_t) conversion (host-safe, RNE)
+inline uint16_t fp32_to_fp16_host(float f) {
+    uint32_t x;
+    std::memcpy(&x, &f, sizeof(x));
+    const uint32_t sign = (x >> 16) & 0x8000u;
+    const uint32_t abs_x = x & 0x7FFFFFFFu;
+    if (abs_x >= 0x7F800000u) {
+        return (uint16_t) (sign | 0x7C00u | ((abs_x > 0x7F800000u) ? 0x0200u : 0u));
+    }
+    if (abs_x < 0x38800000u) {
+        if (abs_x < 0x33000000u) return (uint16_t) sign;
+        const int shift = 113 - (int) (abs_x >> 23);
+        uint32_t mant = 0x00800000u | (x & 0x007FFFFFu);
+        return (uint16_t) (sign | (mant >> (shift + 13)));
+    }
+    if (abs_x >= 0x47800000u) {
+        return (uint16_t) (sign | 0x7BFFu);
+    }
+    const uint32_t exp = ((abs_x >> 23) - 112u) << 10;
+    const uint32_t mant = (abs_x >> 13) & 0x03FFu;
+    const uint32_t rem = abs_x & 0x1FFFu;
+    uint32_t out = sign | exp | mant;
+    if (rem > 0x1000u || (rem == 0x1000u && (out & 1u))) out += 1u;
+    return (uint16_t) out;
 }
 
 // Host reference dequantization for MXFP4 (used in unit tests)

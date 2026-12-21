@@ -73,9 +73,25 @@ public:
     // Sample next token from the latest logits buffer
     int sample(const SampleParams& sp, const std::vector<int>& history, std::mt19937_64& rng) const;
 
+    // Speculative verification & GDP state rollback (B in [2, MAX_VERIFY_B])
+    void verify_batch(const int32_t* token_ids, int B, bool need_full_logits);
+    void rollback_verify(int n_keep);
+    int verify_argmax(int row) const { return verify_argmax_id_[row]; }
+    const float* verify_logits(int row) const { return host_verify_logits_ + (size_t) row * VOCAB; }
+    int verify_sample_step(int row, int draft_tok, const SampleParams& sp, int hist_len,
+                           std::mt19937_64& rng, bool& accepted_draft) const;
+
     int pos() const { return pos_; }
     int max_ctx() const { return max_ctx_; }
     const std::vector<int>& history() const { return history_; }
+
+    // Native NemoChonk MTP (MistralLarge5MTP) speculative drafting & state sync
+    bool has_mtp() const { return model_.has_mtp(); }
+    int  mtp_pos() const { return mtp_pos_; }
+    void mtp_draft(int anchor_tok, int K, std::vector<int>& out_drafts, float* out_step0_hidden = nullptr);
+    void mtp_sync_after_verify(const int32_t* verify_toks, int n_matched_kv, bool used_mtp_step0);
+    void mtp_sync_after_one(int tok);
+    void rollback_and_mtp_sync(int n_keep, const int32_t* verify_toks, int n_matched_kv, bool used_mtp_step0);
 
     std::vector<VramCardInfo> vram_info() const;
 
@@ -85,6 +101,7 @@ private:
     NcModel& model_;
     int max_ctx_       = 0;
     int pos_           = 0;
+    int mtp_pos_       = 0;
     int prefill_chunk_ = 64;
     bool dirty_state_  = false;
     std::vector<int> history_;
@@ -92,13 +109,17 @@ private:
 
     std::unique_ptr<CardState> cs_[NCARD];
 
-    // Host-pinned AllReduce staging (max PREFILL_MAX_B * (N + MOE_LATENT) floats per card)
-    static constexpr int AR_MAX = PREFILL_MAX_B * (N + MOE_LATENT);
-    static constexpr int P2P_AR_BLKS = 96;
+    // Host-pinned & P2P AllReduce staging (chunked by AR_CHUNK = 512 tokens; FP16 doubles chunk size in same bytes)
+    static constexpr int AR_CHUNK     = 512 * (N + MOE_LATENT);
+    static constexpr int AR_CHUNK_F16 = 1024 * (N + MOE_LATENT);
+    static constexpr int AR_MAX       = PREFILL_MAX_B * (N + MOE_LATENT);
+    static constexpr int P2P_AR_BLKS  = 96;
     bool    peer_on_      = false;
-    float*  ar_in_[NCARD] = {};       // host-pinned fallback staging
-    float*  ar_out_       = nullptr;  // host-pinned reduced sum
-    float*  host_logits_  = nullptr;  // [VOCAB] gathered logits
+    float*  ar_in_[NCARD]         = {};       // host-pinned fallback staging
+    float*  ar_out_               = nullptr;  // host-pinned reduced sum
+    float*  host_logits_          = nullptr;  // [VOCAB] gathered logits
+    float*  host_verify_logits_   = nullptr;  // [MAX_VERIFY_B * VOCAB] gathered verify logits
+    int32_t verify_argmax_id_[MAX_VERIFY_B]{};
 
     // Worker thread synchronization (abort-safe so one card throwing never deadlocks the peer)
     struct Barrier {
@@ -130,7 +151,7 @@ private:
         }
     };
 
-    enum class Cmd { Idle, Forward, Reset, Quit };
+    enum class Cmd { Idle, Forward, Reset, PromotePrefill, RollbackVerify, MtpDraft, MtpSyncVerify, MtpSyncOne, RollbackAndMtpSync, Quit };
     std::atomic<Cmd> cmd_{Cmd::Idle};
     std::atomic<int> cmd_seq_{0};
     std::atomic<int> done_count_{0};
@@ -139,9 +160,20 @@ private:
     std::mutex done_mu_;
     std::condition_variable done_cv_;
     int32_t cur_tokens_[PREFILL_MAX_B] = {};
-    int     cur_batch_       = 0;
-    int     cur_pos_         = 0;
-    bool    cur_need_logits_ = false;
+    int     cur_batch_              = 0;
+    int     cur_pos_                = 0;
+    bool    cur_need_logits_        = false;
+    bool    cur_verify_mode_        = false;
+    bool    cur_verify_full_logits_ = false;
+    int     verify_pos0_            = 0;
+    int     verify_B_               = 0;
+    int     cur_rollback_keep_      = 0;
+    int     mtp_anchor_tok_         = 0;
+    int     mtp_K_                  = 0;
+    int     mtp_sync_matched_       = 0;
+    bool    mtp_sync_used_step0_    = false;
+    std::vector<int32_t> mtp_out_toks_;
+    float*  mtp_step0_hidden_out_   = nullptr;
     std::mutex worker_err_mu_;
     std::exception_ptr worker_err_;
 
@@ -152,8 +184,26 @@ private:
     void dispatch_cmd(Cmd c);
     void run_forward_card(int c, const int32_t* tokens, int B, int pos0, bool need_logits);
     void run_forward_decode_body(int c, bool long_ctx, bool need_logits);
-    void allreduce_card(int c, float* d_buf, int count, int call_id);
-    void allreduce_hc_write_card(int c, const HcMix9& mix, const HcVec3& hw, int B, int upd_stride, int call_id);
+    template <int B_VAL>
+    void run_forward_verify_body(int c, bool long_ctx, bool full_logits);
+    void run_forward_verify_dispatch(int c, int B, bool long_ctx, bool full_logits);
+    void run_mtp_forward_step_body(int c, bool long_ctx, bool compute_logits);
+    void run_mtp_forward_step_card(int c, int tok, const float* d_h_in, int mtp_p,
+                                   bool compute_logits, float* d_h_out);
+    void run_mtp_kv_only_step_body(int c);
+    void run_mtp_kv_only_step_card(int c, int tok, const float* d_h_in, int mtp_p);
+    template <int B_VAL>
+    void run_mtp_kv_only_batch_body(int c);
+    void run_mtp_kv_only_batch_card(int c, int B_sync, int mtp_p0, bool sync_stream = true);
+    void run_mtp_forward_batch_card(int c, const int32_t* d_toks, const float* d_h_in,
+                                    int B, int mtp_p0, float* d_h_out, bool clear_ar_err = true);
+    void run_mtp_prefill_chunk_card(int c, const int32_t* tokens, int B, int pos0);
+    void run_mtp_draft_card(int c);
+    void run_mtp_sync_verify_card(int c, bool sync_stream = true);
+    void run_mtp_sync_one_card(int c);
+    void rollback_gdp_card(int c, int n_keep, bool sync_stream = true);
+    void allreduce_card(int c, float* d_buf, int count, int& call_id);
+    void allreduce_hc_write_card(int c, const HcMix9& mix, const HcVec3& hw, int B, int upd_stride, int& call_id);
 };
 
 }  // namespace fnx::nc

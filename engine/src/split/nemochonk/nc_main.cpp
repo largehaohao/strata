@@ -7,6 +7,7 @@
 #include <cstring>
 #include <iostream>
 #include <mutex>
+#include <optional>
 #include <random>
 #include <sstream>
 #include <stdexcept>
@@ -19,6 +20,7 @@
 #include "nc_config.hpp"
 #include "nc_engine.hpp"
 #include "nc_model.hpp"
+#include "lookup_v3.hpp"
 
 namespace {
 
@@ -32,10 +34,133 @@ void say(const std::string& line) {
 
 struct CliArgs {
     std::string gguf;
+    std::string mtp_gguf;
     int max_ctx = 32768;
     int batch   = 1;
+    int lookup_k = -1;
+    int mtp_k = -1;
+    bool lookup_sam = false;
+    bool lookup_bigram = false;
+    int lookup_bigram_k = 2;
     std::vector<int> eos_ids;
 };
+
+struct BigramFallbackDrafter {
+    struct Slot {
+        uint64_t key = 0;
+        uint32_t next_pos = 0;
+        uint32_t count = 0;
+    };
+    static constexpr uint32_t kMask = (1u << 17) - 1u;
+
+    void reset(const std::vector<int>& prompt) {
+        if (slots_.empty()) slots_.resize(kMask + 1u);
+        std::fill(slots_.begin(), slots_.end(), Slot{});
+        hist_.clear();
+        hist_.reserve(prompt.size() + 1024);
+        rounds_ = 0;
+        ewma_acc_ = 0.5;
+        cooldown_ = 0;
+        append(prompt.data(), (int) prompt.size());
+    }
+
+    void append(const int* toks, int n) {
+        if (n <= 0 || !toks) return;
+        const size_t old_n = hist_.size();
+        hist_.insert(hist_.end(), toks, toks + n);
+        const size_t new_n = hist_.size();
+        for (size_t i = std::max<size_t>(2, old_n); i < new_n; ++i) {
+            record((int32_t) hist_[i - 2], (int32_t) hist_[i - 1], (uint32_t) i);
+        }
+    }
+
+    std::vector<int> propose(int bk, int vocab_lim) {
+        if (bk <= 0 || hist_.size() < 3) return {};
+        if (cooldown_ > 0) {
+            --cooldown_;
+            return {};
+        }
+        const size_t n = hist_.size();
+        const uint64_t key = pack_key((int32_t) hist_[n - 2], (int32_t) hist_[n - 1]);
+        const Slot* s = find(key);
+        if (!s || s->count < 2u || (size_t) s->next_pos >= n) return {};
+        std::vector<int> out;
+        out.reserve((size_t) bk);
+        for (int j = 0; j < bk && (size_t) s->next_pos + (size_t) j < n; ++j) {
+            const int tok = hist_[(size_t) s->next_pos + (size_t) j];
+            if (tok < 0 || tok >= vocab_lim) break;
+            out.push_back(tok);
+        }
+        return out;
+    }
+
+    void observe(int accepted) {
+        ++rounds_;
+        ewma_acc_ = 0.85 * ewma_acc_ + 0.15 * (double) accepted;
+        if (rounds_ >= 4 && ewma_acc_ < 0.35) {
+            cooldown_ = 8;
+        }
+    }
+
+private:
+    static uint64_t pack_key(int32_t a, int32_t b) {
+        return (uint64_t(uint32_t(a)) << 32) | uint64_t(uint32_t(b));
+    }
+
+    static uint32_t hash_key(uint64_t k) {
+        k ^= k >> 33;
+        k *= 0xff51afd7ed558ccdULL;
+        k ^= k >> 33;
+        k *= 0xc4ceb9fe1a85ec53ULL;
+        return (uint32_t) (k ^ (k >> 33)) & kMask;
+    }
+
+    void record(int32_t a, int32_t b, uint32_t next_pos) {
+        const uint64_t key = pack_key(a, b);
+        const uint32_t h0 = hash_key(key);
+        uint32_t victim = h0;
+        uint32_t min_pos = UINT32_MAX;
+        for (uint32_t p = 0; p < 8u; ++p) {
+            Slot& s = slots_[(h0 + p) & kMask];
+            if (s.count == 0u) {
+                s.key = key; s.next_pos = next_pos; s.count = 1u;
+                return;
+            }
+            if (s.key == key) {
+                s.next_pos = next_pos;
+                if (s.count < UINT32_MAX) ++s.count;
+                return;
+            }
+            if (s.next_pos < min_pos) { min_pos = s.next_pos; victim = (h0 + p) & kMask; }
+        }
+        slots_[victim] = {key, next_pos, 1u};
+    }
+
+    const Slot* find(uint64_t key) const {
+        const uint32_t h0 = hash_key(key);
+        for (uint32_t p = 0; p < 8u; ++p) {
+            const Slot& s = slots_[(h0 + p) & kMask];
+            if (s.count == 0u) return nullptr;
+            if (s.key == key) return &s;
+        }
+        return nullptr;
+    }
+
+    std::vector<Slot> slots_;
+    std::vector<int>  hist_;
+    int               rounds_   = 0;
+    double            ewma_acc_ = 0.5;
+    int               cooldown_ = 0;
+};
+
+static int read_env_int_clamped(const char* name, int def_val, int lo, int hi) {
+    const char* s = std::getenv(name);
+    if (!s || !s[0]) return def_val;
+    int v = std::atoi(s);
+    if (v < lo) v = lo;
+    if (v > hi) v = hi;
+    return v;
+}
 
 CliArgs parse_cli(int argc, char** argv) {
     CliArgs a;
@@ -53,23 +178,47 @@ CliArgs parse_cli(int argc, char** argv) {
             a.max_ctx = std::stoi(val());
         } else if (k == "--batch") {
             a.batch = std::stoi(val());
+        } else if (k == "--lookup") {
+            a.lookup_k = std::stoi(val());
         } else if (k == "--eos-ids") {
             std::stringstream ss(val());
             std::string tok;
             while (std::getline(ss, tok, ',')) {
                 if (!tok.empty()) a.eos_ids.push_back(std::stoi(tok));
             }
-        } else if (k == "--mtp" || k == "--draft-vocab" || k == "--draft" || k == "--draft-model" ||
-                   k == "--draft-tap" || k == "--spec" || k == "--spec-min-p" || k == "--lookup" ||
+        } else if (k == "--mtp") {
+            a.mtp_gguf = val();
+        } else if (k == "--mtp-k") {
+            a.mtp_k = std::stoi(val());
+        } else if (k == "--draft-vocab" || k == "--draft" || k == "--draft-model" ||
+                   k == "--draft-tap" || k == "--spec" || k == "--spec-min-p" ||
                    k == "--conversation-cache-mib" || k == "--spec-long-ctx") {
-            (void) val();  // accepted for launcher compatibility; NemoChonk MXFP4_MOE runs without MTP
+            (void) val();  // accepted for launcher compatibility
         } else if (k == "--vision") {
             continue;
         } else if (k == "--help" || k == "-h") {
-            std::fprintf(stderr, "Usage: strata-split-nemochonk-%d --serve --native MODEL.gguf [--max-context N] [--eos-ids 2]\n", fnx::nc::NCARD);
+            std::fprintf(stderr, "Usage: strata-split-nemochonk-%d --serve --native MODEL.gguf [--mtp MTP.gguf] [--mtp-k 3] [--max-context N] [--lookup K] [--eos-ids 2]\n", fnx::nc::NCARD);
             std::exit(0);
         }
     }
+    if (a.mtp_gguf.empty()) {
+        if (const char* mp = std::getenv("FNX_MTP_PATH")) {
+            if (mp[0]) a.mtp_gguf = mp;
+        }
+    }
+    if (a.mtp_k < 0) {
+        a.mtp_k = read_env_int_clamped("FNX_MTP_K", 2, 1, fnx::nc::MAX_VERIFY_B - 1);
+    } else {
+        a.mtp_k = std::max(1, std::min(fnx::nc::MAX_VERIFY_B - 1, a.mtp_k));
+    }
+    if (a.lookup_k < 0) {
+        a.lookup_k = read_env_int_clamped("FNX_LOOKUP_K", 7, 0, fnx::nc::MAX_VERIFY_B - 1);
+    } else {
+        a.lookup_k = std::max(0, std::min(fnx::nc::MAX_VERIFY_B - 1, a.lookup_k));
+    }
+    a.lookup_sam      = (read_env_int_clamped("FNX_LOOKUP_SAM", 0, 0, 1) != 0);
+    a.lookup_bigram   = (read_env_int_clamped("FNX_LOOKUP_BIGRAM", 0, 0, 1) != 0);
+    a.lookup_bigram_k = read_env_int_clamped("FNX_LOOKUP_BIGRAM_K", 2, 0, 3);
     if (a.gguf.empty()) {
         throw std::runtime_error("strata-split-nemochonk: --native <model-00001-of-00002.gguf> is required");
     }
@@ -138,10 +287,12 @@ GenReq parse_gen(const std::string& line) {
 }
 
 std::string format_done(int generated, int prompt_tokens, double prompt_ms, double decode_ms,
-                        const std::string& finish, int reused) {
+                        const std::string& finish, int reused,
+                        int drafts_accepted = 0, int drafts_offered = 0) {
     char buf[256];
-    std::snprintf(buf, sizeof(buf), "DONE %d %d %.1f %.1f %s 0 0 %d",
-                  generated, prompt_tokens, prompt_ms, decode_ms, finish.c_str(), reused);
+    std::snprintf(buf, sizeof(buf), "DONE %d %d %.1f %.1f %s %d %d %d",
+                  generated, prompt_tokens, prompt_ms, decode_ms, finish.c_str(),
+                  drafts_accepted, drafts_offered, reused);
     return std::string(buf);
 }
 
@@ -162,7 +313,7 @@ int main(int argc, char** argv) {
         int devs[fnx::nc::NCARD];
         for (int c = 0; c < fnx::nc::NCARD; ++c) devs[c] = c;
 
-        fnx::nc::NcModel model(args.gguf, devs, args.max_ctx);
+        fnx::nc::NcModel model(args.gguf, devs, args.max_ctx, args.mtp_gguf);
         fnx::nc::NcEngine engine(model, args.max_ctx);
 
         std::vector<int> eos = args.eos_ids;
@@ -173,7 +324,10 @@ int main(int argc, char** argv) {
         };
 
         // Match Strata server.py's INFO + READY <max_context> stop handshake (omit batch_slots when single-slot)
-        say("INFO engine=sfnx version=0.2 spec=0 arch=nemochonk cards=" + std::to_string(fnx::nc::NCARD) +
+        const bool spec_on = (args.lookup_k > 0 || engine.has_mtp());
+        say("INFO engine=sfnx version=0.2 spec=" + std::to_string(spec_on ? 1 : 0) +
+            " mtp=" + std::to_string(engine.has_mtp() ? 1 : 0) +
+            " arch=nemochonk cards=" + std::to_string(fnx::nc::NCARD) +
             " max_context=" + std::to_string(args.max_ctx) +
             " vocab=" + std::to_string(model.vocab_size()) +
             " eos=" + std::to_string(model.eos_id()));
@@ -277,33 +431,190 @@ int main(int argc, char** argv) {
 
                         std::mt19937_64 rng(req.sp.seed ? req.sp.seed : (uint64_t) std::chrono::high_resolution_clock::now().time_since_epoch().count());
                         int generated = 0;
+                        int drafts_accepted = 0;
+                        int drafts_offered  = 0;
+                        double prof_draft_ms = 0, prof_verify_ms = 0, prof_sync_ms = 0; int prof_rounds = 0;
                         std::string finish = "length";
+                        const bool fast_greedy = (req.sp.temperature <= 0.0f &&
+                                                  req.sp.repeat_penalty == 1.0f &&
+                                                  req.sp.presence_penalty == 0.0f &&
+                                                  req.sp.frequency_penalty == 0.0f);
+                        std::optional<fnx::LookupV3> v3;
+                        std::optional<BigramFallbackDrafter> bigram;
+                        if (args.lookup_k > 0) {
+                            v3.emplace((size_t) engine.max_ctx() + 4096, 0, -1,
+                                       fnx::lookup_v3_shadow_codec(), args.lookup_sam);
+                            v3->sync_prompt(req.ids, fnx::nc::VOCAB);
+                            if (args.lookup_bigram && args.lookup_bigram_k > 0) {
+                                bigram.emplace();
+                                bigram->reset(req.ids);
+                            }
+                        }
                         const auto td0 = std::chrono::steady_clock::now();
 
-                        for (int step = 0; step < req.max_new; ++step) {
-                            if (cancel.load(std::memory_order_acquire)) {
-                                finish = "cancel";
-                                break;
-                            }
-                            const int tok = engine.sample(req.sp, engine.history(), rng);
-                            say("T " + std::to_string(tok));
-                            generated++;
-                            if (is_eos(tok)) {
-                                finish = "stop";
-                                break;
-                            }
-                            if (engine.pos() >= engine.max_ctx()) {
-                                finish = "length";
-                                break;
-                            }
-                            if (step + 1 < req.max_new) {
-                                engine.forward_one(tok, true);
+                        // First token sampled directly from prompt logits
+                        int x = engine.sample(req.sp, engine.history(), rng);
+                        say("T " + std::to_string(x));
+                        generated++;
+                        if (v3) v3->append_committed(&x, 1, fnx::nc::VOCAB);
+                        if (bigram) bigram->append(&x, 1);
+                        if (is_eos(x)) {
+                            finish = "stop";
+                        } else if (engine.pos() >= engine.max_ctx()) {
+                            finish = "length";
+                        } else {
+                            while (generated < req.max_new && engine.pos() < engine.max_ctx()) {
+                                if (cancel.load(std::memory_order_acquire)) {
+                                    finish = "cancel";
+                                    break;
+                                }
+                                const int cfg_max_k = std::max(args.lookup_k, engine.has_mtp() ? args.mtp_k : 0);
+                                const int max_k = std::min({
+                                    cfg_max_k,
+                                    fnx::nc::MAX_VERIFY_B - 1,
+                                    req.max_new - generated - 1,
+                                    engine.max_ctx() - engine.pos() - 1
+                                });
+                                std::vector<int> drafts;
+                                bool used_bigram = false;
+                                bool used_mtp    = false;
+                                if (v3 && args.lookup_k > 0 && max_k >= 1) {
+                                    const int lk = std::min(max_k, args.lookup_k);
+                                    drafts = v3->propose(lk, -1, fnx::nc::VOCAB);
+                                }
+                                if (engine.has_mtp() && (int) drafts.size() < std::max(4, args.mtp_k + 1) && max_k >= 1) {
+                                    const int mk = std::min(max_k, args.mtp_k);
+                                    if (mk >= 1) {
+                                        const auto tp0 = std::chrono::steady_clock::now(); engine.mtp_draft(x, mk, drafts); prof_draft_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tp0).count();
+                                        used_mtp = !drafts.empty();
+                                        used_bigram = false;
+                                    }
+                                }
+                                if (drafts.empty() && v3 && bigram && max_k >= 1) {
+                                    const int bk = std::min(max_k, args.lookup_bigram_k);
+                                    if (bk >= 1) {
+                                        drafts = bigram->propose(bk, fnx::nc::VOCAB);
+                                        used_bigram = !drafts.empty();
+                                    }
+                                }
+                                if (drafts.empty()) {
+                                    engine.forward_one(x, true);
+                                    const int y = engine.sample(req.sp, engine.history(), rng);
+                                    say("T " + std::to_string(y));
+                                    generated++;
+                                    if (v3) v3->append_committed(&y, 1, fnx::nc::VOCAB);
+                                    if (bigram) bigram->append(&y, 1);
+                                    if (is_eos(y)) {
+                                        finish = "stop";
+                                        break;
+                                    }
+                                    if (engine.pos() >= engine.max_ctx()) {
+                                        finish = "length";
+                                        break;
+                                    }
+                                    x = y;
+                                    continue;
+                                }
+
+                                const int K = (int) drafts.size();
+                                const int B = 1 + K;
+                                int32_t verify_toks[fnx::nc::MAX_VERIFY_B];
+                                verify_toks[0] = x;
+                                for (int i = 0; i < K; ++i) verify_toks[1 + i] = drafts[(size_t) i];
+
+                                const int base_hist_len = (int) engine.history().size();
+                                const auto tv0 = std::chrono::steady_clock::now(); engine.verify_batch(verify_toks, B, !fast_greedy); prof_verify_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tv0).count(); prof_rounds++;
+
+                                int accepted     = 0;
+                                int n_matched_kv = 0;
+                                int next_x       = -1;
+                                bool done_now    = false;
+                                for (int i = 0; i < K; ++i) {
+                                    const int row_hist_len = base_hist_len + 1 + i;
+                                    bool ok = false;
+                                    int target = -1;
+                                    if (fast_greedy) {
+                                        target = engine.verify_argmax(i);
+                                        ok = (target == drafts[(size_t) i]);
+                                    } else {
+                                        target = engine.verify_sample_step(i, drafts[(size_t) i], req.sp, row_hist_len, rng, ok);
+                                    }
+                                    say("T " + std::to_string(target));
+                                    generated++;
+                                    if (v3) v3->append_committed(&target, 1, fnx::nc::VOCAB);
+                                    if (bigram) bigram->append(&target, 1);
+                                    if (ok) {
+                                        accepted++;
+                                        n_matched_kv++;
+                                        if (is_eos(target)) {
+                                            finish = "stop";
+                                            done_now = true;
+                                            break;
+                                        }
+                                        if (generated >= req.max_new) {
+                                            finish = "length";
+                                            done_now = true;
+                                            break;
+                                        }
+                                    } else {
+                                        next_x = target;
+                                        if (is_eos(target)) {
+                                            finish = "stop";
+                                            done_now = true;
+                                        } else if (generated >= req.max_new) {
+                                            finish = "length";
+                                            done_now = true;
+                                        }
+                                        break;
+                                    }
+                                }
+
+                                if (!done_now && accepted == K) {
+                                    bool dummy_ok = false;
+                                    const int row_hist_len = base_hist_len + 1 + K;
+                                    const int bonus = fast_greedy
+                                        ? engine.verify_argmax(K)
+                                        : engine.verify_sample_step(K, -1, req.sp, row_hist_len, rng, dummy_ok);
+                                    say("T " + std::to_string(bonus));
+                                    generated++;
+                                    if (v3) v3->append_committed(&bonus, 1, fnx::nc::VOCAB);
+                                    if (bigram) bigram->append(&bonus, 1);
+                                    if (is_eos(bonus)) {
+                                        finish = "stop";
+                                        done_now = true;
+                                    } else if (generated >= req.max_new) {
+                                        finish = "length";
+                                        done_now = true;
+                                    } else {
+                                        next_x = bonus;
+                                    }
+                                }
+
+                                drafts_offered  += K;
+                                drafts_accepted += accepted;
+                                if (used_bigram && bigram) {
+                                    bigram->observe(accepted);
+                                } else if (!used_mtp && v3) {
+                                    v3->observe(K, accepted);
+                                }
+
+                                const int n_keep = 1 + n_matched_kv;
+                                if (engine.has_mtp()) {
+                                    const auto ts0 = std::chrono::steady_clock::now();
+                                    engine.rollback_and_mtp_sync(n_keep, verify_toks, n_matched_kv, used_mtp);
+                                    prof_sync_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - ts0).count();
+                                } else if (n_keep < B) {
+                                    engine.rollback_verify(n_keep);
+                                }
+                                if (done_now) break;
+                                x = next_x;
                             }
                         }
 
+                        if (prof_rounds > 0 && std::getenv("FNX_MTP_PROF")) std::fprintf(stderr, "[mtp-prof] rounds=%d draft=%.2f verify=%.2f sync=%.2f ms/round\n", prof_rounds, prof_draft_ms / prof_rounds, prof_verify_ms / prof_rounds, prof_sync_ms / prof_rounds);
                         const auto td1 = std::chrono::steady_clock::now();
                         const double decode_ms = std::chrono::duration<double, std::milli>(td1 - td0).count();
-                        say(format_done(generated, processed, prompt_ms, decode_ms, finish, reused));
+                        say(format_done(generated, processed, prompt_ms, decode_ms, finish, reused, drafts_accepted, drafts_offered));
                     } catch (const std::exception& ex) {
                         say(std::string("ERR ") + ex.what());
                     }
