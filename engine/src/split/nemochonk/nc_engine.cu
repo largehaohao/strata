@@ -170,6 +170,8 @@ struct NcEngine::CardState {
     cudaGraphExec_t dec_graph_long  = nullptr;
     cudaGraphExec_t verify_graph_short[MAX_VERIFY_B + 1]{};
     cudaGraphExec_t verify_graph_long[MAX_VERIFY_B + 1]{};
+    cudaGraphExec_t verify_graph_short_full[MAX_VERIFY_B + 1]{};
+    cudaGraphExec_t verify_graph_long_full[MAX_VERIFY_B + 1]{};
     cudaGraphExec_t mtp_step_graph[2][2]{};  // [long_ctx][compute_logits]
     cudaGraphExec_t mtp_kv_graph = nullptr;
     cudaGraphExec_t mtp_kv_batch_graph[MAX_VERIFY_B + 1]{};
@@ -269,6 +271,8 @@ struct NcEngine::CardState {
         for (int b = 0; b <= MAX_VERIFY_B; ++b) {
             if (verify_graph_short[b]) (void) cudaGraphExecDestroy(verify_graph_short[b]);
             if (verify_graph_long[b])  (void) cudaGraphExecDestroy(verify_graph_long[b]);
+            if (verify_graph_short_full[b]) (void) cudaGraphExecDestroy(verify_graph_short_full[b]);
+            if (verify_graph_long_full[b])  (void) cudaGraphExecDestroy(verify_graph_long_full[b]);
         }
         for (int lc = 0; lc < 2; ++lc) {
             for (int cl = 0; cl < 2; ++cl) {
@@ -1766,13 +1770,15 @@ void NcEngine::run_forward_card(int c, const int32_t* tokens, int B, int pos0, b
         *st.h_ar_err = 0;
         std::atomic_thread_fence(std::memory_order_release);
 
-        if (!cur_verify_full_logits_ && peer_on_ && st.use_decode_graph) {
-            cudaGraphExec_t& gexec = long_ctx ? st.verify_graph_long[B] : st.verify_graph_short[B];
+        if (peer_on_ && st.use_decode_graph) {
+            cudaGraphExec_t& gexec = cur_verify_full_logits_
+                ? (long_ctx ? st.verify_graph_long_full[B] : st.verify_graph_short_full[B])
+                : (long_ctx ? st.verify_graph_long[B]      : st.verify_graph_short[B]);
             if (!gexec) {
                 cudaGraph_t g = nullptr;
                 ck(cudaStreamBeginCapture(s, cudaStreamCaptureModeRelaxed), "verify graph begin capture");
                 try {
-                    run_forward_verify_dispatch(c, B, long_ctx, false);
+                    run_forward_verify_dispatch(c, B, long_ctx, cur_verify_full_logits_);
                 } catch (...) {
                     cudaGraph_t junk = nullptr;
                     (void) cudaStreamEndCapture(s, &junk);
@@ -2525,7 +2531,10 @@ int NcEngine::eval_prompt(const std::vector<int>& tokens,
         ? (align_stop - NcPrefixCache::PAGE_TOKS)
         : 0;
     int done = reused;
-    int cached_up_to = (reused / NcPrefixCache::PAGE_TOKS) * NcPrefixCache::PAGE_TOKS;
+    // Scan contiguous cached prefix so decode-generated pages skipped by history_ reuse are still persisted.
+    int cached_up_to = (prefix_cache_ && align_stop > 0)
+        ? prefix_cache_->first_missing_page_tokens(tokens.data(), align_stop)
+        : ((reused / NcPrefixCache::PAGE_TOKS) * NcPrefixCache::PAGE_TOKS);
     bool promoted_early = false;
     int last_promote_done = reused;
     for (int i = reused; i < total; ) {
@@ -2690,71 +2699,99 @@ int NcEngine::verify_sample_step(int row, int draft_tok, const SampleParams& sp,
     const bool has_pen = (sp.repeat_penalty != 1.0f || sp.presence_penalty != 0.0f || sp.frequency_penalty != 0.0f) && hist_len > 0;
     const float* src_lg = verify_logits(row);
 
-    sample_buf_.resize(VOCAB);
-    std::memcpy(sample_buf_.data(), src_lg, (size_t) VOCAB * sizeof(float));
-    float* lg = sample_buf_.data();
+    auto& cand = sample_cand_;
+    cand.clear();
+    if (cand.capacity() < 1024) cand.reserve(1024);
 
-    if (has_pen) {
-        const int n = std::min<int>(hist_len, (int) history_.size());
-        const int start = std::max(0, n - std::max(1, sp.repeat_last_n));
-        std::vector<int> seen;
-        seen.reserve((size_t) (n - start));
-        for (int i = start; i < n; ++i) seen.push_back(history_[(size_t) i]);
-        std::sort(seen.begin(), seen.end());
-        for (size_t i = 0; i < seen.size(); ) {
-            const int tok = seen[i];
-            size_t j = i + 1;
-            while (j < seen.size() && seen[j] == tok) ++j;
-            const int cnt = (int) (j - i);
-            i = j;
-            if (tok < 0 || tok >= VOCAB) continue;
-            float& v = lg[tok];
-            if (!std::isfinite(v)) continue;
-            if (sp.repeat_penalty != 1.0f) {
-                v = (v > 0.0f) ? (v / sp.repeat_penalty) : (v * sp.repeat_penalty);
-            }
-            v -= sp.presence_penalty + sp.frequency_penalty * (float) cnt;
-        }
-    }
-
-    if (sp.temperature <= 0.0f) {
-        int best = -1;
-        float best_v = -INFINITY;
-        for (int i = 0; i < VOCAB; ++i) {
-            const float v = lg[i];
-            if (std::isfinite(v) && (best < 0 || v > best_v)) {
-                best_v = v;
-                best = i;
-            }
-        }
-        const int y = (best >= 0) ? best : 0;
-        accepted_draft = (draft_tok >= 0 && y == draft_tok);
-        return y;
-    }
-
-    const float inv_t = 1.0f / sp.temperature;
     float max_l = -INFINITY;
     int best_finite = -1;
-    for (int i = 0; i < VOCAB; ++i) {
-        if (std::isfinite(lg[i])) {
-            lg[i] *= inv_t;
-            if (best_finite < 0 || lg[i] > max_l) {
-                max_l = lg[i];
+
+    if (!has_pen && sp.temperature > 0.0f && sp.min_p > 0.0f) {
+        // Zero-copy fast path: scan read-only host logits once for max, then filter at raw threshold.
+        float raw_max = -INFINITY;
+        for (int i = 0; i < VOCAB; ++i) {
+            const float v = src_lg[i];
+            if (std::isfinite(v) && (best_finite < 0 || v > raw_max)) {
+                raw_max = v;
                 best_finite = i;
             }
         }
-    }
-    if (best_finite < 0) {
-        accepted_draft = (draft_tok == 0);
-        return 0;
-    }
+        if (best_finite < 0) {
+            accepted_draft = (draft_tok == 0);
+            return 0;
+        }
+        const float inv_t = 1.0f / sp.temperature;
+        max_l = raw_max * inv_t;
+        const float raw_thresh = raw_max + sp.temperature * std::log(sp.min_p);
+        for (int i = 0; i < VOCAB; ++i) {
+            const float v = src_lg[i];
+            if (std::isfinite(v) && v >= raw_thresh) {
+                cand.emplace_back(v * inv_t, i);
+            }
+        }
+    } else {
+        sample_buf_.resize(VOCAB);
+        std::memcpy(sample_buf_.data(), src_lg, (size_t) VOCAB * sizeof(float));
+        float* lg = sample_buf_.data();
 
-    std::vector<std::pair<float, int>> cand;
-    cand.reserve(1024);
-    const float min_p_thresh = (sp.min_p > 0.0f) ? (max_l + std::log(sp.min_p)) : -INFINITY;
-    for (int i = 0; i < VOCAB; ++i) {
-        if (std::isfinite(lg[i]) && lg[i] >= min_p_thresh) {
-            cand.emplace_back(lg[i], i);
+        if (has_pen) {
+            const int n = std::min<int>(hist_len, (int) history_.size());
+            const int start = std::max(0, n - std::max(1, sp.repeat_last_n));
+            std::vector<int> seen;
+            seen.reserve((size_t) (n - start));
+            for (int i = start; i < n; ++i) seen.push_back(history_[(size_t) i]);
+            std::sort(seen.begin(), seen.end());
+            for (size_t i = 0; i < seen.size(); ) {
+                const int tok = seen[i];
+                size_t j = i + 1;
+                while (j < seen.size() && seen[j] == tok) ++j;
+                const int cnt = (int) (j - i);
+                i = j;
+                if (tok < 0 || tok >= VOCAB) continue;
+                float& v = lg[tok];
+                if (!std::isfinite(v)) continue;
+                if (sp.repeat_penalty != 1.0f) {
+                    v = (v > 0.0f) ? (v / sp.repeat_penalty) : (v * sp.repeat_penalty);
+                }
+                v -= sp.presence_penalty + sp.frequency_penalty * (float) cnt;
+            }
+        }
+
+        if (sp.temperature <= 0.0f) {
+            int best = -1;
+            float best_v = -INFINITY;
+            for (int i = 0; i < VOCAB; ++i) {
+                const float v = lg[i];
+                if (std::isfinite(v) && (best < 0 || v > best_v)) {
+                    best_v = v;
+                    best = i;
+                }
+            }
+            const int y = (best >= 0) ? best : 0;
+            accepted_draft = (draft_tok >= 0 && y == draft_tok);
+            return y;
+        }
+
+        const float inv_t = 1.0f / sp.temperature;
+        for (int i = 0; i < VOCAB; ++i) {
+            if (std::isfinite(lg[i])) {
+                lg[i] *= inv_t;
+                if (best_finite < 0 || lg[i] > max_l) {
+                    max_l = lg[i];
+                    best_finite = i;
+                }
+            }
+        }
+        if (best_finite < 0) {
+            accepted_draft = (draft_tok == 0);
+            return 0;
+        }
+
+        const float min_p_thresh = (sp.min_p > 0.0f) ? (max_l + std::log(sp.min_p)) : -INFINITY;
+        for (int i = 0; i < VOCAB; ++i) {
+            if (std::isfinite(lg[i]) && lg[i] >= min_p_thresh) {
+                cand.emplace_back(lg[i], i);
+            }
         }
     }
     if (cand.empty()) {
@@ -3901,6 +3938,19 @@ void NcEngine::dump_and_reset_prof(const char* tag) {
 
 void NcEngine::clear_prefix_cache() {
     if (prefix_cache_) prefix_cache_->clear();
+}
+
+void NcEngine::save_decode_checkpoint() {
+    if (!prefix_cache_ || dirty_state_ || pos_ <= NcPrefixCache::PAGE_TOKS) return;
+    if ((pos_ % NcPrefixCache::PAGE_TOKS) != 0 || history_.size() != (size_t) pos_) return;
+    const int page_end = pos_ - NcPrefixCache::PAGE_TOKS;
+    const int p_start = (page_end > 0)
+        ? prefix_cache_->first_missing_page_tokens(history_.data(), page_end)
+        : 0;
+    if (page_end > p_start) {
+        save_prefix_pages_and_ckpt(history_.data(), p_start, page_end, true, false);
+    }
+    save_prefix_pages_and_ckpt(history_.data(), pos_, pos_, false, true);
 }
 
 size_t NcEngine::prefix_cache_used_bytes() const {

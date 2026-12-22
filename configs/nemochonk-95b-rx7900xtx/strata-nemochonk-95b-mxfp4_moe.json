@@ -44,6 +44,7 @@
     "FNX_LOOKUP_K": "7",
     "FNX_LOOKUP_SAM": "0",
     "FNX_LOOKUP_BIGRAM": "0",
+    "FNX_SPEC_SAMPLED": "1",
     "STRATA_ENGINE_NICE": "0"
   }
 }

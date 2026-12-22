@@ -564,20 +564,28 @@ int main(int argc, char** argv) {
                         } else if (engine.pos() >= engine.max_ctx()) {
                             finish = "length";
                         } else {
+                            constexpr int DECODE_CKPT_STRIDE = 1024;
                             while (generated < req.max_new && engine.pos() < engine.max_ctx()) {
                                 if (cancel.load(std::memory_order_acquire)) {
                                     finish = "cancel";
                                     break;
                                 }
+                                if (engine.has_prefix_cache() && (engine.pos() % DECODE_CKPT_STRIDE) == 0) {
+                                    engine.save_decode_checkpoint();
+                                }
                                 const int cfg_max_k = allow_spec
                                     ? std::max(args.lookup_k, engine.has_mtp() ? args.mtp_k : 0)
                                     : 0;
-                                const int max_k = std::min({
+                                int max_k = std::min({
                                     cfg_max_k,
                                     fnx::nc::MAX_VERIFY_B - 1,
                                     req.max_new - generated - 1,
                                     engine.max_ctx() - engine.pos() - 1
                                 });
+                                if (engine.has_prefix_cache() && max_k >= 1) {
+                                    const int next_ckpt = ((engine.pos() / DECODE_CKPT_STRIDE) + 1) * DECODE_CKPT_STRIDE;
+                                    max_k = std::min(max_k, next_ckpt - engine.pos() - 1);
+                                }
                                 std::vector<int> drafts;
                                 std::vector<float> mtp_probs;
                                 auto draft_src = fnx::nc::NcSpecPolicy::SRC_NONE;
@@ -667,6 +675,9 @@ int main(int argc, char** argv) {
                                     if (engine.pos() >= engine.max_ctx()) {
                                         finish = "length";
                                         break;
+                                    }
+                                    if (engine.has_prefix_cache() && (engine.pos() % DECODE_CKPT_STRIDE) == 0) {
+                                        engine.save_decode_checkpoint();
                                     }
                                     x = y;
                                     continue;
@@ -768,6 +779,9 @@ int main(int argc, char** argv) {
                                     prof_sync_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - ts0).count();
                                 } else if (n_keep < B) {
                                     engine.rollback_verify(n_keep);
+                                }
+                                if (!done_now && engine.has_prefix_cache() && (engine.pos() % DECODE_CKPT_STRIDE) == 0) {
+                                    engine.save_decode_checkpoint();
                                 }
                                 if (done_now) break;
                                 x = next_x;

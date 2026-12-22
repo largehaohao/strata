@@ -100,12 +100,15 @@ def call_text(name: str, args_json: str) -> str:
 class NemochonkDialect:
     """Stateful: one per reply."""
 
-    def __init__(self, *, max_args_chars: int = MAX_ARGS_CHARS):
+    def __init__(self, *, max_args_chars: int = MAX_ARGS_CHARS, stream_tools: bool = False):
         self.state = "text"          # text | think | name | args | array
         self.buf = ""
         self.name = ""
         self.calls = 0
         self.max_args_chars = max_args_chars
+        self.stream_tools = stream_tools
+        self._stream_open = False
+        self._stream_sent = 0
         self._call_text = ""         # what the open call has consumed so far, as written (returned as text when it turns out to be no call)
 
     # ------------------------------------------------------------------ the stream
@@ -192,7 +195,10 @@ class NemochonkDialect:
     # ------------------------------------------------------------------ a call
     def _abort(self, out: list) -> None:
         """What the call consumed so far was no call: it is text as it was written."""
-        if self._call_text:
+        if self._stream_open:
+            out.append(("tool_abort", self.name.strip()))
+            self._stream_open, self._stream_sent = False, 0
+        elif self._call_text:
             out.append(("content", self._call_text))
         self._call_text, self.name, self.state = "", "", "text"
 
@@ -272,6 +278,21 @@ class NemochonkDialect:
                 self._call_text += self.buf
                 self.buf = ""
                 self._abort(out)
+                return False
+            if self.stream_tools:
+                if not self._stream_open:
+                    stripped = self.buf.lstrip()
+                    if stripped.startswith("{"):
+                        ws = len(self.buf) - len(stripped)
+                        if ws:
+                            self._call_text += self.buf[:ws]
+                            self.buf = stripped
+                        self._stream_open = True
+                        self._stream_sent = 0
+                        out.append(("tool_start", self.name.strip()))
+                if self._stream_open and len(self.buf) > self._stream_sent:
+                    out.append(("tool_args", self.buf[self._stream_sent:]))
+                    self._stream_sent = len(self.buf)
             return False
         raw, self.buf = self.buf[:end].strip(), self.buf[end:]
         try:
@@ -282,12 +303,19 @@ class NemochonkDialect:
             self._call_text += raw
             self._abort(out)
             return True
+        if self._stream_open:
+            tail = raw[self._stream_sent:]
+            if tail:
+                out.append(("tool_args", tail))
+            self._emit(out, raw, kind="tool_end")
+            return True
         self._emit(out, raw)
         return True
 
-    def _emit(self, out: list, args_json: str) -> None:
-        out.append(("content", call_text(self.name, args_json)))
+    def _emit(self, out: list, args_json: str, kind: str = "content") -> None:
+        out.append((kind, call_text(self.name, args_json)))
         self.calls += 1
+        self._stream_open, self._stream_sent = False, 0
         self.state, self.name, self._call_text = "text", "", ""
 
     def _step_array(self, out: list, final: bool) -> bool:

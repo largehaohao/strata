@@ -141,6 +141,41 @@ class NemoChonkDialectTests(unittest.TestCase):
         self.assertIn("not_json_value", translated)
         self.assertIn("<function=calc>\n<arguments>{\"x\": 7}</arguments>\n</function>\n</tool_call>", translated)
 
+    def test_streaming_json_tool_args_emit_incrementally(self):
+        import json
+        cls = frontend.parser_for_template(OFFICIAL_TEMPLATE)
+        tools = [{"name": "apply_patch", "parameters": {"type": "object", "properties": {"patch": {"type": "string"}}}}]
+        parser = cls(tools=tools, stream_tools=True)
+        raw = '[TOOL_CALLS]apply_patch[ARGS]{"patch": "line1\\nline2"}'
+        events = []
+        started_before_end = False
+        args_before_end = []
+        for i in range(0, len(raw) - 2, 4):
+            chunk_evs = parser.feed(raw[i:i + 4])
+            events.extend(chunk_evs)
+            if any(e.kind == "tool_start" for e in events):
+                started_before_end = True
+            args_before_end.extend(e.text for e in chunk_evs if e.kind == "tool_args")
+        self.assertTrue(started_before_end)
+        self.assertTrue("".join(args_before_end))
+        events.extend(parser.feed(raw[len(raw) - 2:]))
+        events.extend(parser.finish("stop"))
+        starts = [e for e in events if e.kind == "tool_start"]
+        calls = [e for e in events if e.kind == "tool_call"]
+        self.assertEqual(len(starts), 1)
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(starts[0].call.id, calls[0].call.id)
+        streamed = "".join(e.text for e in events if e.kind == "tool_args" and e.call.id == calls[0].call.id)
+        self.assertEqual(json.loads(streamed), {"patch": "line1\nline2"})
+        self.assertEqual(calls[0].call.arguments, {"patch": "line1\nline2"})
+
+        # Truncated streamed tool call leaves tool_start unclosed with no tool_call
+        parser2 = cls(tools=tools, stream_tools=True)
+        evs2 = parser2.feed('[TOOL_CALLS]apply_patch[ARGS]{"patch": "unclosed')
+        evs2.extend(parser2.finish("length"))
+        self.assertTrue(any(e.kind == "tool_start" for e in evs2))
+        self.assertFalse(any(e.kind == "tool_call" for e in evs2))
+
 
 if __name__ == "__main__":
     unittest.main()

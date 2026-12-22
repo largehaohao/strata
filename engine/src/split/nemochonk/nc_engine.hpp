@@ -88,6 +88,8 @@ public:
     uint64_t cpu_experts_done() const;
     size_t kv_mapped_bytes() const;
     void clear_prefix_cache();
+    bool has_prefix_cache() const { return prefix_cache_ != nullptr; }
+    void save_decode_checkpoint();
     size_t prefix_cache_used_bytes() const;
     size_t prefix_cache_pages() const;
     const std::vector<int>& history() const { return history_; }
@@ -118,6 +120,7 @@ private:
     bool dirty_state_  = false;
     std::vector<int> history_;
     mutable std::vector<float> sample_buf_;
+    mutable std::vector<std::pair<float, int>> sample_cand_;
 
     std::unique_ptr<CardState> cs_[NCARD];
 

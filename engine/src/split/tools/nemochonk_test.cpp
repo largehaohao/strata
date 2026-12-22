@@ -545,6 +545,12 @@ void test_prefix_cache() {
     auto hit = cache.lookup(p2.data(), (int) p2.size());
     chk(hit.matched_tokens == 192 && hit.pages.size() == 3 && hit.checkpoint != nullptr, "branching CoW prefix hit failed");
 
+    // Missing interior page must report the earliest gap so decode-generated pages get backfilled.
+    chk(cache.first_missing_page_tokens(p1.data(), 256) == 256, "all 4 pages should be contiguous");
+    std::vector<int32_t> p_gap = p1;
+    p_gap[130] = 55555;  // diverges inside page 2 (tokens 128..191)
+    chk(cache.first_missing_page_tokens(p_gap.data(), 256) == 128, "expected gap at 128 tokens");
+
     // Exact prompt of length 192 must leave at least 1 token -> matches 0 (no ckpt at 64/128)
     auto hit_exact = cache.lookup(p1.data(), 192);
     chk(hit_exact.matched_tokens == 0, "exact length lookup must leave >=1 suffix token");

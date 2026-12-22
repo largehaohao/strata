@@ -3171,7 +3171,8 @@ class NemoChonkOutputParser(JsonOutputParser):
         super().__init__(thinking=False, tools=tools, stream_tools=stream_tools, recover=True,
                          declared_only=declared_only, deferred=deferred)
         from serve import nemochonk_dialect
-        self._dialect = nemochonk_dialect.NemoChonkDialect()
+        self._dialect = nemochonk_dialect.NemoChonkDialect(stream_tools=stream_tools)
+        self._nc_scall: ToolCall | None = None
 
     @property
     def reasoning_now(self) -> bool:
@@ -3186,6 +3187,30 @@ class NemoChonkOutputParser(JsonOutputParser):
         for kind, chunk in chunks:
             if kind == "reasoning":
                 out.append(Event("reasoning", chunk))
+            elif kind == "tool_start":
+                name = self.aliases.get(chunk, chunk)
+                if self._callable(name):
+                    self._nc_scall = ToolCall(name=name, arguments={})
+                    out.append(Event("tool_start", call=self._nc_scall))
+                else:
+                    self._nc_scall = None
+            elif kind == "tool_args":
+                if self._nc_scall is not None and chunk:
+                    out.append(Event("tool_args", chunk, call=self._nc_scall))
+            elif kind == "tool_abort":
+                self._nc_scall = None
+            elif kind == "tool_end":
+                scall, self._nc_scall = self._nc_scall, None
+                prev_stream = self.stream_tools
+                self.stream_tools = False
+                try:
+                    evs = super().feed(chunk)
+                finally:
+                    self.stream_tools = prev_stream
+                for ev in evs:
+                    if ev.kind == "tool_call" and ev.call is not None and scall is not None:
+                        ev.call.id = scall.id
+                out.extend(evs)
             elif chunk:
                 out.extend(super().feed(chunk))
         return out

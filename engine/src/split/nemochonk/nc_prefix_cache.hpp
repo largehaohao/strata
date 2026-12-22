@@ -122,6 +122,16 @@ public:
         return pages_.find(hash) != pages_.end();
     }
 
+    int first_missing_page_tokens(const int32_t* toks, int n_tokens) const {
+        if (max_bytes_ == 0 || n_tokens < PAGE_TOKS) return 0;
+        const auto hashes = compute_page_hashes(toks, n_tokens);
+        int p = 0;
+        while (p < (int) hashes.size() && pages_.find(hashes[(size_t) p]) != pages_.end()) {
+            ++p;
+        }
+        return p * PAGE_TOKS;
+    }
+
     bool has_checkpoint(uint64_t hash) const {
         return ckpts_.find(hash) != ckpts_.end();
     }
