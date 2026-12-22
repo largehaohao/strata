@@ -628,7 +628,8 @@ def check_request_sampling(req) -> None:
 
 
 # the API's model name per model family (the GGUF architecture, "arch" in the config) when the config names none
-FAMILY_MODEL_NAMES = {"qwen4exp": "qwen3.8-flash-next", "qwen35moe": "qwen3.6-35b-a3b", "nemochonk": "nemochonk-nano-95b-a7b"}
+FAMILY_MODEL_NAMES = {"qwen4exp": "qwen3.8-flash-next", "qwen35moe": "qwen3.6-35b-a3b", "nemochonk": "nemochonk-nano-95b-a7b",
+                      "muse-glimmer": "muse-glimmer-1.5-30b"}
 
 
 # The sampling each model card recommends ("Best Practices"), used when neither the request, the Chat settings nor the
@@ -651,6 +652,9 @@ MODEL_CARD_SAMPLING["qwen4exp_q4_lite"] = {"thinking": {"temperature": 1.0, "top
 # Mistral 5 NemoChonk-Nano-95B-A7B: temperature 1.0, top_p 1.0, min_p 0.005 (no top_k clamp)
 MODEL_CARD_SAMPLING["nemochonk"] = {"thinking": {"temperature": 1.0, "top_p": 1.0, "min_p": 0.005},
                                     "instruct": {"temperature": 1.0, "top_p": 1.0, "min_p": 0.005}}
+# Muse-Glimmer-1.5-30B (serve/glimmer_dialect.py SAMPLING_DEFAULT)
+MODEL_CARD_SAMPLING["muse-glimmer"] = {"thinking": {"temperature": 1.0, "top_p": 0.95, "top_k": 64},
+                                       "instruct": {"temperature": 1.0, "top_p": 0.95, "top_k": 64}}
 
 
 # The card's penalties: a greedy request must not get them (see model_card_sampling)

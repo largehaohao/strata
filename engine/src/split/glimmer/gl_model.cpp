@@ -340,7 +340,7 @@ void GlModel::load_card(int c, const fnx::Gguf& g, const fnx::Gguf* df_g) {
 
         // Pre-dequantize target mask_id embedding
         std::vector<float> mask_emb(DF_N);
-        lookup_embeddings(&df_arch_.mask_id, 1, mask_emb.data());
+        lookup_embeddings(&df_arch_.mask_id, 1, mask_emb.data(), /*normalized=*/false);
         add_vec_raw(cw.df_mask_emb, std::move(mask_emb));
 
         for (int l = 0; l < DF_NL; ++l) {
@@ -394,6 +394,7 @@ void GlModel::load_card(int c, const fnx::Gguf& g, const fnx::Gguf* df_g) {
     for (const auto& mj : mjobs) {
         void* dptr = base + mj.off;
         mj.dst->d_ptr = dptr;
+        matrices_[c].push_back(mj.dst);
         if (mj.mode == 0) {
             gl_ck(cudaMemcpy(dptr, mj.src->data, mj.dst->bytes, cudaMemcpyHostToDevice),
                   "cudaMemcpy(mat_full)");
@@ -425,7 +426,7 @@ void GlModel::load_card(int c, const fnx::Gguf& g, const fnx::Gguf* df_g) {
 
 GlModel::GlModel(const std::string& gguf_path, const int devs[NCARD],
                  const std::string& dflash_gguf_path) {
-    fnx::Gguf g(gguf_path);
+    fnx::Gguf g(gguf_path, false, /*keep_types=*/true);
     parse_target_arch(g);
 
     // Copy token_embd.weight to host RAM (~755 MiB for Q4_K) for fast CPU lookup
@@ -440,7 +441,7 @@ GlModel::GlModel(const std::string& gguf_path, const int devs[NCARD],
 
     std::unique_ptr<fnx::Gguf> df_g;
     if (!dflash_gguf_path.empty()) {
-        df_g = std::make_unique<fnx::Gguf>(dflash_gguf_path);
+        df_g = std::make_unique<fnx::Gguf>(dflash_gguf_path, false, /*keep_types=*/true);
         parse_dflash_arch(*df_g);
     }
 
@@ -483,15 +484,15 @@ GlModel::~GlModel() {
     }
 }
 
-void GlModel::lookup_embeddings(const int* token_ids, int B, float* dst) const {
+void GlModel::lookup_embeddings(const int* token_ids, int B, float* dst, bool normalized) const {
     for (int b = 0; b < B; ++b) {
         int id = token_ids[b];
         if (id < 0 || id >= arch_.vocab_size) id = 0;
         const uint8_t* row = tok_embd_raw_.data() + (size_t) id * tok_embd_row_bytes_;
         float* out = dst + (size_t) b * N;
         dequant_row_generic(tok_embd_type_, row, out, N);
-        // Muse-Glimmer applies weightless RMSNorm directly to input token embeddings.
-        apply_rms_norm_unit(out, N, arch_.rms_eps);
+        // The target graph applies a weightless RMSNorm to its input embeddings; the DFlash-2 graph reads the rows as stored.
+        if (normalized) apply_rms_norm_unit(out, N, arch_.rms_eps);
     }
 }
 

@@ -132,7 +132,7 @@ static int convert_threads(int jobs) {
     return std::max(1, std::min(n, jobs));
 }
 
-Gguf::Gguf(const std::string& first, bool packed_q2_down) {
+Gguf::Gguf(const std::string& first, bool packed_q2_down, bool keep_types) {
     std::smatch m;
     static const std::regex split(R"((.*-)(\d{5})(-of-)(\d{5})(\.gguf)$)");
     if (std::regex_match(first, m, split)) {
@@ -145,7 +145,7 @@ Gguf::Gguf(const std::string& first, bool packed_q2_down) {
     } else {
         load_shard(first, true);
     }
-    convert_small_tensors(packed_q2_down);
+    if (!keep_types) convert_small_tensors(packed_q2_down);
 }
 
 // A file with routed experts in the IQ types or Strata's 2-bit type (the ISTA IQ3_S set) also keeps its dense matrices, routers,

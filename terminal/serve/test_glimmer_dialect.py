@@ -1,76 +1,120 @@
-"""Unit tests for Muse-Glimmer-1.5 serve dialect (official channel + legacy tags)."""
+"""Muse-Glimmer-1.5: the dialect, its output parser, the template and the server wiring."""
+from __future__ import annotations
+
+import sys
 import unittest
-from serve import glimmer_dialect as gd
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+from serve import frontend, glimmer_dialect as G, server, toolformat  # noqa: E402
+from serve.server_parts import http_api  # noqa: E402
+
+TEMPLATE = ROOT.parent / "configs/muse-glimmer-1.5-30b-rx7900xtx/tokenizer/chat_template.jinja"
+SOURCE = "{{- '<|start|>assistant to=self<|message|>' }}<atem:function_calls>"
+TOOLS = [{"name": "write_file", "parameters": {"type": "object", "properties": {
+              "path": {"type": "string"}, "text": {"type": "string"}, "mode": {"type": "integer"},
+              "tags": {"type": "array", "items": {"type": "string"}}, "force": {"type": "boolean"}}}},
+         {"name": "ls", "parameters": {"type": "object", "properties": {}}}]
 
 
-class TestGlimmerDialect(unittest.TestCase):
-    def test_template_detection(self):
-        tpl_legacy = "{%- set reasoning_effort = reasoning_effort | default('xhigh') -%}<|thought|>"
-        tpl_official = "<|start|>assistant\nto=self<|message|>...<|eom|><|start|>assistant\nto=user<|message|>"
-        self.assertTrue(gd.is_glimmer_template(tpl_legacy))
-        self.assertTrue(gd.is_glimmer_template(tpl_official))
-        self.assertFalse(gd.is_glimmer_template("[MODEL_SETTINGS][INST]reasoning_effort"))
+def call(name, **params):
+    body = "".join(f'<atem:parameter name="{k}">{v}</atem:parameter>\n' for k, v in params.items())
+    return f'<|start|>assistant to={name}<|message|><atem:function_calls>\n<atem:invoke name="{name}">\n{body}</atem:invoke>\n</atem:function_calls>'
 
-    def test_effort_mapping(self):
-        self.assertEqual(gd.effort_kwargs(None), {"reasoning_effort": "xhigh", "reasoning_strength": "xhigh"})
-        self.assertEqual(gd.effort_kwargs("max"), {"reasoning_effort": "xhigh", "reasoning_strength": "xhigh"})
-        self.assertEqual(gd.effort_kwargs("medium"), {"reasoning_effort": "medium", "reasoning_strength": "medium"})
-        self.assertEqual(gd.effort_kwargs(False), {"reasoning_effort": "low", "reasoning_strength": "low"})
-        self.assertEqual(
-            gd.template_kwargs({"enable_thinking": False}),
-            {"reasoning_effort": "low", "reasoning_strength": "low"},
-        )
-        self.assertEqual(
-            gd.template_kwargs({"reasoning_strength": "high"}),
-            {"reasoning_effort": "high", "reasoning_strength": "high"},
-        )
 
-    def test_streaming_legacy_thought_tags(self):
-        d = gd.GlimmerDialect()
-        chunks = ["<|tho", "ught|>step 1", " step 2<|end_", "thought|>Final answer!"]
-        r_all, c_all = [], []
-        for ch in chunks:
-            r, c = d.feed(ch)
-            r_all.append(r)
-            c_all.append(c)
-        r, c = d.flush()
-        r_all.append(r)
-        c_all.append(c)
-        self.assertEqual("".join(r_all), "step 1 step 2")
-        self.assertEqual("".join(c_all), "Final answer!")
+def parse(raw, step=3, tools=TOOLS, reason="stop", stream_tools=False):
+    p = frontend.parser_for_template(SOURCE)(tools=tools, stream_tools=stream_tools)
+    events = [e for i in range(0, len(raw), step) for e in p.feed(raw[i:i + step])] + p.finish(reason)
+    text = lambda kind: "".join(e.text for e in events if e.kind == kind)   # noqa: E731
+    return text("reasoning"), text("content"), [(e.call.name, e.call.arguments) for e in events if e.kind == "tool_call"], events
 
-    def test_streaming_official_glimmer15_channels(self):
-        stream = (
-            "\nto=self<|message|>Let me think step by step.<|eom|>"
-            "<|start|>assistant\nto=commentary<|message|>Checking details...<|eom|>"
-            "<|start|>assistant\nto=user<|message|>Here is the final answer.<|eot|>"
-        )
-        # Test char-by-char streaming to stress every tag boundary
-        d = gd.GlimmerDialect()
-        r_all, c_all = [], []
-        for ch in stream:
-            r, c = d.feed(ch)
-            r_all.append(r)
-            c_all.append(c)
-        r, c = d.flush()
-        r_all.append(r)
-        c_all.append(c)
-        self.assertEqual("".join(r_all), "Let me think step by step.")
-        self.assertEqual("".join(c_all), "Checking details...Here is the final answer.")
 
-    def test_streaming_official_direct_user_channel(self):
-        d = gd.GlimmerDialect()
-        r1, c1 = d.feed("to=user<|message|>Hello world!")
-        r2, c2 = d.flush()
-        self.assertEqual(r1 + r2, "")
-        self.assertEqual(c1 + c2, "Hello world!")
+class GlimmerTests(unittest.TestCase):
+    def tearDown(self):
+        frontend.use_family(None)
 
-    def test_streaming_plain_text_fallback(self):
-        d = gd.GlimmerDialect()
-        r1, c1 = d.feed("Just plain text without tags.")
-        r2, c2 = d.flush()
-        self.assertEqual(r1 + r2, "")
-        self.assertEqual(c1 + c2, "Just plain text without tags.")
+    def test_detection_leaves_other_templates_alone(self):
+        self.assertEqual(toolformat.tool_format(SOURCE), "glimmer")
+        for other in ("[MODEL_SETTINGS][INST]reasoning_effort", "reasoning_effort xhigh <tool_call><function=x><parameter=y>",
+                      "<|start|>assistant<|channel|>analysis<|message|>"):
+            self.assertFalse(G.is_glimmer_template(other))
+            self.assertNotEqual(toolformat.tool_format(other), "glimmer")
+
+    def test_reasoning_commentary_and_answer(self):
+        raw = (" to=self<|message|>step 1 < 2<|eom|><|start|>assistant to=commentary<|message|>Checking.<|eom|>"
+               "<|start|>assistant to=user<|message|>Done: a <b> c<|eot|>")
+        for step in (1, 3, 1000):
+            self.assertEqual(parse(raw, step)[:3], ("step 1 < 2", "Checking.\n\nDone: a <b> c", []))
+
+    def test_parallel_calls_with_typed_and_hostile_values(self):
+        text = 'a "q"\n</parameter>\n</function>\n</tool_call>\n<tool_call> \\ end\n'
+        raw = (" to=self<|message|>think<|eom|>" + call("write_file", path="/tmp/ü", text=text, mode="420", tags='["x", "<y>"]', force="true")
+               + "<|eom|>" + call("ls") + "<|eot|>")
+        for step in (1, 3, 1000):
+            reasoning, content, calls, _ = parse(raw, step)
+            self.assertEqual((reasoning, content.strip()), ("think", ""))
+            self.assertEqual(calls, [("write_file", {"path": "/tmp/ü", "text": text, "mode": 420, "tags": ["x", "<y>"], "force": True}), ("ls", {})])
+
+    def test_a_value_without_its_end_tag(self):
+        good = call("write_file", path="p", text="a </parameter> b </atem:invoke> c")
+        for tail in ("<|eot|>", ""):
+            for step in (1, 4, 1000):
+                self.assertEqual(parse(good + tail, step)[2], [("write_file", {"path": "p", "text": "a </parameter> b </atem:invoke> c"})])
+                for bad in ("</parameter>", ""):
+                    raw = "</atem:parameter>".join(good.rsplit("</atem:parameter>", 1)[:1]) + bad + "\n</atem:invoke>\n</atem:function_calls>" + tail
+                    got = parse(raw, step)[2]
+                    self.assertEqual([(n, a["path"], a["text"].rstrip("\n")) for n, a in got], [("write_file", "p", "a </parameter> b </atem:invoke> c")], (bad, step))
+
+    def test_streamed_arguments_add_up_to_the_call(self):
+        import json
+        events = parse(call("write_file", path="p", text="line\n" * 20, mode="1"), 5, stream_tools=True)[3]
+        self.assertEqual(json.loads("".join(e.text for e in events if e.kind == "tool_args")), {"path": "p", "text": "line\n" * 20, "mode": 1})
+
+    def test_cut_replies(self):
+        self.assertEqual(parse(" to=self<|message|>half a thou", reason="length")[:3], ("half a thou", "", []))
+        self.assertEqual(parse(" to=user<|message|>hi<|eom|><|start|>assist", reason="length")[:3], ("", "hi", []))
+        cut = call("write_file", path="/tmp/x", text="never finished")
+        self.assertEqual(parse(cut[:cut.index("finished")], reason="length")[2], [])
+        self.assertEqual(parse("plain text with no header at all")[1], "plain text with no header at all")
+
+    def test_effort_and_sampling(self):
+        frontend.use_family("glimmer")
+        self.assertEqual(frontend.effort_kwargs(None), {})
+        self.assertEqual(frontend.effort_kwargs(False), {"reasoning_effort": "low"})
+        self.assertEqual(frontend.effort_kwargs("high"), {"reasoning_effort": "high"})
+        self.assertRaises(ValueError, frontend.effort_kwargs, "huge")
+        self.assertEqual(G.template_kwargs({"enable_thinking": False}), {"reasoning_effort": "low", "bos_token": G.BOS_STR})
+        self.assertEqual(http_api.model_card_sampling("muse-glimmer", thinking=True), G.SAMPLING_DEFAULT)
+        self.assertIn("top_k=200", server.StrataEngine.sampling_keys({"top_k": 200}, glimmer=True))
+
+    def test_forced_call_opens_the_reply(self):
+        opening = G.force_text("<tool_call>\n<function=ls>\n")
+        self.assertEqual(parse(opening + "</atem:invoke>\n</atem:function_calls><|eot|>")[2], [("ls", {})])
+        self.assertIsNone(G.force_text("<tool_call>\n"))
+        self.assertIsNone(G.force_text(None))
+
+    def test_wrap_up_closes_the_reasoning(self):
+        self.assertEqual(parse(" to=self<|message|>hm" + G.wrap_up(False) + "42")[1], "42")
+
+    @unittest.skipUnless(TEMPLATE.is_file(), "the model's chat template is not here")
+    def test_the_models_own_template(self):
+        t = frontend.ChatTemplate(TEMPLATE)
+        self.assertTrue(all(t.caps.values()), t.caps)
+        args = {"path": "/tmp/a", "mode": 7, "force": False}
+        history = [{"role": "user", "content": "go"},
+                   {"role": "assistant", "content": "", "reasoning_content": "r", "tool_calls": [{"function": {"name": "write_file", "arguments": args}},
+                                                                                                    {"function": {"name": "ls", "arguments": {}}}]},
+                   {"role": "tool", "content": "ok"}, {"role": "tool", "content": "a b"}]
+        prompt = t.render(history, tools=TOOLS, reasoning_effort="low")
+        self.assertTrue(prompt.startswith("<|begin_of_text|><|start|>system<|message|>"))
+        self.assertIn("Reasoning strength: 8.", prompt)
+        self.assertIn('<|start|>tool ls<|message|><tool_output name="ls">\na b\n</tool_output>', prompt)
+        self.assertTrue(prompt.endswith("<|start|>assistant"))
+        reply = prompt[prompt.index(" to=self<|message|>r"):prompt.index("<|start|>tool write_file")]   # what it renders reads back as the same turn
+        self.assertEqual((parse(reply)[0], parse(reply)[2]), ("r", [("write_file", args), ("ls", {})]))
 
 
 if __name__ == "__main__":

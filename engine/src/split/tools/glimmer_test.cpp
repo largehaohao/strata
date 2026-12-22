@@ -60,11 +60,9 @@ void test_tp_geometry() {
     CHECK(arch.sw_pattern[3] == 0);
     CHECK(arch.sw_pattern[51] == 0);
 
-    // Ring capacities: must hold sw_win + PREFILL_MAX_B without clobbering active prefill chunk
-    CHECK(swa_ring_cap(131072, SW_WIN) == 2048 + PREFILL_MAX_B);
-    CHECK(swa_ring_cap(512, SW_WIN) == 512);
-    CHECK(df_ring_cap(131072, DF_SW_WIN) == 2048 + PREFILL_MAX_B);
-    CHECK(swa_ring_cap(131072, SW_WIN) - SW_WIN >= PREFILL_MAX_B);
+    // KV rows: the context plus one draft block behind its last token, in whole tiles of 16
+    CHECK(kv_rows(131072) == 131072 + DF_BLOCK_SIZE);
+    CHECK(kv_rows(1000) >= 1000 + DF_BLOCK_SIZE && kv_rows(1000) % 16 == 0);
 
     // Supported matrix & dequant types
     CHECK(is_supported_mat_type(0));   // F32

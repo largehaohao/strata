@@ -17,6 +17,7 @@ import re
 _DSML = "｜DSML｜"          # the full-width bars DeepSeek's template writes
 _HY4 = "<tool_calls{}>"          # Tencent Hy4-Flash: its template builds `<tool_calls:opensource>` from this and the suffix variable
 _INKLING2 = "<|content_invoke_tool_json|>"   # Thinking Machines Inkling-2-Mini: tool_declare<|content_xml|> + <|content_invoke_tool_json|>
+_GLIMMER = "<atem:function_calls>"   # Meta Muse-Glimmer-1.5 (serve/glimmer_dialect.py)
 _XML_OPEN = re.compile(r"<function=[^>]*>")
 
 
@@ -34,6 +35,8 @@ def tool_format(source: str) -> str:
         "[TOOL_CALLS]" in source and "[ARGS]" in source
     ):
         return "nemochonk"
+    if _GLIMMER in source:
+        return "glimmer"
     has_call = "<tool_call>" in source
     if has_call and _XML_OPEN.search(source) and "<parameter=" in source:
         return "xml"
@@ -48,7 +51,7 @@ def thinking_tags(source: str) -> dict:
     """The reasoning tags the template mentions: whether it writes `<think>` itself (into the generation prompt) and takes an
     `enable_thinking` switch."""
     src = source if isinstance(source, str) else ""
-    has_think = ("<think>" in src and "</think>" in src) or ("[THINK]" in src and "[/THINK]" in src)
+    has_think = ("<think>" in src and "</think>" in src) or ("[THINK]" in src and "[/THINK]" in src) or "to=self<|message|>" in src
     return {"has_think_tags": has_think,
             "enable_thinking_switch": "enable_thinking" in src or ("reasoning_effort" in src and "[MODEL_SETTINGS]" in src),
             "generation_prompt_opens_think": bool(re.search(r"add_generation_prompt.*?<think>", src, re.S))}

@@ -346,6 +346,7 @@ from serve import inkling_kind  # noqa: E402
 from serve import inkling_dialect  # noqa: E402
 from serve import qwen4_dialect  # noqa: E402
 from serve import nemochonk_dialect  # noqa: E402
+from serve import glimmer_dialect  # noqa: E402
 from serve.webfiles import subtree_file as web_subtree_file  # noqa: E402
 from strata_control import engine_component  # noqa: E402
 from strata_control import tls  # noqa: E402
@@ -780,6 +781,7 @@ class StrataEngine:
         # the all-cards split engine (sFNX, strata-split-N[-arch]): its GEN parser accepts fewer keys than Strata's engine (tests/split/test_split_gen_keys.py pins them)
         self.split_engine = os.path.basename(str(exe)).startswith("strata-split")
         self.nemochonk_engine = "nemochonk" in os.path.basename(str(exe)).lower()
+        self.glimmer_engine = os.path.basename(str(exe)).startswith("strata-split-glimmer")
         self.hy4_engine = hy4_kind.is_hy4_exe(exe)     # the Hy4-Flash engine (serve/hy4_kind.py): one request at a time, no logprobs, no logit bias
         self.inkling_engine = inkling_kind.is_inkling_exe(exe)   # Inkling-2-Mini (serve/inkling_kind.py): 1..64 continuous batching, DSpark, in-process Vision
         self.session_save_reclaim = '--session-save-reclaim' in args
@@ -1346,7 +1348,8 @@ class StrataEngine:
         return f" pen_from={orig_len - 1}"
 
     @staticmethod
-    def sampling_keys(sampling: dict, *, hy4: bool = False, inkling: bool = False, nemochonk: bool = False) -> str:
+    def sampling_keys(sampling: dict, *, hy4: bool = False, inkling: bool = False, nemochonk: bool = False,
+                      glimmer: bool = False) -> str:
         keys = ""
         t = sampling.get("temperature")
         if isinstance(t, (int, float)) and float(t) > 0.0:
@@ -1356,7 +1359,7 @@ class StrataEngine:
             keys += f" top_p={float(tp)!r}"
         tk = sampling.get("top_k")
         if isinstance(tk, int) and not isinstance(tk, bool) and tk >= 0:
-            if nemochonk:
+            if nemochonk or glimmer:                    # (these engines take any width; 0 is off)
                 keys += f" top_k={tk}"
             else:
                 # the engine's sampled path keeps at most 64 candidates: 0 ("off") and wider lists get all 64
@@ -2053,7 +2056,8 @@ class StrataEngine:
         keys0 = self.sampling_keys({k: v for k, v in (sampling or {}).items() if k != HOLD_KEY},
                                    hy4=getattr(self, "hy4_engine", False),
                                    inkling=getattr(self, "inkling_engine", False),
-                                   nemochonk=getattr(self, "nemochonk_engine", False))   # (the hold's key goes on per leg: leg_keys below)
+                                   nemochonk=getattr(self, "nemochonk_engine", False),
+                                   glimmer=getattr(self, "glimmer_engine", False))   # (the hold's key goes on per leg: leg_keys below)
         # logprobs: only an admission's token can have an LP line here (the slot's "BT" lines carry none), so the
         # server refuses these requests unless max_tokens is 1.  The lines go to the request itself, through its
         # cancel Event: several requests read control lines at once, and the engine's lp_lines is one attribute.
@@ -3601,6 +3605,13 @@ def _is_nemochonk_cfg(cfg: dict) -> bool:
             return True
     return False
 
+
+def _is_glimmer_cfg(cfg: dict) -> bool:
+    """True when the run config is for Meta Muse-Glimmer-1.5."""
+    return isinstance(cfg, dict) and (cfg.get("arch") == "muse-glimmer"
+                                      or os.path.basename(str(cfg.get("exe") or "")).startswith("strata-split-glimmer"))
+
+
 def effort_end_args(cfg: dict, exe: str, tok) -> list[str] | None:
     """#458 (opt-in): the engine arguments for "effort_position": "end" - the id of "system" as --tail-role-token, so
     the engine checkpoints in front of the trailing effort turn - or None when the config leaves it at the top (the
@@ -3611,7 +3622,7 @@ def effort_end_args(cfg: dict, exe: str, tok) -> list[str] | None:
         raise ValueError(f'"effort_position" must be "start" (the default) or "end", not {pos!r}')
     if pos == "start":
         return None
-    if _is_qwen4_cfg(cfg) or _is_nemochonk_cfg(cfg):                     # Qwen4-35B-A3B: its template writes the level as the first system turn (`Reasoning effort is set to X.`, every level, default high), so the level never moves to the end
+    if _is_qwen4_cfg(cfg) or _is_nemochonk_cfg(cfg) or _is_glimmer_cfg(cfg):                     # Qwen4-35B-A3B: its template writes the level as the first system turn (`Reasoning effort is set to X.`, every level, default high), so the level never moves to the end
         return None
     try:
         with open(engine_binary(exe, cfg), "rb") as f:
@@ -4405,6 +4416,8 @@ class Service:
             self.stop_ids = set(self.stop_ids) | set(qwen4_dialect.EOS_IDS)
         elif family == "nemochonk":                           # </s> (id 2) ends a turn (serve/nemochonk_dialect.py)
             self.stop_ids = set(self.stop_ids) | set(nemochonk_dialect.EOS_IDS)
+        elif family == "glimmer":                             # <|eot|> and <|end_of_text|>; <|eom|> only ends one message of the reply
+            self.stop_ids = set(glimmer_dialect.EOS_IDS)
         import serve.frontend as _frontend
         _frontend.use_family(family)
 
@@ -5529,6 +5542,8 @@ class Service:
             return self.template.render(messages, tools=tools, **qwen4_dialect.template_kwargs(kwargs))
         if getattr(self, "family", None) == "nemochonk":  # NemoChonk-Nano-95B-A7B: [MODEL_SETTINGS]{"reasoning_effort": "low|high|max"}
             return self.template.render(messages, tools=tools, **nemochonk_dialect.template_kwargs(kwargs))
+        if getattr(self, "family", None) == "glimmer":  # Muse-Glimmer-1.5: "Reasoning strength: N." in the system turn
+            return self.template.render(messages, tools=tools, **glimmer_dialect.template_kwargs(kwargs))
         effort = kwargs.get("reasoning_effort")
         off = kwargs.get("enable_thinking") is False
         if not self.effort_end or (not off and effort in (None, "", "xhigh", "high")):
@@ -5642,7 +5657,8 @@ class Service:
                         part["source"] = str(image)
         fetched = self._note_unreadable_tool_images(messages, cancel)
         ids = encoded_ids = self.encode_prompt(messages, tools, kwargs)
-        if force and (kwargs.get("enable_thinking", True) is False or self.inkling):   # Inkling: the call opens the reply (no thinking pass to wait for)
+        glimmer = getattr(self, "family", None) == "glimmer"
+        if force and (kwargs.get("enable_thinking", True) is False or self.inkling or glimmer):   # Inkling, Glimmer: the call opens the reply (no thinking pass to wait for)
             ids = ids + self.tok.encode(force, parse_special=True)
         self.embeddings.path = None
         self.embeddings.keys = None
@@ -5799,6 +5815,8 @@ class Service:
             if isinstance(req, dict):
                 req["strata_effort"] = word      # (the default budget of this level: reasoning_budget)
             return ids, level > 0.0 and not force, max_new
+        if glimmer:                            # it always thinks, unless a forced call opens the reply
+            return ids, not force, max_new
         thinking_on = (qwen4_dialect.thinking_enabled(qwen4_dialect.template_kwargs(kwargs))
                        if getattr(self, "family", None) == "qwen4"
                        else kwargs.get("enable_thinking", True) is not False)
@@ -5851,6 +5869,8 @@ class Service:
                 kw = qwen4_dialect.template_kwargs(kw)
             elif getattr(self, "family", None) == "nemochonk":
                 kw = nemochonk_dialect.template_kwargs(kw)
+            elif getattr(self, "family", None) == "glimmer":
+                kw = glimmer_dialect.template_kwargs(kw)
             text = self.template.render(marked, tools=marked_tools, **kw)
             cut = text.find(self.PREFIX_END)
             if cut >= 0:
@@ -9657,13 +9677,15 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
     svc.queue_timeout_s = float(queue_timeout) if queue_timeout is not None else None
     if a.engine == "strata":                            # the model card's sampling when nothing else is said (see MODEL_CARD_SAMPLING)
         svc.model_arch = cfg.get("arch") or "qwen4exp"
-        svc.set_family("hy4" if svc.hy4 else "inkling2" if svc.inkling else "nemochonk" if (_is_nemochonk_cfg(cfg) or nemochonk_dialect.is_nemochonk_template(str(getattr(svc.template, "source", "") or ""))) else "qwen4" if (_is_qwen4_cfg(cfg) or getattr(svc.template, "_is_qwen4", False)) else None)
+        svc.set_family("hy4" if svc.hy4 else "inkling2" if svc.inkling else "glimmer" if (_is_glimmer_cfg(cfg) or getattr(svc.template, "_is_glimmer", False)) else "nemochonk" if (_is_nemochonk_cfg(cfg) or nemochonk_dialect.is_nemochonk_template(str(getattr(svc.template, "source", "") or ""))) else "qwen4" if (_is_qwen4_cfg(cfg) or getattr(svc.template, "_is_qwen4", False)) else None)
         if svc.hy4:
             svc._force_text = hy4_dialect.force_text
         elif svc.inkling:
             svc._force_text = inkling_dialect.force_text
         elif svc.family == "nemochonk":
             svc._force_text = nemochonk_dialect.force_text
+        elif svc.family == "glimmer":
+            svc._force_text = glimmer_dialect.force_text
         requested = cfg.get("parallel")
         if requested is None:
             args = cfg.get("args", [])

@@ -2,11 +2,11 @@
   "exe": "/home/john/Strata/engine/build/src/split/strata-split-glimmer-2",
   "args": [
     "--native",
-    "/home/john/models/Muse-Glimmer-1.5-30B-GGUF/Muse-Glimmer-1.5-30B-UD-Q4_K_XL.gguf",
+    "/home/john/models/muse-glimmer-1.5/Muse-Glimmer-1.5-30B-UD-Q4_K_XL.gguf",
     "--dflash",
-    "/home/john/models/Muse-Glimmer-1.5-30B-GGUF/dflash-Muse-Glimmer-1.5-30B-Q4_K_M.gguf",
+    "/home/john/models/muse-glimmer-1.5/dflash-Muse-Glimmer-1.5-30B-Q4_K_M.gguf",
     "--max-context",
-    "131072",
+    "262144",
     "--eos-ids",
     "200001,200008"
   ],

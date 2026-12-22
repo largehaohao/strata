@@ -1,15 +1,20 @@
 // Dual-GPU tensor-parallel execution engine for Muse-Glimmer-1.5-30B (+ DFlash-2 speculative decoding).
-// Zero peer-to-peer GPU APIs: cross-card AllReduce uses page-locked host FP16 staging.
+// The cards sum their halves by pushing into each other's memory (AMD, hip/peer.h); without peer access they go through host memory.
 #pragma once
 
 #include <atomic>
+#include <condition_variable>
 #include <cstdint>
 #include <functional>
+#include <initializer_list>
 #include <memory>
+#include <mutex>
 #include <random>
 #include <string>
 #include <thread>
 #include <vector>
+
+#include <cuda_fp16.h>
 
 #include "gl_config.hpp"
 #include "gl_model.hpp"
@@ -51,7 +56,8 @@ public:
 
     void reset();
 
-    // Evaluate prompt tokens with prefix reuse (ring-safe for SWA). Returns reused token count.
+    // Evaluate prompt tokens with prefix reuse. Returns the reused token count.
+    // on_progress(done, total): first with the reused prefix, then after every chunk.
     int eval_prompt(const std::vector<int>& tokens,
                     const std::atomic<bool>& cancel_flag,
                     const std::function<void(int, int)>& on_progress,
@@ -88,6 +94,7 @@ public:
     KvMode kv_mode() const { return kv_mode_; }
     const std::vector<int>& history() const { return history_; }
     int verify_argmax(int row) const { return verify_argmax_id_[row]; }
+    const float* last_logits() const { return host_logits_; }
     const float* verify_logits(int row) const { return host_verify_logits_ + (size_t) row * VOCAB; }
 
     std::vector<VramCardInfo> vram_info() const;
@@ -108,15 +115,16 @@ private:
     KvMode kv_mode_ = KvMode::Fp16;
     int pos_             = 0;
     int df_pos_          = 0;
-    int furthest_pos_    = 0;
-    int df_furthest_pos_ = 0;
     std::vector<int> history_;
     mutable std::vector<float> sample_buf_;
 
     std::unique_ptr<CardState> cs_[NCARD];
 
-    // Zero-peer host-pinned AllReduce staging (direct FP32 for small decode batches, FP16 for prefill)
+    bool peer_on_ = false;   // the cards push into each other's memory
+
+    // Host-pinned AllReduce staging, without peer access only (direct FP32 for small decode batches, FP16 for prefill)
     static constexpr int AR_MAX_ELEMS     = PREFILL_MAX_B * N;
+    static constexpr size_t P2P_SLOT_BYTES = (size_t) AR_MAX_ELEMS * 2;
     static constexpr int AR_F32_THRESHOLD = 16384; // <= 2*N (64 KiB): direct FP32 avoids 2 GPU conv kernels
     uint16_t* ar_in_f16_[NCARD]   = {};  // host-pinned [AR_MAX_ELEMS] per card
     uint16_t* ar_out_f16_         = nullptr;
@@ -134,39 +142,30 @@ private:
     HostCand  host_df_merged_[DF_DRAFT_K * DF_SEL_TOPK]{};
     int32_t   host_df_out_ids_[DF_BLOCK_SIZE]{};
 
-    // Abort-safe spin barrier for NCARD worker threads
+    // Spin barrier of the two workers inside a job. abort() releases both.
     struct Barrier {
         std::atomic<int>  arrived{0};
         std::atomic<int>  phase{0};
         std::atomic<bool> aborted{false};
 
-        void reset_abort() {
+        void rearm() {   // only while no worker is inside a job
             arrived.store(0, std::memory_order_relaxed);
             aborted.store(false, std::memory_order_release);
         }
         void abort() { aborted.store(true, std::memory_order_release); }
-
-        bool wait(int n) {
-            if (aborted.load(std::memory_order_acquire)) return false;
-            const int p = phase.load(std::memory_order_relaxed);
-            if (arrived.fetch_add(1, std::memory_order_acq_rel) == n - 1) {
-                arrived.store(0, std::memory_order_relaxed);
-                phase.store(p + 1, std::memory_order_release);
-                return !aborted.load(std::memory_order_acquire);
-            }
-            while (phase.load(std::memory_order_acquire) == p) {
-                if (aborted.load(std::memory_order_acquire)) return false;
-            }
-            return !aborted.load(std::memory_order_acquire);
-        }
+        void wait(int n);   // throws when the other worker gave up
     };
+    Barrier ar_bar_;
 
-    Barrier  ar_bar_;
-    Barrier  job_start_bar_;
-    Barrier  job_done_bar_;
+    // Job hand-over: the caller raises job_seq_, each worker counts itself into job_done_. Both sides spin for a moment (the
+    // gaps between decode steps are microseconds) and then sleep, so an idle server uses no CPU.
+    std::mutex              job_mtx_;
+    std::condition_variable job_cv_;
+    std::condition_variable done_cv_;
+    std::atomic<uint64_t>   job_seq_{0};
+    std::atomic<int>        job_done_{0};
     std::thread workers_[NCARD];
-    std::exception_ptr worker_err_;
-    std::atomic<bool>  worker_has_err_{false};
+    std::exception_ptr worker_err_;   // the first worker error of the job (job_mtx_)
 
     // Current job parameters
     JobKind job_kind_       = JobKind::None;
@@ -182,7 +181,17 @@ private:
     void cleanup() noexcept;
     void worker_loop(int c);
     void dispatch_job(JobKind kind);
-    void allreduce_f16(int c, float* d_buf, int n_elems);
+    void recover();
+    void allreduce(int c, float* d_buf, int n_elems);
+    void host_allreduce(int c, float* d_buf, int n_elems);
+    void finish_job(int c);
+    struct Proj { const GlMatrix* m; float* out; };
+    void project(int c, const float* x, int rows, bool same_x, std::initializer_list<Proj> ps);
+    void project_f16(int c, const __half* x, int ldx, int rows, std::initializer_list<Proj> ps);
+    void tile_weights(int c);
+    void dense_project(int c, const GlMatrix& m, const __half* x, int ldx, float* out, int rows);
+    void attend(int c, const __half* ck, const __half* cv, int pos0, int T, int kv_len,
+                int n_head, int n_kv, int sw_win, bool causal);
     void run_target_forward(int c);
     void run_draft_ingest_taps(int c);
     void run_draft_propose(int c);

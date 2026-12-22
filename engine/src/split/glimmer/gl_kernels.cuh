@@ -11,6 +11,7 @@
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
 
+#include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <stdexcept>
@@ -27,7 +28,15 @@ struct DraftCand {
     int32_t id;
 };
 
-constexpr int GQA_MAX_SPLITS = 32;
+constexpr int GQA_MAX_SPLITS   = 64;
+constexpr int GQA_TARGET_WAVES = 768;   // waves per attention call that fill the card
+constexpr int GQA_SPLIT_FLOATS = GQA_TARGET_WAVES * 16 * 130;
+
+// cache_v layout: tiles of 16 keys, key-transposed inside the tile ([tile][kv head][dim][key & 15]), so the matrix attention
+// reads V^T with contiguous loads. cache_k is plain [key][kv head][dim].
+__device__ __forceinline__ size_t kv_v_index(int key, int n_kv, int kv_h, int dim) {
+    return ((size_t) (key >> 4) * n_kv + kv_h) * 2048 + (size_t) dim * 16 + (key & 15);
+}
 
 // Wave32 warp reductions (fnx_hip.h maps __shfl_xor_sync to DPP on RDNA3)
 __device__ __forceinline__ float warp_sum(float v) {
@@ -40,6 +49,15 @@ __device__ __forceinline__ float warp_max(float v) {
 #pragma unroll
     for (int d = 16; d > 0; d >>= 1) v = fmaxf(v, __shfl_xor_sync(0xffffffffu, v, d));
     return v;
+}
+
+// The next projection's input leaves its producer as FP32 (quantized dot products) or directly as FP16 (matrix kernels).
+__device__ __forceinline__ void store4(float* p, size_t i4, const float4& v) { reinterpret_cast<float4*>(p)[i4] = v; }
+__device__ __forceinline__ void store4(__half* p, size_t i4, const float4& v) {
+    const __half2 h[2] = {__floats2half2_rn(v.x, v.y), __floats2half2_rn(v.z, v.w)};
+    uint2 u;
+    __builtin_memcpy(&u, h, 8);
+    reinterpret_cast<uint2*>(p)[i4] = u;
 }
 
 // ---------------------------------------------------------------------------
@@ -100,105 +118,54 @@ __global__ void k_rmsnorm(const float* __restrict__ x, const float* __restrict__
     }
 }
 
-// Muse-Glimmer residual + post-norm (post_eps=1e-8) + optional next-layer pre-norm (next_eps=1e-5):
-//   1. res[i] += RMSNorm(branch, post_eps)[i] * post_w[i]
-//   2. if (out_norm != nullptr && next_w != nullptr):
-//        out_norm[i] = RMSNorm(res, next_eps)[i] * next_w[i]
+// res += RMSNorm(branch, post_eps) * post_w, then out_norm = RMSNorm(res, next_eps) * next_w. n_embd is a multiple of 4.
+template <typename Out>
 __global__ void k_residual_post_rmsnorm(float* __restrict__ res,
                                         const float* __restrict__ branch,
                                         const float* __restrict__ post_w,
                                         const float* __restrict__ next_w,
-                                        float* __restrict__ out_norm,
+                                        Out* __restrict__ out_norm,
                                         int n_embd, float post_eps, float next_eps) {
-    const int row  = blockIdx.x;
     const int lane = threadIdx.x & 31;
     const int warp = threadIdx.x >> 5;
     const int nw   = blockDim.x >> 5;
+    const int n4   = n_embd >> 2;
+    const size_t row = (size_t) blockIdx.x * n_embd;
 
-    float*       rr = res + (size_t) row * n_embd;
-    const float* br = branch + (size_t) row * n_embd;
-    const bool   v4 = ((n_embd & 3) == 0);
-    const int    n4 = n_embd >> 2;
+    float4*       rr = reinterpret_cast<float4*>(res + row);
+    const float4* br = reinterpret_cast<const float4*>(branch + row);
+    const float4* pw = reinterpret_cast<const float4*>(post_w);
+    const float4* xw = reinterpret_cast<const float4*>(next_w);
 
-    __shared__ float s_b[32];
-    __shared__ float s_r[32];
+    __shared__ float s_sum[32];
+    auto inv_rms = [&](float sq, float eps) {
+        sq = warp_sum(sq);
+        if (lane == 0) s_sum[warp] = sq;
+        __syncthreads();
+        float tot = 0.0f;
+        for (int w = 0; w < nw; ++w) tot += s_sum[w];
+        __syncthreads();
+        return rsqrtf(tot / (float) n_embd + eps);
+    };
 
-    // Pass 1: branch sum of squares
-    float bsq = 0.0f;
-    if (v4) {
-        const float4* br4 = reinterpret_cast<const float4*>(br);
-        for (int i = threadIdx.x; i < n4; i += blockDim.x) {
-            const float4 v = br4[i];
-            bsq += v.x * v.x + v.y * v.y + v.z * v.z + v.w * v.w;
-        }
-    } else {
-        for (int i = threadIdx.x; i < n_embd; i += blockDim.x) {
-            const float v = br[i];
-            bsq += v * v;
-        }
+    float sq = 0.0f;
+    for (int i = threadIdx.x; i < n4; i += blockDim.x) {
+        const float4 v = br[i];
+        sq += v.x * v.x + v.y * v.y + v.z * v.z + v.w * v.w;
     }
-    bsq = warp_sum(bsq);
-    if (lane == 0) s_b[warp] = bsq;
-    __syncthreads();
-    if (warp == 0) {
-        float tot = (lane < nw) ? s_b[lane] : 0.0f;
-        tot = warp_sum(tot);
-        if (lane == 0) s_b[0] = rsqrtf(tot / (float) n_embd + post_eps);
-    }
-    __syncthreads();
-    const float binv = s_b[0];
+    const float binv = inv_rms(sq, post_eps);
 
-    // Pass 2: update res and accumulate res sum of squares
-    float rsq = 0.0f;
-    if (v4) {
-        float4*       rr4 = reinterpret_cast<float4*>(rr);
-        const float4* br4 = reinterpret_cast<const float4*>(br);
-        const float4* pw4 = reinterpret_cast<const float4*>(post_w);
-        for (int i = threadIdx.x; i < n4; i += blockDim.x) {
-            const float4 rv = rr4[i];
-            const float4 bv = br4[i];
-            const float4 pv = pw4[i];
-            const float4 u  = make_float4(rv.x + bv.x * binv * pv.x,
-                                          rv.y + bv.y * binv * pv.y,
-                                          rv.z + bv.z * binv * pv.z,
-                                          rv.w + bv.w * binv * pv.w);
-            rr4[i] = u;
-            rsq += u.x * u.x + u.y * u.y + u.z * u.z + u.w * u.w;
-        }
-    } else {
-        for (int i = threadIdx.x; i < n_embd; i += blockDim.x) {
-            const float u = rr[i] + br[i] * binv * post_w[i];
-            rr[i] = u;
-            rsq += u * u;
-        }
+    sq = 0.0f;
+    for (int i = threadIdx.x; i < n4; i += blockDim.x) {
+        const float4 r = rr[i], b = br[i], p = pw[i];
+        const float4 u = make_float4(r.x + b.x * binv * p.x, r.y + b.y * binv * p.y, r.z + b.z * binv * p.z, r.w + b.w * binv * p.w);
+        rr[i] = u;
+        sq += u.x * u.x + u.y * u.y + u.z * u.z + u.w * u.w;
     }
-    if (out_norm == nullptr || next_w == nullptr) return;
-
-    rsq = warp_sum(rsq);
-    if (lane == 0) s_r[warp] = rsq;
-    __syncthreads();
-    if (warp == 0) {
-        float tot = (lane < nw) ? s_r[lane] : 0.0f;
-        tot = warp_sum(tot);
-        if (lane == 0) s_r[0] = rsqrtf(tot / (float) n_embd + next_eps);
-    }
-    __syncthreads();
-    const float rinv = s_r[0];
-    float* yr = out_norm + (size_t) row * n_embd;
-    if (v4) {
-        const float4* rr4 = reinterpret_cast<const float4*>(rr);
-        const float4* nw4 = reinterpret_cast<const float4*>(next_w);
-        float4*       yr4 = reinterpret_cast<float4*>(yr);
-        for (int i = threadIdx.x; i < n4; i += blockDim.x) {
-            const float4 rv = rr4[i];
-            const float4 nv = nw4[i];
-            yr4[i] = make_float4(rv.x * rinv * nv.x, rv.y * rinv * nv.y,
-                                 rv.z * rinv * nv.z, rv.w * rinv * nv.w);
-        }
-    } else {
-        for (int i = threadIdx.x; i < n_embd; i += blockDim.x) {
-            yr[i] = rr[i] * rinv * next_w[i];
-        }
+    const float rinv = inv_rms(sq, next_eps);
+    for (int i = threadIdx.x; i < n4; i += blockDim.x) {
+        const float4 r = rr[i], n = xw[i];
+        store4(out_norm + row, i, make_float4(r.x * rinv * n.x, r.y * rinv * n.y, r.z * rinv * n.z, r.w * rinv * n.w));
     }
 }
 
@@ -217,46 +184,26 @@ __global__ void k_add(float* __restrict__ a, const float* __restrict__ b, int to
     }
 }
 
-__global__ void k_attn_gate(float* __restrict__ attn_out, const float* __restrict__ gate, int total) {
-    const int n4 = total >> 2;
-    const int i  = blockIdx.x * blockDim.x + threadIdx.x;
-    if (i < n4) {
-        float4*       a4 = reinterpret_cast<float4*>(attn_out);
-        const float4* g4 = reinterpret_cast<const float4*>(gate);
-        const float4 av = a4[i];
-        const float4 gv = g4[i];
-        a4[i] = make_float4(av.x / (1.0f + expf(-gv.x)),
-                            av.y / (1.0f + expf(-gv.y)),
-                            av.z / (1.0f + expf(-gv.z)),
-                            av.w / (1.0f + expf(-gv.w)));
-    } else {
-        const int tail = (n4 << 2) + (i - n4);
-        if (tail < total) {
-            const float g = gate[tail];
-            attn_out[tail] *= 1.0f / (1.0f + expf(-g));
-        }
-    }
+// out = attn * sigmoid(gate). total is a multiple of 4.
+template <typename Out>
+__global__ void k_attn_gate(const float* __restrict__ attn, const float* __restrict__ gate, Out* out, int total) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= total >> 2) return;
+    const float4 a = reinterpret_cast<const float4*>(attn)[i];
+    const float4 g = reinterpret_cast<const float4*>(gate)[i];
+    store4(out, i, make_float4(a.x / (1.0f + expf(-g.x)), a.y / (1.0f + expf(-g.y)),
+                               a.z / (1.0f + expf(-g.z)), a.w / (1.0f + expf(-g.w))));
 }
 
-__global__ void k_swiglu(float* __restrict__ gate, const float* __restrict__ up, int total) {
-    const int n4 = total >> 2;
-    const int i  = blockIdx.x * blockDim.x + threadIdx.x;
-    if (i < n4) {
-        float4*       g4 = reinterpret_cast<float4*>(gate);
-        const float4* u4 = reinterpret_cast<const float4*>(up);
-        const float4 gv = g4[i];
-        const float4 uv = u4[i];
-        g4[i] = make_float4((gv.x / (1.0f + expf(-gv.x))) * uv.x,
-                            (gv.y / (1.0f + expf(-gv.y))) * uv.y,
-                            (gv.z / (1.0f + expf(-gv.z))) * uv.z,
-                            (gv.w / (1.0f + expf(-gv.w))) * uv.w);
-    } else {
-        const int tail = (n4 << 2) + (i - n4);
-        if (tail < total) {
-            const float g = gate[tail];
-            gate[tail] = (g / (1.0f + expf(-g))) * up[tail];
-        }
-    }
+// out = silu(gate) * up. total is a multiple of 4.
+template <typename Out>
+__global__ void k_swiglu(const float* __restrict__ gate, const float* __restrict__ up, Out* out, int total) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= total >> 2) return;
+    const float4 g = reinterpret_cast<const float4*>(gate)[i];
+    const float4 u = reinterpret_cast<const float4*>(up)[i];
+    store4(out, i, make_float4(g.x / (1.0f + expf(-g.x)) * u.x, g.y / (1.0f + expf(-g.y)) * u.y,
+                               g.z / (1.0f + expf(-g.z)) * u.z, g.w / (1.0f + expf(-g.w)) * u.w));
 }
 
 __global__ void k_softcap_scale(float* __restrict__ logits, int total, float scale, float softcap) {
@@ -593,7 +540,7 @@ __global__ void k_qk_norm_rope_kv(float* __restrict__ q,
                                   const float* __restrict__ k_norm,
                                   __half* __restrict__ cache_k,
                                   __half* __restrict__ cache_v,
-                                  int pos0, int kv_cap,
+                                  int pos0,
                                   int n_head, int n_kv, int head_dim,
                                   float eps, float rope_base,
                                   bool use_rope, bool interleaved_rope) {
@@ -647,14 +594,13 @@ __global__ void k_qk_norm_rope_kv(float* __restrict__ q,
         qr[i0] = x0;
         qr[i1] = x1;
     } else {
-        const int slot = (pos0 + row) % kv_cap;
+        const int slot = pos0 + row;
         __half* ck = cache_k + ((size_t) slot * n_kv + kv_h) * head_dim;
-        __half* cv = cache_v + ((size_t) slot * n_kv + kv_h) * head_dim;
         const float* vr = v + ((size_t) row * n_kv + kv_h) * head_dim;
         ck[i0] = __float2half(x0);
         ck[i1] = __float2half(x1);
-        cv[i0] = __float2half(vr[i0]);
-        cv[i1] = __float2half(vr[i1]);
+        cache_v[kv_v_index(slot, n_kv, kv_h, i0)] = __float2half(vr[i0]);
+        cache_v[kv_v_index(slot, n_kv, kv_h, i1)] = __float2half(vr[i1]);
     }
 }
 
@@ -670,7 +616,7 @@ __global__ void k_qk_norm_nope_kv_q8(float* __restrict__ q,
                                      __half* __restrict__ cache_k_s,
                                      int8_t* __restrict__ cache_v_q8,
                                      __half* __restrict__ cache_v_s,
-                                     int pos0, int kv_cap,
+                                     int pos0,
                                      int n_head, int n_kv, float eps) {
     const int h    = blockIdx.x;
     const int row  = blockIdx.y;
@@ -695,8 +641,7 @@ __global__ void k_qk_norm_nope_kv_q8(float* __restrict__ q,
         return;
     }
 
-    const int slot = (pos0 + row) % kv_cap;
-    const size_t base = ((size_t) slot * n_kv + kv_h);
+    const size_t base = (size_t) (pos0 + row) * n_kv + kv_h;
     // Quantize K (32 elems per warp)
     const float k_amax = warp_max(fabsf(x));
     const float k_d    = k_amax / 127.0f;
@@ -727,7 +672,7 @@ k_gqa_attention_fp16_w32(const float* __restrict__ q,
                          float* __restrict__ split_buf,
                          int pos0, int kv_total_len,
                          int n_head, int n_kv,
-                         int sw_win, int kv_cap,
+                         int sw_win,
                          bool causal, float scale, int n_splits) {
     const int h     = blockIdx.x;
     const int row   = blockIdx.y;
@@ -737,7 +682,7 @@ k_gqa_attention_fp16_w32(const float* __restrict__ q,
 
     const int q_pos   = pos0 + row;
     const int k_end   = causal ? (q_pos + 1) : kv_total_len;
-    const int k_start = (sw_win > 0 && k_end > sw_win) ? (k_end - sw_win) : 0;
+    const int k_start = sw_win > 0 ? max(0, q_pos + 1 - sw_win) : 0;
     const int k_len   = k_end - k_start;
 
     const int chunk = (k_len + n_splits - 1) / n_splits;
@@ -751,8 +696,7 @@ k_gqa_attention_fp16_w32(const float* __restrict__ q,
     float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
 
     for (int p = p0; p < p1; ++p) {
-        const int slot = (kv_cap > 0) ? (p % kv_cap) : p;
-        const size_t kv_off = ((size_t) slot * n_kv + kv_h) * 128;
+        const size_t kv_off = ((size_t) p * n_kv + kv_h) * 128;
         const uint2 k_raw = reinterpret_cast<const uint2*>(cache_k + kv_off)[lane];
         const __half2 kh0 = *reinterpret_cast<const __half2*>(&k_raw.x);
         const __half2 kh1 = *reinterpret_cast<const __half2*>(&k_raw.y);
@@ -768,16 +712,11 @@ k_gqa_attention_fp16_w32(const float* __restrict__ q,
         m = m_new;
         l = l * alpha + pr;
 
-        const uint2 v_raw = reinterpret_cast<const uint2*>(cache_v + kv_off)[lane];
-        const __half2 vh0 = *reinterpret_cast<const __half2*>(&v_raw.x);
-        const __half2 vh1 = *reinterpret_cast<const __half2*>(&v_raw.y);
-        const float2  vf0 = __half22float2(vh0);
-        const float2  vf1 = __half22float2(vh1);
-
-        a0 = a0 * alpha + pr * vf0.x;
-        a1 = a1 * alpha + pr * vf0.y;
-        a2 = a2 * alpha + pr * vf1.x;
-        a3 = a3 * alpha + pr * vf1.y;
+        const __half* vp = cache_v + kv_v_index(p, n_kv, kv_h, lane * 4);
+        a0 = a0 * alpha + pr * __half2float(vp[0]);
+        a1 = a1 * alpha + pr * __half2float(vp[16]);
+        a2 = a2 * alpha + pr * __half2float(vp[32]);
+        a3 = a3 * alpha + pr * __half2float(vp[48]);
     }
 
     if (n_splits == 1) {
@@ -808,7 +747,7 @@ k_gqa_attention_q8_w32(const float* __restrict__ q,
                        float* __restrict__ split_buf,
                        int pos0, int kv_total_len,
                        int n_head, int n_kv,
-                       int kv_cap, bool causal, float scale, int n_splits) {
+                       bool causal, float scale, int n_splits) {
     const int h     = blockIdx.x;
     const int row   = blockIdx.y;
     const int split = blockIdx.z;
@@ -829,8 +768,7 @@ k_gqa_attention_q8_w32(const float* __restrict__ q,
     float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
 
     for (int p = p0; p < p1; ++p) {
-        const int slot = (kv_cap > 0) ? (p % kv_cap) : p;
-        const size_t base = (size_t) slot * n_kv + kv_h;
+        const size_t base = (size_t) p * n_kv + kv_h;
         const uint32_t k_pk = reinterpret_cast<const uint32_t*>(cache_k_q8 + base * 128)[lane];
         const float    ks   = __half2float(cache_k_s[base * 4 + sb]);
         const float k0 = (float) static_cast<int8_t>(k_pk & 0xFFu);
@@ -904,14 +842,11 @@ k_gqa_split_reduce(const float* __restrict__ split_buf,
     out[((size_t) row * n_head + h) * 128 + tid] = acc * inv_l;
 }
 
-inline int choose_gqa_splits(int approx_kv_len, int B, int n_head) {
-    // Only split when total (n_head * B) blocks underutilize RX 7900 XTX's 96 CUs
-    if (approx_kv_len < 512 || (n_head * B) >= 256) return 1;
-    const int by_len = (approx_kv_len + 255) / 256;
-    const int by_cu  = (192 + (n_head * B) - 1) / (n_head * B);
-    int sp = by_len < by_cu ? by_len : by_cu;
-    if (sp > GQA_MAX_SPLITS) sp = GQA_MAX_SPLITS;
-    return (sp < 1) ? 1 : sp;
+// Splits of the key range so that a small batch still fills the card. rows_per_wave: 16 (matrix attention) or 1.
+inline int choose_gqa_splits(int kv_len, int T, int n_head, int rows_per_wave) {
+    const int waves = n_head * ((T + rows_per_wave - 1) / rows_per_wave);
+    const int sp = std::min({GQA_TARGET_WAVES / waves, kv_len / 64, GQA_MAX_SPLITS});
+    return std::max(sp, 1);
 }
 
 // ---------------------------------------------------------------------------

@@ -1,289 +1,257 @@
-"""Meta Muse-Glimmer-1.5-30B chat & reasoning protocol dialect for Strata serve.
+"""Meta Muse-Glimmer-1.5-30B: how its chat template and its replies map onto the server's own forms.
 
-Aligned with Meta's official muse-inference & unsloth/Muse-Glimmer-1.5-30B-GGUF:
-  - Architecture: muse-glimmer (tokenizer pre: inkling2)
-  - Special tokens: BOS=200000, EOS=200001, EOM=200007, EOT=200008, PAD=200018,
-                    START=200022, MESSAGE=200023, MASK(DFlash-2)=201818
-  - Recommended sampling: temperature=1.0, top_p=0.95, top_k=64
-  - Reasoning effort levels: low, medium, high, xhigh (template default: xhigh)
-    Supports both `reasoning_effort` (Glimmer 1.5) and `reasoning_strength` (legacy templates).
-  - Supports BOTH:
-      1) Official Glimmer 1.5 recipient-routed streaming:
-         `<|start|>assistant to=self<|message|>...<|eom|><|start|>assistant to=user<|message|>...<|eot|>`
-         (`to=self` -> reasoning_delta; `to=user` / `to=commentary` / tool channels -> content_delta)
-      2) Legacy tag-delimited reasoning blocks:
-         `<|thought|>...<|end_thought|>` and `<think>...</think>`
+A reply is a row of messages, each with a recipient, and the prompt ends right after `<|start|>assistant`:
+
+     to=self<|message|>...<|eom|>                        the reasoning
+    <|start|>assistant to=commentary<|message|>...<|eom|>  text for the user before a tool call
+    <|start|>assistant to=NAME<|message|><atem:function_calls>
+    <atem:invoke name="NAME">
+    <atem:parameter name="P">VALUE</atem:parameter>
+    </atem:invoke>
+    </atem:function_calls><|eom|>                       a call (one per message; the last one ends with <|eot|>)
+    <|start|>assistant to=user<|message|>...<|eot|>        the answer
+
+So `<|eom|>` ends a message, not the reply: only `<|eot|>` and `<|end_of_text|>` stop the engine.
 """
 from __future__ import annotations
 
-BOS_ID = 200000
-EOS_IDS = (200001, 200008)
-EOM_ID = 200007
-EOT_ID = 200008
-PAD_ID = 200018
-START_ID = 200022
-MESSAGE_ID = 200023
-MASK_ID = 201818
+import html
+import json
+import re
 
-SAMPLING_DEFAULT = {
-    "temperature": 1.0,
-    "top_p": 0.95,
-    "top_k": 64,
-    "min_p": 0.0,
-    "presence_penalty": 0.0,
-    "repetition_penalty": 1.0,
-}
+EOS_IDS = (200001, 200008)              # <|end_of_text|>, <|eot|>
+BOS_STR = "<|begin_of_text|>"
 
-EFFORT = {
-    "none": "low",
-    "off": "low",
-    "minimal": "low",
-    "disabled": "low",
-    "false": "low",
-    "low": "low",
-    "medium": "medium",
-    "high": "high",
-    "xhigh": "xhigh",
-    "max": "xhigh",
-    "maximum": "xhigh",
-}
+SAMPLING_DEFAULT = {"temperature": 1.0, "top_p": 0.95, "top_k": 64}
 
-_THINK_OPEN = ("<|thought|>", "<think>")
-_THINK_CLOSE = ("<|end_thought|>", "</think>")
+# The template knows low, medium, high and xhigh (its default). It has no way to turn the thinking off: "none" is low.
+EFFORT = {"none": "low", "off": "low", "minimal": "low", "disabled": "low", "false": "low",
+          "low": "low", "medium": "medium", "high": "high", "xhigh": "xhigh", "max": "xhigh", "maximum": "xhigh"}
 
-# Official Glimmer 1.5 channel control tokens
-_TOK_START = "<|start|>"
-_TOK_MSG = "<|message|>"
-_TOK_EOM = "<|eom|>"
-_TOK_EOT = "<|eot|>"
-_CHANNEL_STOP_TAGS = (_TOK_EOM, _TOK_EOT, _TOK_START)
-_HEADER_MAX_LEN = 96
+START, MESSAGE, EOM, EOT = "<|start|>", "<|message|>", "<|eom|>", "<|eot|>"
+_ENDS = (EOM, EOT, START)
+_VALUE_END = "</atem:parameter>"
+_TOOL_TAG = re.compile(r'<atem:invoke name="([^"]*)">|<atem:parameter name="([^"]*)">|(</atem:invoke>)')
+_CALL_END = "</atem:invoke></atem:function_calls><|"
+_HEADER_MAX = 256                       # a header longer than this is not a header: the text is shown
+
+_WRAP_UP = "\n\nI have thought about this long enough; time to give my answer." + EOM + START + "assistant"
 
 
 def is_glimmer_template(source: str) -> bool:
-    """True for Meta Muse-Glimmer-1.5 chat templates (official or community)."""
-    if not source or "[MODEL_SETTINGS]" in source:
-        return False
-    # Official Meta Glimmer 1.5 Jinja uses <|start|>, <|message|>, <|eom|>, to=self
-    if "<|start|>" in source and "<|message|>" in source and ("<|eom|>" in source or "to=self" in source):
-        return True
-    if ("reasoning_effort" in source or "reasoning_strength" in source) and (
-        "xhigh" in source or "<|thought|>" in source or "<|end_thought|>" in source
-    ):
-        return True
-    return False
+    """True for the Muse-Glimmer-1.5 chat template."""
+    return isinstance(source, str) and "<atem:function_calls>" in source and "to=self<|message|>" in source
 
 
 def effort_kwargs(value) -> dict:
-    """Map client reasoning_effort to Muse-Glimmer template kwargs.
-
-    Sets both `reasoning_effort` (Glimmer 1.5) and `reasoning_strength` (older templates),
-    matching Meta's muse-inference SelectedTemplateChat adapter.
-    """
+    """A client's reasoning effort -> the template's kwargs."""
     if value is None or value == "":
-        eff = "xhigh"
-    elif value is False:
-        eff = "low"
-    else:
-        key = str(value).strip().lower()
-        if key not in EFFORT:
-            raise ValueError(f"unknown reasoning effort {value!r}: use low, medium, high or xhigh")
-        eff = EFFORT[key]
-    return {"reasoning_effort": eff, "reasoning_strength": eff}
+        return {}
+    key = "none" if value is False else str(value).strip().lower()
+    if key not in EFFORT:
+        raise ValueError(f"unknown reasoning effort {value!r}: use low, medium, high or xhigh")
+    return {"reasoning_effort": EFFORT[key]}
 
 
 def template_kwargs(kwargs: dict) -> dict:
-    """Normalize chat_template_kwargs for Muse-Glimmer-1.5."""
     out = dict(kwargs or {})
     if out.pop("enable_thinking", None) is False:
         out["reasoning_effort"] = "low"
-        out["reasoning_strength"] = "low"
-        return out
-    eff = out.get("reasoning_effort")
-    if eff is None:
-        eff = out.get("reasoning_strength")
-    if eff is not None:
-        norm = EFFORT.get(str(eff).strip().lower(), "xhigh")
-        out["reasoning_effort"] = norm
-        out["reasoning_strength"] = norm
+    elif out.get("reasoning_effort"):
+        out["reasoning_effort"] = EFFORT.get(str(out["reasoning_effort"]).strip().lower(), "xhigh")
+    out.setdefault("bos_token", BOS_STR)
     return out
 
 
-def _partial_suffix_len(buf: str, tags: tuple[str, ...]) -> int:
-    keep = 0
-    for t in tags:
-        max_k = min(len(buf), len(t) - 1)
-        for k in range(max_k, 0, -1):
-            if buf.endswith(t[:k]):
-                if k > keep:
-                    keep = k
-                break
-    return keep
+def prepare_messages(messages: list[dict]) -> list[dict]:
+    """The template refuses a tool result without a tool name. Results stand in call order (frontend._order_chat_tool_results),
+    so each takes the name of the call at its place."""
+    out, names = [], []
+    for m in messages:
+        role = m.get("role") if isinstance(m, dict) else None
+        if role == "tool":
+            name = names.pop(0) if names else None
+            if not m.get("name"):
+                m = {**m, "name": name or "tool"}
+        else:
+            names = [(c.get("function") or {}).get("name") for c in m.get("tool_calls") or []] if role == "assistant" else []
+        out.append(m)
+    return out
 
 
-def _parse_recipient(header: str) -> str:
-    """Extract recipient from a Glimmer 1.5 header like 'assistant\\nto=self' or 'to=user'."""
-    idx = header.rfind("to=")
-    if idx == -1:
-        return "user"
-    rest = header[idx + 3:].strip()
-    # Recipient ends at whitespace or control token
-    end = 0
-    while end < len(rest) and not rest[end].isspace() and rest[end] != "<":
-        end += 1
-    return rest[:end].lower() or "user"
+def force_text(force):
+    """The opening of a call to one named tool. Any-of-several has no opening here: the recipient is the tool's name, so the
+    model decides."""
+    m = re.fullmatch(r"<tool_call>\n<function=([^>\n]+)>\n", force) if isinstance(force, str) else None
+    if not m:
+        return None
+    return f' to={m.group(1)}{MESSAGE}<atem:function_calls>\n<atem:invoke name="{html.escape(m.group(1))}">\n'
+
+
+def wrap_up(tools: bool) -> str:
+    """Closes the reasoning when its budget is spent; with tools the model still picks who the next message is for."""
+    return _WRAP_UP if tools else _WRAP_UP + " to=user" + MESSAGE
+
+
+def _held(buf: str, tags) -> int:
+    """How many characters at the end of `buf` may be the start of one of `tags`."""
+    for k in range(min(len(buf), max(map(len, tags)) - 1), 0, -1):
+        if any(t.startswith(buf[-k:]) for t in tags):
+            return k
+    return 0
+
+
+def _call_end(buf: str, final: bool) -> tuple[int, int, bool]:
+    """A value whose own end tag is missing or misspelt (`</parameter>`) still ends where the whole call does: the call's end
+    tags, then the message's end. -> (start, length of the misspelt tag, True) there; (start, 0, False) where that may still
+    turn out so; (len(buf), 0, False) when nothing looks like it."""
+    for m in re.finditer(r"</", buf):
+        i = m.start()
+        skip = len("</parameter>") if buf.startswith("</parameter>", i) else 0
+        rest = "".join(buf[i + skip:i + skip + 4 * len(_CALL_END)].split())
+        if rest.startswith(_CALL_END) or (final and rest == _CALL_END[:-2]):
+            return i, skip, True
+        if not final and (_CALL_END.startswith(rest) or "</parameter>".startswith(buf[i:])):
+            return i, 0, False
+    return len(buf), 0, False
 
 
 class GlimmerDialect:
-    """Streaming parser splitting Muse-Glimmer reasoning from visible assistant text.
+    """Streaming translator: ("reasoning", text) and ("content", text) pieces, a call as content in the form OutputParser reads,
+    `<tool_call>\\n<function=NAME>\\n<arguments>{...}</arguments>\\n</function>\\n</tool_call>`.
+    `convert(tool, parameter, text)` -> the JSON text of a complete value, None to leave the parameter out, or "stream" for a
+    string that can go out as it arrives."""
 
-    Handles both official Glimmer 1.5 recipient-routed channels
-    (`to=self<|message|>...<|eom|>`, `to=user<|message|>...<|eot|>`, `to=commentary<|message|>...`)
-    and legacy `<|thought|>...<|end_thought|>` / `<think>...</think>` blocks.
-    """
+    def __init__(self, convert=None):
+        self.convert = convert or (lambda tool, name, text: "stream")
+        self.state = "header"           # header | text | tool | value
+        self.to = "user"
+        self.buf = ""
+        self.framed = False             # a header was read
+        self.shown = False              # some text for the user is out: the next message starts a new paragraph
+        self.tool = ""                  # the call being written; "" between calls
+        self.called = False             # this message held a call
+        self.param, self.value, self.first, self.streams = "", "", True, True
 
-    def __init__(self) -> None:
-        self._buf = ""
-        # Mode: "auto" (detecting first token), "channel" (official Glimmer 1.5), "legacy" (thought tags)
-        self._mode = "auto"
-        # Legacy mode state
-        self._in_think = False
-        # Channel mode state: "header" (awaiting <|message|>) or "body" (streaming channel payload)
-        self._ch_state = "header"
-        self._ch_recipient = "user"
+    @property
+    def in_think(self) -> bool:
+        return self.state == "text" and self.to == "self"
 
-    def _detect_mode(self) -> bool:
-        """Return True if mode is decided, False if more characters are needed."""
-        s = self._buf.lstrip()
-        if not s:
-            return False
-        # Official Glimmer 1.5 generation prompt ends with `<|start|>assistant`,
-        # so model output typically begins with `to=self<|message|>`, `to=user<|message|>`,
-        # `\nto=self<|message|>`, or `<|start|>assistant...`.
-        if s.startswith("to=") or s.startswith(_TOK_START) or _TOK_MSG in s:
-            self._mode = "channel"
-            self._ch_state = "header"
+    def feed_channels(self, text: str = "", final: bool = False) -> list[tuple[str, str]]:
+        self.buf += text
+        out: list[tuple[str, str]] = []
+        while self.buf and getattr(self, "_" + self.state)(out, final):
+            pass
+        return [(k, s) for k, s in out if s]
+
+    def _begin(self, out, to: str) -> None:
+        self.to, self.called, self.framed = to, False, True
+        self.state = "text" if to in ("self", "user", "commentary") else "tool"
+        if self.state == "text" and to != "self" and self.shown:
+            out.append(("content", "\n\n"))
+
+    def _header(self, out, final) -> bool:
+        i = self.buf.find(MESSAGE)
+        if i >= 0:
+            m = re.search(r"to=(\S+)", self.buf[:i])
+            self.buf = self.buf[i + len(MESSAGE):]
+            self._begin(out, m.group(1) if m else "user")
             return True
-        if any(s.startswith(t) for t in _THINK_OPEN):
-            self._mode = "legacy"
+        head = self.buf
+        for t in _ENDS:
+            head = head.replace(t, "")
+        if len(head) > _HEADER_MAX:
+            self.buf = head
+            self._begin(out, "user")
             return True
-        # Could still be a prefix of "to=", "<|start|>", "<|thought|>", or "<think>"
-        prefixes = ("to=", _TOK_START, _TOK_MSG) + _THINK_OPEN
-        for p in prefixes:
-            if len(s) < len(p) and p.startswith(s):
-                return False
-        # Plain text -> legacy mode (will still catch mid-stream <|thought|> or <think>)
-        self._mode = "legacy"
-        return True
+        if final:                       # a header cut short holds nothing for the user; a reply that never had one is text
+            if not self.framed and START not in self.buf and not re.fullmatch(r"\s*(t|to|to=\S*\s*)?", head):
+                out.append(("content", head))
+            self.buf = ""
+        return False
 
-    def _feed_channel(self, out_r: list[str], out_c: list[str]) -> None:
-        while self._buf:
-            if self._ch_state == "header":
-                # Strip leading whitespace or repeated <|start|>/<|eom|>/<|eot|>
-                stripped = self._buf.lstrip()
-                if stripped.startswith(_TOK_EOM):
-                    self._buf = stripped[len(_TOK_EOM):]
-                    continue
-                if stripped.startswith(_TOK_EOT):
-                    self._buf = stripped[len(_TOK_EOT):]
-                    continue
-                if stripped.startswith(_TOK_START):
-                    self._buf = stripped[len(_TOK_START):]
-                    continue
+    def _end(self, final) -> tuple[str, bool]:
+        """Text up to the message's end mark -> (text, whether the message ended)."""
+        hits = [(self.buf.find(t), t) for t in _ENDS if t in self.buf]
+        if hits:
+            i, t = min(hits)
+            piece, self.buf = self.buf[:i], self.buf[i + (0 if t == START else len(t)):]
+            return piece, True
+        keep = 0 if final else _held(self.buf, _ENDS)
+        cut = len(self.buf) - keep
+        piece, self.buf = self.buf[:cut], self.buf[cut:]
+        return piece, False
 
-                msg_idx = self._buf.find(_TOK_MSG)
-                if msg_idx != -1:
-                    header = self._buf[:msg_idx]
-                    self._ch_recipient = _parse_recipient(header)
-                    self._buf = self._buf[msg_idx + len(_TOK_MSG):]
-                    self._ch_state = "body"
-                    continue
+    def _text(self, out, final) -> bool:
+        piece, ended = self._end(final)
+        out.append(("reasoning" if self.to == "self" else "content", piece))
+        self.shown = self.shown or (self.to != "self" and bool(piece))
+        if ended:
+            self.state = "header"
+        return ended
 
-                # Safety guard: if buffer grows beyond plausible header without <|message|>,
-                # fall back to emitting as visible content.
-                if len(self._buf) > _HEADER_MAX_LEN:
-                    out_c.append(self._buf)
-                    self._buf = ""
-                    self._ch_state = "body"
-                    self._ch_recipient = "user"
-                break
-            else:
-                # Streaming channel body until <|eom|>, <|eot|>, or <|start|>
-                best_idx = -1
-                best_tag = ""
-                for t in _CHANNEL_STOP_TAGS:
-                    idx = self._buf.find(t)
-                    if idx != -1 and (best_idx == -1 or idx < best_idx):
-                        best_idx = idx
-                        best_tag = t
-                if best_idx != -1:
-                    before = self._buf[:best_idx]
-                    if before:
-                        (out_r if self._ch_recipient == "self" else out_c).append(before)
-                    self._buf = self._buf[best_idx + len(best_tag):]
-                    self._ch_state = "header"
-                    continue
+    def _tool(self, out, final) -> bool:
+        """Between the tags of a call: only the tags count."""
+        m = _TOOL_TAG.search(self.buf)
+        ends = [i for i in map(self.buf.find, _ENDS) if i >= 0]
+        if m and (not ends or m.start() < min(ends)):
+            self.buf = self.buf[m.end():]
+            if m.group(1) is not None:
+                self._close(out)
+                self.tool, self.first, self.called = html.unescape(m.group(1)), True, True
+                out.append(("content", f"<tool_call>\n<function={self.tool}>\n<arguments>{{"))
+            elif m.group(3):
+                self._close(out)
+            elif self.tool:
+                self.param, self.value, self.state = html.unescape(m.group(2)), "", "value"
+                self.streams = self.convert(self.tool, self.param, None) == "stream"
+                if self.streams:
+                    self._key(out)
+                    out.append(("content", '"'))
+            return True
+        if ends or final:
+            piece, ended = self._end(final)
+            if ended:
+                self._close(out)        # the model left </atem:invoke> out
+                self.state = "header"
+            if not self.called and piece.strip():
+                out.append(("content", piece))      # a message to a tool with no call in it
+                self.shown = True
+            return ended
+        return False
 
-                keep = _partial_suffix_len(self._buf, _CHANNEL_STOP_TAGS)
-                emit = self._buf[:len(self._buf) - keep] if keep else self._buf
-                self._buf = self._buf[len(self._buf) - keep:] if keep else ""
-                if emit:
-                    (out_r if self._ch_recipient == "self" else out_c).append(emit)
-                break
+    def _key(self, out) -> None:
+        out.append(("content", ("" if self.first else ", ") + json.dumps(self.param, ensure_ascii=False) + ": "))
+        self.first = False
 
-    def _feed_legacy(self, out_r: list[str], out_c: list[str]) -> None:
-        while self._buf:
-            tags = _THINK_CLOSE if self._in_think else _THINK_OPEN
-            best_idx = -1
-            best_tag = ""
-            for t in tags:
-                idx = self._buf.find(t)
-                if idx != -1 and (best_idx == -1 or idx < best_idx):
-                    best_idx = idx
-                    best_tag = t
-            if best_idx != -1:
-                before = self._buf[:best_idx]
-                if before:
-                    (out_r if self._in_think else out_c).append(before)
-                self._buf = self._buf[best_idx + len(best_tag):]
-                self._in_think = not self._in_think
-                continue
+    def _close(self, out) -> None:
+        if self.tool:
+            out.append(("content", "}</arguments>\n</function>\n</tool_call>"))
+            self.tool = ""
 
-            keep = _partial_suffix_len(self._buf, tags)
-            emit = self._buf[:len(self._buf) - keep] if keep else self._buf
-            self._buf = self._buf[len(self._buf) - keep:] if keep else ""
-            if emit:
-                (out_r if self._in_think else out_c).append(emit)
-            break
-
-    def feed(self, piece: str) -> tuple[str, str]:
-        """Return (reasoning_delta, content_delta) for an incoming text piece."""
-        if not piece:
-            return "", ""
-        self._buf += piece
-        out_r: list[str] = []
-        out_c: list[str] = []
-
-        if self._mode == "auto":
-            if not self._detect_mode():
-                return "", ""
-
-        if self._mode == "channel":
-            self._feed_channel(out_r, out_c)
+    def _value(self, out, final) -> bool:
+        i, skip = self.buf.find(_VALUE_END), len(_VALUE_END)
+        if i >= 0:
+            cut = i
         else:
-            self._feed_legacy(out_r, out_c)
-
-        return "".join(out_r), "".join(out_c)
-
-    def flush(self) -> tuple[str, str]:
-        """Flush any buffered tail at end of generation."""
-        if not self._buf:
-            return "", ""
-        rem = self._buf
-        self._buf = ""
-        if self._mode == "channel":
-            if self._ch_state == "header":
-                # Drop incomplete trailing control header (e.g., partial `<|start|>assistant`)
-                return "", ""
-            return (rem, "") if self._ch_recipient == "self" else ("", rem)
-        return (rem, "") if self._in_think else ("", rem)
+            cut, skip, ended = _call_end(self.buf, final)
+            if ended:
+                i = cut
+            elif not final:
+                cut = min(cut, len(self.buf) - _held(self.buf, (_VALUE_END,)))
+        piece, self.buf = self.buf[:cut], self.buf[cut + (skip if i >= 0 else 0):]
+        if self.streams:                # \u003c: a tag quoted in a value must not end the call for the parser behind this
+            out.append(("content", json.dumps(piece, ensure_ascii=False)[1:-1].replace("<", "\\u003c")))
+        else:
+            self.value += piece
+        if i < 0:
+            return False
+        if self.streams:
+            out.append(("content", '"'))
+        else:
+            done = self.convert(self.tool, self.param, self.value)
+            if done is not None:
+                self._key(out)
+                out.append(("content", done.replace("<", "\\u003c")))
+        self.state = "tool"
+        return True

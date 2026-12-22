@@ -317,17 +317,20 @@ int main(int argc, char** argv) {
 
                         const auto t0 = std::chrono::steady_clock::now();
                         int processed = 0;
-                        int reused_hint = 0;
+                        int resumed = -1;
                         const int reused = engine.eval_prompt(
                             req.ids, cancel,
                             [&](int done, int total) {
+                                if (resumed < 0) {   // the first call names the reused prefix, before any work
+                                    resumed = done;
+                                    if (done > 0) say("RESUME " + std::to_string(done));
+                                    return;
+                                }
                                 const double ms = std::chrono::duration<double, std::milli>(
                                     std::chrono::steady_clock::now() - t0).count();
-                                if (reused_hint == 0 && done < total && ms < 0.5) reused_hint = done;
-                                say(format_pp(done, total, ms, std::max(0, done - reused_hint)));
+                                say(format_pp(done, total, ms, done - resumed));
                             },
                             &processed);
-                        if (reused > 0) say("RESUME " + std::to_string(reused));
                         const auto t1 = std::chrono::steady_clock::now();
                         const double prompt_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
 
@@ -350,7 +353,9 @@ int main(int argc, char** argv) {
                         int spec_steps      = 0;
                         std::string finish  = "length";
 
-                        int next_tok = engine.sample(req.sp, engine.history(), rng);
+                        std::vector<int> seen = req.ids;   // prompt and every token sampled so far (penalties)
+                        int next_tok = engine.sample(req.sp, seen, rng);
+                        seen.push_back(next_tok);
                         say("T " + std::to_string(next_tok));
                         ++generated;
                         if (!req.ignore_eos && is_eos(next_tok)) {
@@ -382,17 +387,16 @@ int main(int argc, char** argv) {
 
                                 int n_acc = 0;
                                 int bonus_tok = -1;
-                                std::vector<int> step_hist = engine.history();
                                 for (int r = 0; r < B; ++r) {
                                     if (cancel.load(std::memory_order_acquire)) {
                                         finish = "cancel";
                                         break;
                                     }
-                                    step_hist.push_back(block[r]);
                                     const int draft_next = (r + 1 < B) ? block[r + 1] : -1;
                                     bool acc = false;
                                     const int target_tok = engine.verify_sample_step(
-                                        r, draft_next, req.sp, step_hist, rng, acc);
+                                        r, draft_next, req.sp, seen, rng, acc);
+                                    seen.push_back(target_tok);
                                     if (r + 1 < B) ++drafts_offered;
 
                                     say("T " + std::to_string(target_tok));
@@ -423,7 +427,8 @@ int main(int argc, char** argv) {
                                 next_tok = bonus_tok;
                             } else {
                                 engine.forward_one(next_tok, true);
-                                next_tok = engine.sample(req.sp, engine.history(), rng);
+                                next_tok = engine.sample(req.sp, seen, rng);
+                                seen.push_back(next_tok);
                                 say("T " + std::to_string(next_tok));
                                 ++generated;
                                 if (!req.ignore_eos && is_eos(next_tok)) finish = "stop";

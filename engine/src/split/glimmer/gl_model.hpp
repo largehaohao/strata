@@ -18,6 +18,7 @@ struct GlMatrix {
     int      n_in      = 0;
     int      n_out     = 0;
     size_t   bytes     = 0;
+    bool     tiled     = false;   // rearranged on the card for the matrix kernels (gl_fast.cuh), no longer in GGUF order
 };
 
 struct GlLayerW {
@@ -96,18 +97,20 @@ public:
     const DfArch&  df_arch() const { return df_arch_; }
     bool           has_dflash() const { return df_arch_.enabled; }
     const GlCardW& card(int c) const { return cards_[c]; }
+    const std::vector<GlMatrix*>& matrices(int c) const { return matrices_[c]; }
     int            vocab_size() const { return arch_.vocab_size; }
     int            bos_id() const { return arch_.bos_id; }
     int            eos_id() const { return arch_.eos_id; }
     int            eot_id() const { return arch_.eot_id; }
 
-    // Dequantize token IDs from host-resident token_embd.weight into dst [B, N] F32
-    void lookup_embeddings(const int* token_ids, int B, float* dst) const;
+    // Dequantize token IDs from host-resident token_embd.weight into dst [B, N] F32; normalized: with the target's weightless input RMSNorm
+    void lookup_embeddings(const int* token_ids, int B, float* dst, bool normalized = true) const;
 
 private:
     GlArch  arch_;
     DfArch  df_arch_;
     GlCardW cards_[NCARD];
+    std::vector<GlMatrix*> matrices_[NCARD];
 
     // Host-resident token_embd.weight (raw GGUF bytes, ~755 MiB for Q4_K)
     std::vector<uint8_t> tok_embd_raw_;

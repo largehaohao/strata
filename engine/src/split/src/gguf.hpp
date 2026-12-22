@@ -49,7 +49,8 @@ class Gguf {
 public:
     // Finds sibling shards. The optional packed down format preserves the
     // file's Q2_0 bytes; other readers retain the original Q4_0 repacking.
-    explicit Gguf(const std::string& first_shard, bool packed_q2_down = false);
+    // keep_types: no load-time conversion at all, every tensor stays as the file has it (engines that read K-quants directly).
+    explicit Gguf(const std::string& first_shard, bool packed_q2_down = false, bool keep_types = false);
     ~Gguf();
     const Tensor& t(const std::string& name) const;          // throws when missing
     const Tensor* find(const std::string& name) const;

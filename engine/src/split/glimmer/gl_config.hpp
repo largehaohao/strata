@@ -72,7 +72,7 @@ constexpr int DF_TAP_CARD    = DF_TAP_DIM / NCARD;     // 16640 on 2 cards (65 *
 static_assert(DF_TAP_DIM % NCARD == 0 && (DF_TAP_CARD % 256) == 0, "DF_TAP_CARD must be a multiple of 256");
 
 // Runtime batch limits
-constexpr int PREFILL_MAX_B  = 128;
+constexpr int PREFILL_MAX_B  = 1024;
 constexpr int MAX_VERIFY_B   = DF_BLOCK_SIZE;     // 16
 
 // Canonical model constants
@@ -82,17 +82,10 @@ constexpr float ROPE_BASE_DEFAULT     = 500000.0f;
 constexpr float LOGIT_SCALE_DEFAULT   = 0.1961161345243454f;
 constexpr float LOGIT_SOFTCAP_DEFAULT = 20.0f;
 
-// Safe SWA ring capacities: window + chunk (includes +1 margin so earliest query in a chunk
-// never reads a slot overwritten by later rows in the same chunk, and supports live-cache rewind).
-inline int swa_ring_cap(int max_ctx, int sw_win) {
-    const int needed = sw_win + PREFILL_MAX_B;
-    return (max_ctx < needed) ? max_ctx : needed;
-}
-inline int df_ring_cap(int max_ctx, int df_sw_win) {
-    const int extra = (PREFILL_MAX_B > DF_BLOCK_SIZE) ? PREFILL_MAX_B : DF_BLOCK_SIZE;
-    const int needed = df_sw_win + extra;
-    return (max_ctx < needed) ? max_ctx : needed;
-}
+// Rows of every KV cache. All layers keep the whole context (no ring for the sliding-window layers), so a prompt that shares
+// any prefix with the last one continues from there. The draft block is written behind the last token; the attention reads
+// tiles of 16 keys.
+inline int kv_rows(int max_ctx) { return (max_ctx + DF_BLOCK_SIZE + 15) & ~15; }
 
 // Supported GGUF matrix weight types (dispatched by gl_kernels.cuh)
 inline bool is_supported_mat_type(uint32_t t) {
