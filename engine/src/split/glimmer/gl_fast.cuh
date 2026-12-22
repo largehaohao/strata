@@ -21,6 +21,62 @@ namespace fnx::gl::kernels {
 constexpr int       P2P_BLKS       = 96;
 constexpr long long P2P_WAIT_TICKS = 1000000000LL;   // 10 s of the 100 MHz wall clock
 
+// Waits until the peer has written the slice behind `flag`. All threads of a block call it. False after a timeout.
+__device__ __forceinline__ bool p2p_await(const uint64_t* flag, uint64_t tag, uint32_t* err) {
+    if (threadIdx.x == 0) {
+        const long long t0 = wall_clock64();
+        while (__hip_atomic_load(flag, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM) != tag) {
+            if (wall_clock64() - t0 > P2P_WAIT_TICKS) {
+                *reinterpret_cast<volatile uint32_t*>(err) = 1u;
+                break;
+            }
+        }
+    }
+    __syncthreads();
+    // The flag's release / acquire pair orders the slice before it; the fence drops what this wave's caches still hold of the
+    // slot, so plain 16-byte loads read what arrived (8-byte system-scope loads took as long as the transfer itself).
+    __atomic_thread_fence(__ATOMIC_ACQUIRE);
+    return !*reinterpret_cast<const volatile uint32_t*>(err);
+}
+// One block's part of the exchange: raise the peer's flag to `tag`, then wait for the own one.
+__device__ __forceinline__ bool p2p_handshake(const uint64_t* mine, uint64_t* theirs, uint64_t tag, uint32_t* err) {
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        __threadfence_system();
+        __hip_atomic_store(theirs, tag, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
+    }
+    return p2p_await(mine, tag, err);
+}
+// Unit e of a slice: 8 floats, sent as FP16 (HALF) or as they are.
+template <bool HALF>
+__device__ __forceinline__ void p2p_send(void* dst, int e, const float4& a, const float4& b) {
+    if constexpr (HALF) {
+        store4(static_cast<__half*>(dst), 2 * (size_t) e, a);
+        store4(static_cast<__half*>(dst), 2 * (size_t) e + 1, b);
+    } else {
+        static_cast<float4*>(dst)[2 * e]     = a;
+        static_cast<float4*>(dst)[2 * e + 1] = b;
+    }
+}
+template <bool HALF>
+__device__ __forceinline__ void p2p_recv(const void* src, int e, float4 (&r)[2]) {
+    if constexpr (HALF) {
+        const uint4 p = static_cast<const uint4*>(src)[e];
+        __half2 h[4];
+        __builtin_memcpy(h, &p, 16);
+        const float2 f[4] = {__half22float2(h[0]), __half22float2(h[1]), __half22float2(h[2]), __half22float2(h[3])};
+        r[0] = make_float4(f[0].x, f[0].y, f[1].x, f[1].y);
+        r[1] = make_float4(f[2].x, f[2].y, f[3].x, f[3].y);
+    } else {
+        r[0] = static_cast<const float4*>(src)[2 * e];
+        r[1] = static_cast<const float4*>(src)[2 * e + 1];
+    }
+}
+// Where unit i of a row lies when k_tiled_wmma has sent it.
+__device__ __forceinline__ int sent_unit(int row, int i) { return (i >> 1) * 32 + row * 2 + (i & 1); }
+__device__ __forceinline__ float4 add4(const float4& a, const float4& b) { return make_float4(a.x + b.x, a.y + b.y, a.z + b.z, a.w + b.w); }
+__device__ __forceinline__ float dot4(const float4& a) { return a.x * a.x + a.y * a.y + a.z * a.z + a.w * a.w; }
+
 // x += the other card's x. Both cards run this at the same time: each block stores its slice into the peer's receive buffer,
 // raises the peer's flag to `tag`, waits for its own flag and adds what arrived. Two slots alternate with the tag, so a card
 // that is one call ahead never overwrites a slice the other has not read yet. HALF: the slices travel as FP16.
@@ -42,54 +98,175 @@ __global__ void __launch_bounds__(256) k_p2p_allreduce(float* __restrict__ x, in
     uint64_t* mine   = my_flag + slot * P2P_BLKS + blockIdx.x;
     float4* x4 = reinterpret_cast<float4*>(x);
 
-    for (int e = e0 + threadIdx.x; e < e1; e += blockDim.x) {
-        const float4 a = x4[2 * e], b = x4[2 * e + 1];
-        if constexpr (HALF) {
-            const __half2 h[4] = {__floats2half2_rn(a.x, a.y), __floats2half2_rn(a.z, a.w),
-                                  __floats2half2_rn(b.x, b.y), __floats2half2_rn(b.z, b.w)};
-            uint4 p;
-            __builtin_memcpy(&p, h, 16);
-            reinterpret_cast<uint4*>(dst)[e] = p;
-        } else {
-            reinterpret_cast<float4*>(dst)[2 * e]     = a;
-            reinterpret_cast<float4*>(dst)[2 * e + 1] = b;
-        }
-    }
-    __syncthreads();
-    if (threadIdx.x == 0) {
-        __threadfence_system();
-        __hip_atomic_store(theirs, tag, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
-        const long long t0 = wall_clock64();
-        while (__hip_atomic_load(mine, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM) != tag) {
-            if (wall_clock64() - t0 > P2P_WAIT_TICKS) {
-                *reinterpret_cast<volatile uint32_t*>(err) = 1u;
-                break;
-            }
-        }
-    }
-    __syncthreads();
-    // The flag's release / acquire pair orders the slice before it; the fence drops what this wave's caches still hold of the
-    // slot, so plain 16-byte loads read what arrived (8-byte system-scope loads took as long as the transfer itself).
-    __atomic_thread_fence(__ATOMIC_ACQUIRE);
-    if (*reinterpret_cast<const volatile uint32_t*>(err)) return;
-
+    for (int e = e0 + threadIdx.x; e < e1; e += blockDim.x) p2p_send<HALF>(dst, e, x4[2 * e], x4[2 * e + 1]);
+    if (!p2p_handshake(mine, theirs, tag, err)) return;
     for (int e = e0 + threadIdx.x; e < e1; e += blockDim.x) {
         float4 r[2];
-        if constexpr (HALF) {
-            const uint4 p = reinterpret_cast<const uint4*>(src)[e];
-            __half2 h[4];
-            __builtin_memcpy(h, &p, 16);
-            const float2 f[4] = {__half22float2(h[0]), __half22float2(h[1]), __half22float2(h[2]), __half22float2(h[3])};
-            r[0] = make_float4(f[0].x, f[0].y, f[1].x, f[1].y);
-            r[1] = make_float4(f[2].x, f[2].y, f[3].x, f[3].y);
-        } else {
-            r[0] = reinterpret_cast<const float4*>(src)[2 * e];
-            r[1] = reinterpret_cast<const float4*>(src)[2 * e + 1];
-        }
+        p2p_recv<HALF>(src, e, r);
+        x4[2 * e]     = add4(x4[2 * e], r[0]);
+        x4[2 * e + 1] = add4(x4[2 * e + 1], r[1]);
+    }
+}
+
+// The AllReduce of a small batch together with what follows it (k_residual_post_rmsnorm): a block owns one row, so the sum
+// stays in registers. SENT: k_tiled_wmma has written the branch to the peer already, in tiles, as FP16; the row's flag follows
+// here, once that kernel is done. Grid: rows (<= P2P_BLKS), Block: 256
+template <bool HALF, bool SENT, typename Out>
+__global__ void __launch_bounds__(256) k_p2p_reduce_norm(const float* __restrict__ branch, float* __restrict__ res,
+                                                         const float* __restrict__ post_w, const float* __restrict__ next_w,
+                                                         Out* __restrict__ out_norm, float post_eps, float next_eps,
+                                                         void* __restrict__ my_buf, void* __restrict__ peer_buf,
+                                                         uint64_t* __restrict__ my_flag, uint64_t* __restrict__ peer_flag,
+                                                         size_t slot_bytes, uint64_t tag, uint32_t* __restrict__ err) {
+    if (*reinterpret_cast<const volatile uint32_t*>(err)) return;
+    constexpr int UNITS = N / 8, PER = (UNITS + 255) / 256;      // units of 8 floats in a row, at most PER of them per thread
+    const int tid = threadIdx.x, lane = tid & 31, wave = tid >> 5, row = blockIdx.x, slot = (int) (tag & 1u);
+    const int own = tid < UNITS - (PER - 1) * 256 ? PER : PER - 1;
+    const float4* br = reinterpret_cast<const float4*>(branch) + (size_t) row * (N / 4);
+    float4*       rr = reinterpret_cast<float4*>(res) + (size_t) row * (N / 4);
+    const float4* pw = reinterpret_cast<const float4*>(post_w);
+    const float4* nw = reinterpret_cast<const float4*>(next_w);
+    char*       dst = static_cast<char*>(peer_buf) + slot * slot_bytes;
+    const char* src = static_cast<const char*>(my_buf) + slot * slot_bytes;
+
+    float4 v[PER][2];
 #pragma unroll
-        for (int i = 0; i < 2; ++i) {
-            const float4 a = x4[2 * e + i];
-            x4[2 * e + i] = make_float4(a.x + r[i].x, a.y + r[i].y, a.z + r[i].z, a.w + r[i].w);
+    for (int u = 0; u < PER; ++u) {
+        if (u >= own) break;
+        const int i = tid + u * 256;
+        v[u][0] = br[2 * i];
+        v[u][1] = br[2 * i + 1];
+        if constexpr (!SENT) p2p_send<HALF>(dst, row * UNITS + i, v[u][0], v[u][1]);
+    }
+    if (!p2p_handshake(my_flag + slot * P2P_BLKS + row, peer_flag + slot * P2P_BLKS + row, tag, err)) return;
+
+    __shared__ float s_sum[2][8];
+    const auto inv_rms = [&](int k, float sq, float eps) {
+        sq = warp_sum(sq);
+        if (lane == 0) s_sum[k][wave] = sq;
+        __syncthreads();
+        float tot = 0.0f;
+#pragma unroll
+        for (int w = 0; w < 8; ++w) tot += s_sum[k][w];
+        return rsqrtf(tot / (float) N + eps);
+    };
+    float sq = 0.0f;
+#pragma unroll
+    for (int u = 0; u < PER; ++u) {
+        if (u >= own) break;
+        float4 r[2];
+        const int i = tid + u * 256;
+        p2p_recv<HALF>(src, SENT ? sent_unit(row, i) : row * UNITS + i, r);
+        v[u][0] = add4(v[u][0], r[0]);
+        v[u][1] = add4(v[u][1], r[1]);
+        sq += dot4(v[u][0]) + dot4(v[u][1]);
+    }
+    const float binv = inv_rms(0, sq, post_eps);
+    sq = 0.0f;
+#pragma unroll
+    for (int u = 0; u < PER; ++u) {
+        if (u >= own) break;
+#pragma unroll
+        for (int j = 0; j < 2; ++j) {
+            const int i = 2 * (tid + u * 256) + j;
+            const float4 r = rr[i], b = v[u][j], p = pw[i];
+            v[u][j] = make_float4(r.x + b.x * binv * p.x, r.y + b.y * binv * p.y, r.z + b.z * binv * p.z, r.w + b.w * binv * p.w);
+            rr[i] = v[u][j];
+            sq += dot4(v[u][j]);
+        }
+    }
+    const float rinv = inv_rms(1, sq, next_eps);
+#pragma unroll
+    for (int u = 0; u < PER; ++u) {
+        if (u >= own) break;
+#pragma unroll
+        for (int j = 0; j < 2; ++j) {
+            const int i = 2 * (tid + u * 256) + j;
+            const float4 r = v[u][j], n = nw[i];
+            store4(out_norm + (size_t) row * N, i, make_float4(r.x * rinv * n.x, r.y * rinv * n.y, r.z * rinv * n.z, r.w * rinv * n.w));
+        }
+    }
+}
+
+// The drafter's AllReduce with what follows it: the convolution over a row and the one before it (k_dflash_conv, side 1), the
+// residual, and the next stage's norm, which leaves its result as FP32 for the next convolution and as FP16 for its projection.
+// A block owns one row and reads the peer's part of two. SENT: as in k_p2p_reduce_norm. Grid: rows (<= P2P_BLKS), Block: 256
+template <bool SENT>
+__global__ void __launch_bounds__(256) k_p2p_reduce_conv_norm(const float* __restrict__ branch, const float* __restrict__ delta,
+                                                              const float* __restrict__ base, float* __restrict__ res,
+                                                              const float* __restrict__ next_w, float* __restrict__ out,
+                                                              __half* __restrict__ out_f16, float eps,
+                                                              void* __restrict__ my_buf, void* __restrict__ peer_buf,
+                                                              uint64_t* __restrict__ my_flag, uint64_t* __restrict__ peer_flag,
+                                                              size_t slot_bytes, uint64_t tag, uint32_t* __restrict__ err) {
+    static_assert(DF_N == N);
+    if (*reinterpret_cast<const volatile uint32_t*>(err)) return;
+    constexpr int UNITS = N / 8, PER = (UNITS + 255) / 256;      // as in k_p2p_reduce_norm
+    const int tid = threadIdx.x, lane = tid & 31, wave = tid >> 5, row = blockIdx.x, slot = (int) (tag & 1u);
+    const int own = tid < UNITS - (PER - 1) * 256 ? PER : PER - 1;
+    const float4* br = reinterpret_cast<const float4*>(branch) + (size_t) row * (N / 4);
+    float4*       rr = reinterpret_cast<float4*>(res) + (size_t) row * (N / 4);
+    const float*  dl = delta + (size_t) row * DF_CONV_PROJ + DF_CONV_PROJ / 2;
+    const float4* b0 = reinterpret_cast<const float4*>(base) + 2 * (N / 4);
+    const float4* b1 = b0 + N / 4;
+    const float4* nw = reinterpret_cast<const float4*>(next_w);
+    char*       dst = static_cast<char*>(peer_buf) + slot * slot_bytes;
+    const char* src = static_cast<const char*>(my_buf) + slot * slot_bytes;
+
+    float4 v[PER][2];
+#pragma unroll
+    for (int u = 0; u < PER; ++u) {
+        if (u >= own) break;
+        const int i = tid + u * 256;
+        v[u][0] = br[2 * i];
+        v[u][1] = br[2 * i + 1];
+        if constexpr (!SENT) p2p_send<true>(dst, row * UNITS + i, v[u][0], v[u][1]);
+    }
+    const uint64_t* flag = my_flag + slot * P2P_BLKS;
+    if (!p2p_handshake(flag + row, peer_flag + slot * P2P_BLKS + row, tag, err)) return;
+    if (row > 0 && !p2p_await(flag + row - 1, tag, err)) return;
+
+    float sq = 0.0f;
+#pragma unroll
+    for (int u = 0; u < PER; ++u) {
+        if (u >= own) break;
+        const int i = tid + u * 256;
+        float4 r[2], q[2] = {{0, 0, 0, 0}, {0, 0, 0, 0}};
+        p2p_recv<true>(src, SENT ? sent_unit(row, i) : row * UNITS + i, r);
+        if (row > 0) p2p_recv<true>(src, SENT ? sent_unit(row - 1, i) : (row - 1) * UNITS + i, q);
+        const float d0 = dl[i >> 1], d1 = dl[(i >> 1) + DF_CONV_PROJ / 4];      // one value per 16 dims
+#pragma unroll
+        for (int j = 0; j < 2; ++j) {
+            const int e = 2 * i + j;
+            const float4 a = add4(v[u][j], r[j]), k0 = b0[e], k1 = b1[e], x = rr[e];
+            float4 y = make_float4((k0.x + d0) * a.x, (k0.y + d0) * a.y, (k0.z + d0) * a.z, (k0.w + d0) * a.w);
+            if (row > 0) {
+                const float4 p = add4(br[e - N / 4], q[j]);
+                y = add4(y, make_float4((k1.x + d1) * p.x, (k1.y + d1) * p.y, (k1.z + d1) * p.z, (k1.w + d1) * p.w));
+            }
+            v[u][j] = add4(x, y);
+            rr[e] = v[u][j];
+            sq += dot4(v[u][j]);
+        }
+    }
+    __shared__ float s_sum[8];
+    sq = warp_sum(sq);
+    if (lane == 0) s_sum[wave] = sq;
+    __syncthreads();
+    float tot = 0.0f;
+#pragma unroll
+    for (int w = 0; w < 8; ++w) tot += s_sum[w];
+    const float inv = rsqrtf(tot / (float) N + eps);
+#pragma unroll
+    for (int u = 0; u < PER; ++u) {
+        if (u >= own) break;
+#pragma unroll
+        for (int j = 0; j < 2; ++j) {
+            const int e = 2 * (tid + u * 256) + j;
+            const float4 r = v[u][j], n = nw[e];
+            const float4 y = make_float4(r.x * inv * n.x, r.y * inv * n.y, r.z * inv * n.z, r.w * inv * n.w);
+            reinterpret_cast<float4*>(out)[(size_t) row * (N / 4) + e] = y;
+            store4(out_f16 + (size_t) row * N, e, y);
         }
     }
 }
@@ -212,68 +389,143 @@ __device__ __forceinline__ h16 q4k_fragment(uint32_t w0, uint32_t w1, __half2 s,
 #endif
 
 // out = W x for up to 16 * TT token rows on tiled weights: Q4_K weights become FP16 in registers and go straight into the
-// matrix unit, once per 16 tokens, so a pass costs the same for 1 row and for 16. A block owns one tile; its 8 waves share
-// the columns and add up in LDS.
-// Grid: set.tiles[last], Block: 256
-template <bool Q4K, int TT>
-__global__ void __launch_bounds__(256) k_tiled_wmma(TiledSet set, const __half* __restrict__ x, int n_in, int T) {
+// matrix unit, once per 16 * TT tokens, so a pass costs the same for 1 row and for 16. A block owns NT neighbouring tiles of one
+// matrix, which share the loaded x; its 8 waves take equal parts of the columns (in scale groups, as n_in / 256 rarely divides
+// by 8) and add up in LDS.
+// SEND (one matrix, TT = NT = 1): each tile of 16 columns x 16 tokens also goes to the peer as FP16, [tile][token][column], 512
+// bytes in one piece, for k_p2p_reduce_norm.
+// Grid: set.tiles[last] / NT, Block: 256. Every matrix has a multiple of NT tiles.
+template <bool Q4K, int TT, int NT, bool SEND = false>
+__global__ void __launch_bounds__(256) k_tiled_wmma(TiledSet set, const __half* __restrict__ x, int n_in, int T, uint4* __restrict__ peer) {
 #if defined(GL_WMMA_DEVICE)
+    constexpr int CELL = Q4K ? Q4K_TILE : 512;                     // uint4 per tile and 256 columns
     int mat = 0;
-    while ((int) blockIdx.x >= set.tiles[mat]) ++mat;
-    const int tile = blockIdx.x - (mat ? set.tiles[mat - 1] : 0);
+    while ((int) blockIdx.x * NT >= set.tiles[mat]) ++mat;
+    const int tile0 = blockIdx.x * NT - (mat ? set.tiles[mat - 1] : 0);
     const int wave = threadIdx.x >> 5, lane = threadIdx.x & 31, lo = lane & 15;
-    const int n_sb = n_in >> 8;
-    const int sb0  = wave * n_sb / 8, sb1 = (wave + 1) * n_sb / 8;
-    const uint4*  wt = set.w[mat] + (size_t) tile * n_sb * (Q4K ? Q4K_TILE : 512) + (Q4K ? lo : 2 * lo);
+    const int n_sb = n_in >> 8, u0 = wave * n_sb, u1 = u0 + n_sb;  // of n_sb * 8 scale groups
+    const uint4*  wt[NT];
     const __half* xr[TT];
-    f8 acc[TT];
+    f8 acc[NT][TT];
+#pragma unroll
+    for (int j = 0; j < NT; ++j) wt[j] = set.w[mat] + (size_t) (tile0 + j) * n_sb * CELL + (Q4K ? lo : 2 * lo);
 #pragma unroll
     for (int t = 0; t < TT; ++t) {
-        xr[t]  = x + (size_t) min(16 * t + lo, T - 1) * n_in;
-        acc[t] = f8{0, 0, 0, 0, 0, 0, 0, 0};
-    }
-    for (int sb = sb0; sb < sb1; ++sb) {
-        const uint4* ws = wt + (size_t) sb * (Q4K ? Q4K_TILE : 512);
-        uint4 head;
-        if constexpr (Q4K) head = ws[0];
+        xr[t] = x + (size_t) min(16 * t + lo, T - 1) * n_in;
 #pragma unroll
-        for (int g = 0; g < 8; ++g) {
-            h16 w0, w1;
+        for (int j = 0; j < NT; ++j) acc[j][t] = f8{0, 0, 0, 0, 0, 0, 0, 0};
+    }
+    uint4 head[NT];
+    for (int u = u0; u < u1; ++u) {
+        const int sb = u >> 3, g = u & 7;
+        if (Q4K && (g == 0 || u == u0)) {
+#pragma unroll
+            for (int j = 0; j < NT; ++j) head[j] = wt[j][(size_t) sb * CELL];
+        }
+        h16 w0[NT], w1[NT];
+#pragma unroll
+        for (int j = 0; j < NT; ++j) {
+            const uint4* ws = wt[j] + (size_t) sb * CELL;
             if constexpr (Q4K) {
                 float s, c;
-                q4k_scale(head, g, Q4K_GAIN, s, c);
+                q4k_scale(head[j], g, Q4K_GAIN, s, c);
                 const __half2 s2 = __floats2half2_rn(s, s), c2 = __floats2half2_rn(c, c);
                 const uint4 raw = ws[16 + g * 16];
-                w0 = q4k_fragment(raw.x, raw.y, s2, c2);
-                w1 = q4k_fragment(raw.z, raw.w, s2, c2);
+                w0[j] = q4k_fragment(raw.x, raw.y, s2, c2);
+                w1[j] = q4k_fragment(raw.z, raw.w, s2, c2);
             } else {
-                w0 = load_h16(ws + g * 64);
-                w1 = load_h16(ws + g * 64 + 32);
+                w0[j] = load_h16(ws + g * 64);
+                w1[j] = load_h16(ws + g * 64 + 32);
             }
+        }
 #pragma unroll
-            for (int t = 0; t < TT; ++t) {
-                acc[t] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(load_h16(xr[t] + sb * 256 + g * 32), w0, acc[t]);
-                acc[t] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(load_h16(xr[t] + sb * 256 + g * 32 + 16), w1, acc[t]);
+        for (int t = 0; t < TT; ++t) {
+            const h16 x0 = load_h16(xr[t] + u * 32), x1 = load_h16(xr[t] + u * 32 + 16);
+#pragma unroll
+            for (int j = 0; j < NT; ++j) {
+                acc[j][t] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(x0, w0[j], acc[j][t]);
+                acc[j][t] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(x1, w1[j], acc[j][t]);
             }
         }
     }
 
     __shared__ __align__(16) float s_acc[8][32][8 * TT];
+    __shared__ __align__(16) __half s_send[SEND ? 256 : 8];
+    const int l = threadIdx.x >> 3, e = threadIdx.x & 7;           // one (lane, element) cell per thread, summed over the waves
 #pragma unroll
-    for (int t = 0; t < TT; ++t)
+    for (int j = 0; j < NT; ++j) {                                 // tile by tile, so that the LDS does not limit the blocks per WGP
+        if (j > 0) __syncthreads();
 #pragma unroll
-        for (int i = 0; i < 8; ++i) s_acc[wave][lane][8 * t + i] = acc[t][i];
-    __syncthreads();
+        for (int t = 0; t < TT; ++t)
 #pragma unroll
-    for (int t = 0; t < TT; ++t) {                                 // one (lane, element) cell per thread, summed over the waves
-        const int l = threadIdx.x >> 3, e = threadIdx.x & 7;
-        const int token = 16 * t + 2 * e + (l >> 4), row = tile * 16 + (l & 15);
-        if (token >= T) return;
-        float v = 0.0f;
+            for (int i = 0; i < 8; ++i) s_acc[wave][lane][8 * t + i] = acc[j][t][i];
+        __syncthreads();
 #pragma unroll
-        for (int k = 0; k < 8; ++k) v += s_acc[k][l][8 * t + e];
-        set.out[mat][(size_t) token * set.n_out[mat] + row] = Q4K ? v * (1.0f / Q4K_GAIN) : v;
+        for (int t = 0; t < TT; ++t) {
+            const int token = 16 * t + 2 * e + (l >> 4), row = (tile0 + j) * 16 + (l & 15);
+            if (token >= T) continue;
+            float v = 0.0f;
+#pragma unroll
+            for (int k = 0; k < 8; ++k) v += s_acc[k][l][8 * t + e];
+            const float y = Q4K ? v * (1.0f / Q4K_GAIN) : v;
+            set.out[mat][(size_t) token * set.n_out[mat] + row] = y;
+            if constexpr (SEND) s_send[token * 16 + (l & 15)] = __float2half(y);
+        }
     }
+    if constexpr (SEND) {
+        static_assert(TT == 1 && NT == 1);
+        __syncthreads();
+        if (wave == 0) {
+            if (lane >> 1 < T) peer[(size_t) tile0 * 32 + lane] = *reinterpret_cast<const uint4*>(s_send + lane * 8);
+            __threadfence_system();        // the block ends after its write has left the card, so the flag cannot overtake it
+        }
+    }
+#else
+    __builtin_trap();
+#endif
+}
+
+// out = silu(Wg x) * (Wu x) as FP16 for up to 16 token rows on tiled Q4_K weights: k_tiled_wmma for a tile of each matrix, which
+// share the loaded x. Grid: n_out / 16, Block: 256
+__global__ void __launch_bounds__(256) k_tiled_swiglu(const uint4* __restrict__ wg, const uint4* __restrict__ wu, const __half* __restrict__ x,
+                                                      __half* __restrict__ out, int n_out, int n_in, int T) {
+#if defined(GL_WMMA_DEVICE)
+    const int wave = threadIdx.x >> 5, lane = threadIdx.x & 31, lo = lane & 15;
+    const int n_sb = n_in >> 8, u0 = wave * n_sb, u1 = u0 + n_sb;
+    const size_t at = (size_t) blockIdx.x * n_sb * Q4K_TILE + lo;
+    const uint4* wt[2] = {wg + at, wu + at};
+    const __half* xr = x + (size_t) min(lo, T - 1) * n_in;
+    f8 acc[2] = {{0, 0, 0, 0, 0, 0, 0, 0}, {0, 0, 0, 0, 0, 0, 0, 0}};
+    uint4 head[2];
+    for (int u = u0; u < u1; ++u) {
+        const int sb = u >> 3, g = u & 7;
+        if (g == 0 || u == u0) {
+            head[0] = wt[0][(size_t) sb * Q4K_TILE];
+            head[1] = wt[1][(size_t) sb * Q4K_TILE];
+        }
+        const h16 x0 = load_h16(xr + u * 32), x1 = load_h16(xr + u * 32 + 16);
+#pragma unroll
+        for (int m = 0; m < 2; ++m) {
+            float s, c;
+            q4k_scale(head[m], g, Q4K_GAIN, s, c);
+            const __half2 s2 = __floats2half2_rn(s, s), c2 = __floats2half2_rn(c, c);
+            const uint4 raw = wt[m][(size_t) sb * Q4K_TILE + 16 + g * 16];
+            acc[m] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(x0, q4k_fragment(raw.x, raw.y, s2, c2), acc[m]);
+            acc[m] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(x1, q4k_fragment(raw.z, raw.w, s2, c2), acc[m]);
+        }
+    }
+    __shared__ __align__(16) float s_acc[8][32][16];
+#pragma unroll
+    for (int i = 0; i < 8; ++i) { s_acc[wave][lane][i] = acc[0][i]; s_acc[wave][lane][8 + i] = acc[1][i]; }
+    __syncthreads();
+    const int l = threadIdx.x >> 3, e = threadIdx.x & 7, token = 2 * e + (l >> 4), row = blockIdx.x * 16 + (l & 15);
+    if (token >= T) return;
+    float g = 0.0f, u = 0.0f;
+#pragma unroll
+    for (int k = 0; k < 8; ++k) { g += s_acc[k][l][e]; u += s_acc[k][l][8 + e]; }
+    g *= 1.0f / Q4K_GAIN;
+    u *= 1.0f / Q4K_GAIN;
+    out[(size_t) token * n_out + row] = __float2half(g / (1.0f + expf(-g)) * u);
 #else
     __builtin_trap();
 #endif
@@ -282,28 +534,34 @@ __global__ void __launch_bounds__(256) k_tiled_wmma(TiledSet set, const __half* 
 // WMMA attention. One wave32 owns 16 query rows of one head over one split of the keys and keeps everything in registers.
 // Per tile of 16 keys: S = K Q^T in 8 matrix ops (lane l holds query row l&15 and 8 of the 16 keys, its twin lane l^16 the
 // other 8), the online softmax per row, then O = V^T P in 8 matrix ops. cache_v is stored key-transposed (kv_v_index).
-// Grid: (n_head, ceil(T / 16), n_splits), Block: 32
-__global__ void __launch_bounds__(32) k_attention_wmma(const float* __restrict__ q,
+// NW > 1: a block's waves are the splits; they add up in LDS and leave the finished rows, times sigmoid(gate) if there is a
+// gate, in out_f16.
+// Grid: (n_head, ceil(T / 16), NW > 1 ? 1 : n_splits), Block: 32 * NW
+template <int NW>
+__global__ void __launch_bounds__(32 * NW) k_attention_wmma(const float* __restrict__ q,
                                                        const __half* __restrict__ cache_k,
                                                        const __half* __restrict__ cache_v,
                                                        float* __restrict__ out, float* __restrict__ split_buf,
                                                        int pos0, int T, int kv_len, int n_head, int n_kv,
-                                                       int sw_win, bool causal, float scale, int n_splits) {
+                                                       int sw_win, bool causal, float scale, int n_splits,
+                                                       const float* __restrict__ gate, __half* __restrict__ out_f16, RowMap map) {
 #if defined(GL_WMMA_DEVICE)
     const int h    = blockIdx.x;
     const int t0   = blockIdx.y * 16;
-    const int lane = threadIdx.x, lo = lane & 15, hi = lane >> 4;
+    const int lane = threadIdx.x & 31, lo = lane & 15, hi = lane >> 4;
+    const int split = NW > 1 ? threadIdx.x >> 5 : blockIdx.z;
     const int kv_h = h / (n_head / n_kv);
     const int last = min(T, t0 + 16) - 1;
     const bool live = t0 + lo <= last;
 
     const int row   = live ? t0 + lo : last;
-    const int k_end = causal ? pos0 + row + 1 : kv_len;                      // this row's keys: [k_beg, k_end)
-    const int k_beg = sw_win > 0 ? max(0, pos0 + row + 1 - sw_win) : 0;
+    const int own   = pos0 + row;                                            // this row's keys: [k_beg, k_end) and its own
+    const int k_end = causal ? pos0 + map[row] : kv_len;
+    const int k_beg = sw_win > 0 ? max(0, pos0 + map[row] + 1 - sw_win) : 0;
     const int tile0 = (sw_win > 0 ? max(0, pos0 + t0 + 1 - sw_win) : 0) >> 4;
     const int tile1 = ((causal ? pos0 + last + 1 : kv_len) + 15) >> 4;
     const int chunk = (tile1 - tile0 + n_splits - 1) / n_splits;
-    const int ta    = tile0 + (int) blockIdx.z * chunk;
+    const int ta    = tile0 + split * chunk;
     const int tb    = min(tile1, ta + chunk);
 
     h16 qf[8];
@@ -335,7 +593,7 @@ __global__ void __launch_bounds__(32) k_attention_wmma(const float* __restrict__
         for (int i = 0; i < 8; ++i) {
             s[i] *= scale;
             const int key = s0 + 2 * i + hi;
-            if (edge && (key < k_beg || key >= k_end)) s[i] = -INFINITY;
+            if (edge && (key < k_beg || key >= k_end) && key != own) s[i] = -INFINITY;
             mx = fmaxf(mx, s[i]);
         }
         mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, 16));
@@ -371,6 +629,44 @@ __global__ void __launch_bounds__(32) k_attention_wmma(const float* __restrict__
         for (int j = 0; j < 8; ++j) {
             o[j] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(load_h16(vt + j * 256), pf, o[j]);
         }
+    }
+    if constexpr (NW > 1) {
+        __shared__ float s_ml[NW][16][2];
+        if (hi == 0) { s_ml[split][lo][0] = m; s_ml[split][lo][1] = l; }
+        __syncthreads();
+        float top = -1e30f, sum = 0.0f;
+#pragma unroll
+        for (int w = 0; w < NW; ++w) top = fmaxf(top, s_ml[w][lo][0]);
+#pragma unroll
+        for (int w = 0; w < NW; ++w) sum += s_ml[w][lo][1] * expf(s_ml[w][lo][0] - top);
+        const float part = sum > 0.0f ? expf(m - top) / sum : 0.0f;
+        // 16 rows x 128 dims in rounds of 128 / ROUNDS dims, so the waves' parts fit in LDS. A thread sums whole pairs of dims.
+        constexpr int ROUNDS = NW / 4, TILES = 8 / ROUNDS, PAIRS = TILES * 128;
+        __shared__ __align__(16) float s_o[NW][32][TILES * 8];
+#pragma unroll
+        for (int r = 0; r < ROUNDS; ++r) {
+            if (r > 0) __syncthreads();
+#pragma unroll
+            for (int j = 0; j < TILES; ++j)
+#pragma unroll
+                for (int i = 0; i < 8; ++i) s_o[split][lane][j * 8 + i] = o[r * TILES + j][i] * part;
+            __syncthreads();
+            for (int p = threadIdx.x; p < PAIRS; p += 32 * NW) {
+                const int qrow = p & 15, cell = p >> 4, t = t0 + qrow;
+                if (t >= T) continue;
+                float a = 0.0f, b = 0.0f;
+#pragma unroll
+                for (int w = 0; w < NW; ++w) { a += s_o[w][qrow][cell]; b += s_o[w][qrow + 16][cell]; }
+                const size_t at = ((size_t) t * n_head + h) * 128 + (r * TILES + (cell >> 3)) * 16 + 2 * (cell & 7);
+                if (gate) {
+                    const float2 g = *reinterpret_cast<const float2*>(gate + at);
+                    a /= 1.0f + expf(-g.x);
+                    b /= 1.0f + expf(-g.y);
+                }
+                *reinterpret_cast<__half2*>(out_f16 + at) = __floats2half2_rn(a, b);
+            }
+        }
+        return;
     }
     if (!live) return;
     float* dst;

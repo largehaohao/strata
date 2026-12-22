@@ -72,6 +72,10 @@ bool strata_pf_hcdown_exact_bf16(const uint16_t* X, int64_t ldx, const uint16_t*
                                  int64_t K, void* stream = nullptr);
 bool strata_pf_gemm_f16_ld(const uint16_t* X, int64_t ldx, const uint16_t* W, int64_t ldw, float* Y, int64_t T,
                            int64_t N, int64_t K, int64_t ldy, float beta, void* stream = nullptr);
+/// The 128 x 96 tile of the same product (what STRATA_PF_GEMM96=1 selects above), for callers that want it by name:
+/// beta 0, N >= 1024, K a multiple of 64, each operand below 4 GB. False (nothing launched) otherwise / off gfx11.
+bool strata_pf_gemm96_f16_ld(const uint16_t* X, int64_t ldx, const uint16_t* W, int64_t ldw, float* Y, int64_t T,
+                             int64_t N, int64_t K, int64_t ldy, void* stream = nullptr);
 /// HC up projection followed by the ordered mean of four gated residual
 /// streams. X is T x K, W is N x K (FP16); R/norm/rms are FP32. Y/Yh are
 /// T x (N/4), FP32/FP16. N=10240, K=320, T>=64 on gfx11 only.

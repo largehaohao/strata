@@ -21,6 +21,8 @@
 
 namespace fnx::gl {
 
+namespace kernels { struct RowMap; }
+
 struct SampleParams {
     float temperature       = 1.0f;
     float top_p             = 0.95f;
@@ -72,21 +74,23 @@ public:
     // DFlash-2 speculative decoding API:
     bool has_dflash() const { return model_.has_dflash(); }
 
-    // Run 5-layer TP2 DFlash-2 on [anchor_tok, mask*15] -> returns 16 tokens [anchor, d1..d15].
-    std::vector<int32_t> draft_propose(int32_t anchor_tok);
+    // Run 5-layer TP2 DFlash-2 on [anchor_tok, mask*15]. The result is valid until the next call.
+    const DraftBlock& draft_propose(int32_t anchor_tok);
 
-    // Run 52-layer TP2 target forward on B tokens (1 <= B <= MAX_VERIFY_B) starting at pos_,
-    // capturing taps for all B tokens without advancing pos_ yet.
-    void verify_batch(const int32_t* token_ids, int B, bool need_full_logits);
+    // True when a verify pass may hold alternatives to its drafts (matrix attention and FP16 KV only).
+    bool can_verify_alternatives() const;
 
-    // Sample/verify step for row in [0, B): checks if draft_tok is accepted; returns target token.
-    int verify_sample_step(int row, int draft_tok, const SampleParams& sp,
-                           const std::vector<int>& history,
-                           std::mt19937_64& rng, bool& accepted_draft) const;
+    // Run 52-layer TP2 target forward on the plan's rows starting at pos_,
+    // capturing taps for all rows without advancing pos_ yet.
+    void verify(const VerifyPlan& plan, bool need_full_logits);
+    void verify_batch(const int32_t* token_ids, int B, bool need_full_logits);   // B main rows
 
-    // Commit the first n_keep tokens of the last verify_batch (1 <= n_keep <= B):
-    // advances pos_ and df_pos_ by n_keep and ingests accepted taps into DFlash-2 KV cache.
-    void commit_verify(const int32_t* committed_toks, int n_keep);
+    // The target's token behind row `row` of the last verify pass.
+    int verify_sample(int row, const SampleParams& sp, const std::vector<int>& history, std::mt19937_64& rng) const;
+
+    // Commit the accepted path of the last verify pass, which ends at row `last`: that row and the main rows before it.
+    // Advances pos_ and df_pos_ and ingests the taps into the DFlash-2 KV cache. Returns the number of tokens committed.
+    int commit_verify(int last);
 
     int pos() const { return pos_; }
     int df_pos() const { return df_pos_; }
@@ -130,7 +134,7 @@ private:
     uint16_t* ar_out_f16_         = nullptr;
     float*    ar_in_f32_[NCARD]   = {};  // host-pinned [AR_F32_THRESHOLD] per card
     float*    ar_out_f32_         = nullptr;
-    float*    host_emb_           = nullptr;  // host-pinned [PREFILL_MAX_B * N]
+    float*    host_emb_           = nullptr;  // host-pinned [PREFILL_CHUNK * N]
     float*    host_logits_        = nullptr;  // host-pinned [VOCAB]
     float*    host_verify_logits_ = nullptr;  // host-pinned [MAX_VERIFY_B * VOCAB]
     int32_t   verify_argmax_id_[MAX_VERIFY_B]{};
@@ -140,7 +144,7 @@ private:
     HostCand  host_argmax_[NCARD][MAX_VERIFY_B]{};
     HostCand  host_df_topk_[NCARD][DF_DRAFT_K * DF_SEL_TOPK]{};
     HostCand  host_df_merged_[DF_DRAFT_K * DF_SEL_TOPK]{};
-    int32_t   host_df_out_ids_[DF_BLOCK_SIZE]{};
+    DraftBlock host_df_block_{};
 
     // Spin barrier of the two workers inside a job. abort() releases both.
     struct Barrier {
@@ -176,6 +180,9 @@ private:
     bool    job_full_copy_  = false;
     bool    job_taps_       = false;
     int     job_tap_off_    = 0;
+    int     job_move_from_  = -1;   // row whose KV and taps replace those of the last committed row
+    VerifyPlan plan_;               // the last verify pass
+    bool    job_branched_   = false;   // the pass holds alternatives: rows stand where plan_.at says
     int32_t job_anchor_     = 0;
 
     void cleanup() noexcept;
@@ -183,15 +190,23 @@ private:
     void dispatch_job(JobKind kind);
     void recover();
     void allreduce(int c, float* d_buf, int n_elems);
+    void allreduce_on(int c, cudaStream_t stream, float* d_buf, int n_elems);
     void host_allreduce(int c, float* d_buf, int n_elems);
     void finish_job(int c);
     struct Proj { const GlMatrix* m; float* out; };
     void project(int c, const float* x, int rows, bool same_x, std::initializer_list<Proj> ps);
-    void project_f16(int c, const __half* x, int ldx, int rows, std::initializer_list<Proj> ps);
+    void* peer_slot(int c, const GlMatrix& m) const;
+    bool attend_block(int c, const __half* ck, const __half* cv, int pos0, int T, int kv_len, int n_head, int n_kv, int sw_win,
+                      bool causal, const float* gate, const kernels::RowMap& map);
+    template <typename Layer> bool can_fuse_ffn(const Layer& l) const;
+    template <typename Layer> void fused_ffn(int c, const Layer& l, int n, int n_ff, int rows, float* out, void* peer = nullptr);
+    void project_f16(int c, const __half* x, int ldx, int rows, std::initializer_list<Proj> ps, void* peer = nullptr);
+    const __half* unpacked(int c, const GlMatrix& m);
+    void forget_unpacked(int c);
     void tile_weights(int c);
     void dense_project(int c, const GlMatrix& m, const __half* x, int ldx, float* out, int rows);
     void attend(int c, const __half* ck, const __half* cv, int pos0, int T, int kv_len,
-                int n_head, int n_kv, int sw_win, bool causal);
+                int n_head, int n_kv, int sw_win, bool causal, const kernels::RowMap& map);
     void run_target_forward(int c);
     void run_draft_ingest_taps(int c);
     void run_draft_propose(int c);

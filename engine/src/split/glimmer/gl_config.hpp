@@ -72,7 +72,8 @@ constexpr int DF_TAP_CARD    = DF_TAP_DIM / NCARD;     // 16640 on 2 cards (65 *
 static_assert(DF_TAP_DIM % NCARD == 0 && (DF_TAP_CARD % 256) == 0, "DF_TAP_CARD must be a multiple of 256");
 
 // Runtime batch limits
-constexpr int PREFILL_MAX_B  = 1024;
+constexpr int PREFILL_MAX_B  = 1024;              // rows per kernel launch
+constexpr int PREFILL_CHUNK  = 2 * PREFILL_MAX_B; // rows per job: two halves, one computes while the other is on the bus
 constexpr int MAX_VERIFY_B   = DF_BLOCK_SIZE;     // 16
 
 // Canonical model constants
@@ -86,6 +87,92 @@ constexpr float LOGIT_SOFTCAP_DEFAULT = 20.0f;
 // any prefix with the last one continues from there. The draft block is written behind the last token; the attention reads
 // tiles of 16 keys.
 inline int kv_rows(int max_ctx) { return (max_ctx + DF_BLOCK_SIZE + 15) & ~15; }
+
+// What the drafter proposes: the anchor and 15 drafts, the selector's confidence in each (its share among the 16 candidates of
+// that position), and the runners-up with theirs.
+constexpr int DF_ALTS = 3;
+struct DraftBlock {
+    int32_t id[DF_BLOCK_SIZE];
+    float   conf[DF_BLOCK_SIZE];
+    int32_t alt_id[DF_BLOCK_SIZE][DF_ALTS];     // -1: none
+    float   alt_conf[DF_BLOCK_SIZE][DF_ALTS];
+};
+
+// Rows of one verify pass. Rows 0 .. n_main - 1 are the anchor and the first drafts, in order. Every further row is an
+// alternative to one draft: it stands at that draft's position and sees the main rows before it and itself.
+struct VerifyPlan {
+    int     rows   = 0;
+    int     n_main = 0;
+    int32_t token[MAX_VERIFY_B]{};
+    int8_t  at[MAX_VERIFY_B]{};      // position relative to the anchor; at[r] == r on main rows
+
+    // The row that continues `row` with `tok`, or -1.
+    int child(int row, int32_t tok) const {
+        for (int r = row + 1; r < rows; ++r) if (continues(row, r) && token[r] == tok) return r;
+        return -1;
+    }
+    // True when the pass holds any token behind `row`.
+    bool has_child(int row) const {
+        for (int r = row + 1; r < rows; ++r) if (continues(row, r)) return true;
+        return false;
+    }
+
+private:
+    bool continues(int row, int r) const { return row < n_main && at[r] == row + 1; }
+};
+
+// Picks the rows with the most expected tokens per millisecond. A row costs little next to the pass itself, but it does cost.
+// Measured on 2 x RX 7900 XTX: a pass with its draft takes as long as about 135 rows before its first row counts; 100 gave the
+// same or more tokens per second. Over 2200 steps a draft held about as often as confidence ^ 1.5, at most 97 %, and after a miss
+// a runner-up was right 0.8 times as often as its share of the remaining confidence says.
+constexpr float VERIFY_FIXED_ROWS = 100.0f;
+inline VerifyPlan plan_verify(const DraftBlock& d, int max_rows, bool alternatives) {
+    max_rows = std::max(1, std::min(max_rows, MAX_VERIFY_B));
+    float reach[DF_BLOCK_SIZE];      // probability that main row r is on the accepted path
+    reach[0] = 1.0f;
+    struct Alt { float gain; int row, k; };
+    std::vector<Alt> alts;
+    for (int r = 1; r < DF_BLOCK_SIZE; ++r) {
+        const float c = std::min(1.0f, std::max(0.0f, d.conf[r])), held = std::min(0.97f, std::pow(c, 1.5f));
+        reach[r] = reach[r - 1] * held;
+        for (int k = 0; alternatives && k < DF_ALTS; ++k) {
+            if (d.alt_id[r][k] < 0) continue;
+            const float share = std::min(1.0f, d.alt_conf[r][k] / std::max(1e-6f, 1.0f - c));
+            alts.push_back({reach[r - 1] * (1.0f - held) * 0.8f * share, r, k});
+        }
+    }
+    std::stable_sort(alts.begin(), alts.end(), [](const Alt& a, const Alt& b) { return a.gain > b.gain; });
+
+    float best = 0.0f, main_tokens = 0.0f;
+    int best_main = 1, best_rows = 1;
+    for (int m = 1; m <= max_rows; ++m) {
+        main_tokens += reach[m - 1];
+        float tokens = main_tokens;
+        int rows = m;
+        const auto consider = [&] {
+            const float rate = tokens / (VERIFY_FIXED_ROWS + (float) rows);
+            if (rate > best) { best = rate; best_main = m; best_rows = rows; }
+        };
+        consider();
+        for (const Alt& a : alts) {
+            if (rows == max_rows) break;
+            if (a.row > m) continue;
+            tokens += a.gain;
+            ++rows;
+            consider();
+        }
+    }
+    VerifyPlan p;
+    p.n_main = p.rows = best_main;
+    for (int r = 0; r < best_main; ++r) { p.token[r] = d.id[r]; p.at[r] = (int8_t) r; }
+    for (const Alt& a : alts) {
+        if (p.rows == best_rows) break;
+        if (a.row > best_main) continue;
+        p.token[p.rows] = d.alt_id[a.row][a.k];
+        p.at[p.rows++]  = (int8_t) a.row;
+    }
+    return p;
+}
 
 // Supported GGUF matrix weight types (dispatched by gl_kernels.cuh)
 inline bool is_supported_mat_type(uint32_t t) {

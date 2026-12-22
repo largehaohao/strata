@@ -1586,8 +1586,21 @@ bool strata_pf_q8_gemm_f16(const uint16_t* X, const int8_t* W_q, const uint16_t*
     return hipGetLastError() == hipSuccess;
 }
 
+bool strata_pf_gemm96_f16_ld(const uint16_t* X, int64_t ldx, const uint16_t* W, int64_t ldw, float* Y, int64_t T,
+                             int64_t N, int64_t K, int64_t ldy, void* stream) {
+    if (!X || !W || !Y || T < 64 || N < 1024 || K < 64 || K % 64 != 0 || ldx < K || ldw < K || ldx % 8 != 0 || ldw % 8 != 0 ||
+        ldy < N || (uint64_t) T * ldx * 2 > UINT32_MAX || (uint64_t) N * ldw * 2 > UINT32_MAX || !strata_wmma_gfx11_device()) return false;
+    const unsigned grid = (unsigned) ((T + pfg::BM - 1) / pfg::BM * ((N + 95) / 96));
+    pfg::kernel_bk64_n96<false><<<grid, 128, 0, static_cast<hipStream_t>(stream)>>>((const _Float16*) X, (const _Float16*) W, Y,
+        (int) T, (int) N, (int) K, (int) ldy, 0, (int) ldx, (int) ldw);
+    return hipGetLastError() == hipSuccess;
+}
+
 #else
 // Non-GFX11 compilation fallback (forwards to RDNA4 gfx12 Wave32 WMMA when built with HIP)
+bool strata_pf_gemm96_f16_ld(const uint16_t*, int64_t, const uint16_t*, int64_t, float*, int64_t, int64_t, int64_t, int64_t, void*) {
+    return false;
+}
 bool strata_pf_hcup_q8_f16(const uint16_t*, const int8_t*, const uint16_t*, const float*, const float*, const float*,
                            float*, uint16_t*, int64_t, int64_t, int64_t, void*) {
     return false;

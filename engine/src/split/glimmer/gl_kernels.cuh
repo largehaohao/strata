@@ -28,6 +28,13 @@ struct DraftCand {
     int32_t id;
 };
 
+// Positions of a verify pass (VerifyPlan::at), passed to the kernels by value. identity: row r stands at r.
+struct RowMap {
+    bool   identity = true;
+    int8_t at[MAX_VERIFY_B]{};
+    __host__ __device__ int operator[](int row) const { return identity ? row : at[row]; }
+};
+
 constexpr int GQA_MAX_SPLITS   = 64;
 constexpr int GQA_TARGET_WAVES = 768;   // waves per attention call that fill the card
 constexpr int GQA_SPLIT_FLOATS = GQA_TARGET_WAVES * 16 * 130;
@@ -308,17 +315,6 @@ __global__ void k_quantize_q8_1_strided(const float* __restrict__ x, block_q8_1*
     if (lane == 0) out.ds = make_half2(__float2half(d), __float2half(sum));
 }
 
-// Pack strided float slice [rows, cols] from src (stride `src_stride`, offset `col_offset`) to contiguous dst
-__global__ void k_pack_slice_f32(const float* __restrict__ src, float* __restrict__ dst,
-                                 int rows, int cols, int src_stride, int col_offset) {
-    const int idx = blockIdx.x * blockDim.x + threadIdx.x;
-    const int total = rows * cols;
-    if (idx >= total) return;
-    const int r = idx / cols;
-    const int c = idx - r * cols;
-    dst[idx] = src[(size_t) r * src_stride + col_offset + c];
-}
-
 template <fnx::GgmlType type>
 __device__ __forceinline__ float gl_vdot(const void* v, const block_q8_1* y, int kbx, int iqs) {
     if constexpr (type == fnx::T_Q4_0)         return fnx::vec_dot_q4_0_q8_1(v, y, kbx, iqs);
@@ -543,7 +539,7 @@ __global__ void k_qk_norm_rope_kv(float* __restrict__ q,
                                   int pos0,
                                   int n_head, int n_kv, int head_dim,
                                   float eps, float rope_base,
-                                  bool use_rope, bool interleaved_rope) {
+                                  bool use_rope, bool interleaved_rope, RowMap map) {
     const int h      = blockIdx.x;
     const int row    = blockIdx.y;
     const int tid    = threadIdx.x; // 0 .. head_dim/2 - 1 (64 threads for HD=128)
@@ -580,7 +576,7 @@ __global__ void k_qk_norm_rope_kv(float* __restrict__ q,
 
     if (use_rope) {
         const float freq  = powf(rope_base, -2.0f * (float) tid / (float) head_dim);
-        const float theta = (float) (pos0 + row) * freq;
+        const float theta = (float) (pos0 + map[row]) * freq;
         const float cs    = cosf(theta);
         const float sn    = sinf(theta);
         const float r0    = x0 * cs - x1 * sn;
@@ -853,10 +849,11 @@ inline int choose_gqa_splits(int kv_len, int T, int n_head, int rows_per_wave) {
 // DFlash-2 Kernels: Dynamic Conv, Single-Pass Local Top-16, Selector Chain-15
 // ---------------------------------------------------------------------------
 
+template <typename Out>
 __global__ void k_dflash_conv(const float* __restrict__ x,
                               const float* __restrict__ delta,
                               const float* __restrict__ base,
-                              float* __restrict__ y,
+                              Out* __restrict__ y,
                               int rows, int H, int side) {
     const int c = blockIdx.x * blockDim.x + threadIdx.x;
     const int b = blockIdx.y;
@@ -866,11 +863,14 @@ __global__ void k_dflash_conv(const float* __restrict__ x,
     const float* bk = base + side * 2 * H + c;
     const float a = (bk[0] + d[0]) * x[i];
     const float p = (b == 0) ? 0.0f : ((bk[H] + d[416]) * x[i - H]);
-    y[i] = a + p;
+    if constexpr (std::is_same_v<Out, __half>) y[i] = __float2half(a + p);
+    else                                        y[i] = a + p;
 }
 
-// Single-pass exact per-card local Top-16 over [vocab_card] logits for each draft row.
-// Every thread scans vocab_card ONCE, maintaining an exact sorted top-16 in registers
+// Exact per-card local Top-16 over [vocab_card] logits for each draft row, best first, equal scores by id.
+// The smallest of the maxima of 16 disjoint parts of the row bounds the 16th best from below. Few logits reach it: a second
+// pass collects those, and each one's rank among them is its place in the result. When too many reach it (equal logits), every
+// thread scans vocab_card ONCE, maintaining an exact sorted top-16 in registers
 // (99.98% of elements rejected by a single `v <= tv[15]` compare), then merges across
 // the block in shared memory without touching HBM again (16x less HBM traffic).
 // Grid: (rows), Block: (256)
@@ -883,6 +883,56 @@ k_topk16_local(const float* __restrict__ logits,
     const int lane = tid & 31;
     const int warp = tid >> 5;
     const float* lr = logits + (size_t) row * vocab_card;
+
+    constexpr int CAP = 512;
+    __shared__ float     s_part[16];
+    __shared__ int32_t   s_n;
+    __shared__ DraftCand s_cand[CAP];
+    if (vocab_card >= 256) {
+        const float4* l4 = reinterpret_cast<const float4*>(lr);
+        const int     n4 = vocab_card / 4;
+        float top = -1e30f;
+        for (int i = tid; i < n4; i += 256) {
+            const float4 v = l4[i];
+            top = fmaxf(top, fmaxf(fmaxf(v.x, v.y), fmaxf(v.z, v.w)));
+        }
+#pragma unroll
+        for (int off = 8; off > 0; off >>= 1) top = fmaxf(top, __shfl_xor_sync(0xffffffffu, top, off));
+        if ((tid & 15) == 0) s_part[tid >> 4] = top;
+        if (tid == 0) s_n = 0;
+        __syncthreads();
+        float bound = s_part[0];
+#pragma unroll
+        for (int j = 1; j < 16; ++j) bound = fminf(bound, s_part[j]);
+        const auto collect = [&](float v, int id) {
+            if (!(v >= bound)) return;
+            const int at = atomicAdd(&s_n, 1);
+            if (at < CAP) s_cand[at] = DraftCand{v, id};
+        };
+        for (int i = tid; i < n4; i += 256) {
+            const float4 v = l4[i];
+            if (fmaxf(fmaxf(v.x, v.y), fmaxf(v.z, v.w)) < bound) continue;
+            collect(v.x, 4 * i);
+            collect(v.y, 4 * i + 1);
+            collect(v.z, 4 * i + 2);
+            collect(v.w, 4 * i + 3);
+        }
+        if (4 * n4 + tid < vocab_card) collect(lr[4 * n4 + tid], 4 * n4 + tid);
+        __syncthreads();
+        const int n = s_n;
+        if (n >= 16 && n <= CAP) {
+            for (int i = tid; i < n; i += 256) {
+                const DraftCand me = s_cand[i];
+                int rank = 0;
+                for (int j = 0; j < n && rank < 16; ++j) {
+                    const DraftCand o = s_cand[j];
+                    rank += o.score > me.score || (o.score == me.score && o.id < me.id);
+                }
+                if (rank < 16) out_cands[row * 16 + rank] = DraftCand{me.score, vocab_offset + me.id};
+            }
+            return;
+        }
+    }
 
     float   tv[16];
     int32_t ti[16];
@@ -963,7 +1013,7 @@ __global__ void k_dflash_selector_chain15(const uint16_t* __restrict__ pred_cb,
                                           const uint16_t* __restrict__ succ_cb,
                                           const DraftCand* __restrict__ cand,
                                           const float* __restrict__ gate,
-                                          int32_t* __restrict__ out_ids,
+                                          DraftBlock* __restrict__ out,
                                           int32_t anchor_id,
                                           int rank, int vocab) {
     const int warp = threadIdx.x >> 5; // 0..15 (one warp per top-16 candidate)
@@ -972,7 +1022,7 @@ __global__ void k_dflash_selector_chain15(const uint16_t* __restrict__ pred_cb,
     __shared__ int32_t s_next_id;
 
     int32_t pred_id = (anchor_id >= 0 && anchor_id < vocab) ? anchor_id : 0;
-    if (warp == 0 && lane == 0) out_ids[0] = pred_id;
+    if (warp == 0 && lane == 0) { out->id[0] = pred_id; out->conf[0] = 1.0f; }
 
     for (int r = 0; r < 15; ++r) {
         const DraftCand succ = cand[r * 16 + warp];
@@ -998,12 +1048,35 @@ __global__ void k_dflash_selector_chain15(const uint16_t* __restrict__ pred_cb,
                     best_id = c.id;
                 }
             }
+            float sum = 0.0f;
+            for (int j = 0; j < 16; ++j) sum += expf(s_scores[j] - best_s);
             s_next_id = best_id;
-            out_ids[r + 1] = best_id;
+            out->id[r + 1]   = best_id;
+            out->conf[r + 1] = 1.0f / sum;
+            uint32_t taken = 0;
+            for (int j = 0; j < 16; ++j) if (cand[r * 16 + j].id == best_id) taken |= 1u << j;
+            for (int k = 0; k < DF_ALTS; ++k) {
+                int   at = -1;
+                float s  = -1e29f;      // above the score of an invalid candidate
+                for (int j = 0; j < 16; ++j) if (!(taken >> j & 1u) && s_scores[j] > s) { s = s_scores[j]; at = j; }
+                if (at >= 0) taken |= 1u << at;
+                out->alt_id[r + 1][k]   = at >= 0 ? cand[r * 16 + at].id : -1;
+                out->alt_conf[r + 1][k] = at >= 0 ? expf(s - best_s) / sum : 0.0f;
+            }
         }
         __syncthreads();
         pred_id = s_next_id;
     }
+}
+
+// Moves a verified row's keys and values to the slot of the draft it replaces, in every layer. k0 / v0: layer 0's caches; the
+// next layer's lie `stride` values further. Grid: layers x n_kv, Block: 128
+__global__ void k_move_kv_row(__half* __restrict__ k0, __half* __restrict__ v0, size_t stride, int n_kv, int from, int to) {
+    const int l = blockIdx.x / n_kv, kv_h = blockIdx.x % n_kv, d = threadIdx.x;
+    __half* k = k0 + l * stride;
+    __half* v = v0 + l * stride;
+    k[((size_t) to * n_kv + kv_h) * 128 + d] = k[((size_t) from * n_kv + kv_h) * 128 + d];
+    v[kv_v_index(to, n_kv, kv_h, d)] = v[kv_v_index(from, n_kv, kv_h, d)];
 }
 
 // Fast per-card local argmax over [vocab_card] logits for each row in [0, B)
@@ -1018,12 +1091,18 @@ __global__ void k_argmax_local(const float* __restrict__ logits,
 
     float best_v = -1e30f;
     int32_t best_i = 0;
-    for (int i = tid; i < vocab_card; i += blockDim.x) {
-        const float v = lr[i];
-        if (v > best_v) {
-            best_v = v;
-            best_i = i;
+    const int n4 = vocab_card / 4;
+    for (int i = tid; i < n4; i += 256) {
+        const float4 v = reinterpret_cast<const float4*>(lr)[i];
+        const float top = fmaxf(fmaxf(v.x, v.y), fmaxf(v.z, v.w));
+        if (top > best_v) {
+            best_v = top;
+            best_i = 4 * i + (v.x == top ? 0 : v.y == top ? 1 : v.z == top ? 2 : 3);
         }
+    }
+    if (4 * n4 + tid < vocab_card && lr[4 * n4 + tid] > best_v) {
+        best_v = lr[4 * n4 + tid];
+        best_i = 4 * n4 + tid;
     }
 #pragma unroll
     for (int off = 16; off > 0; off >>= 1) {

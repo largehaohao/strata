@@ -100,7 +100,7 @@ int main(int argc, char** argv) {
                 }
                 if (i + r == n - 1) std::copy(eng.verify_logits(r), eng.verify_logits(r) + VOCAB, last.begin());
             }
-            eng.commit_verify(ids.data() + i, B);
+            eng.commit_verify(B - 1);
         }
         if (rows) {
             std::nth_element(kls.begin(), kls.begin() + rows / 2, kls.end());
@@ -135,6 +135,41 @@ int main(int argc, char** argv) {
         against_last("rewind", eng.last_logits());
         check("reuse", reused == n - 1);
     }
+    if (n > 16 && eng.can_verify_alternatives()) {
+        // Three main rows, then alternatives to the second and third. Each alternative, and the row after a committed one, must
+        // give what the same tokens give as a plain prompt, wherever the pass starts within a tile of 16 keys.
+        for (int cut = 8; cut < 24 && cut + 1 < n; cut += 3) {
+            const std::vector<int> head(ids.begin(), ids.end() - cut);
+            const int32_t* t = ids.data() + n - cut;
+            VerifyPlan p;
+            p.rows = 5; p.n_main = 3;
+            const int32_t tok[5] = {t[0], t[1], t[2], t[5], t[6]};
+            const int8_t  at[5]  = {0, 1, 2, 1, 2};
+            std::copy(tok, tok + 5, p.token);
+            std::copy(at, at + 5, p.at);
+            const auto plain = [&](const std::vector<int>& tail) {
+                std::vector<int> all = head;
+                all.insert(all.end(), tail.begin(), tail.end());
+                eng.reset();
+                eng.eval_prompt(all, cancel, nullptr);
+                return std::vector<float>(eng.last_logits(), eng.last_logits() + VOCAB);
+            };
+            const std::vector<int> paths[5] = {{t[0]}, {t[0], t[1]}, {t[0], t[1], t[2]}, {t[0], t[5]}, {t[0], t[1], t[6]}};
+            std::vector<std::vector<float>> want;
+            for (const auto& path : paths) want.push_back(plain(path));
+            const std::vector<float> behind = plain({t[0], t[1], t[6], t[7]});
+            double worst = 0.0;
+            eng.reset();
+            eng.eval_prompt(head, cancel, nullptr);
+            eng.verify(p, true);
+            for (int r = 0; r < 5; ++r) worst = std::max(worst, (double) compare(want[(size_t) r].data(), eng.verify_logits(r)).kl);
+            check("commit", eng.commit_verify(4) == 3 && eng.pos() == n - cut + 3 && eng.history().back() == t[6]);
+            eng.verify_batch(t + 7, 1, true);
+            const double after = compare(behind.data(), eng.verify_logits(0)).kl;
+            std::printf("branch   start %% 16 = %2d  worst row kl=%.6f  behind the alternative kl=%.6f (against prompts)\n", (n - cut) % 16, worst, after);
+            check("branch", worst < 0.02 && after < 0.02);
+        }
+    }
     {
         auto median_ms = [&](auto&& f) {
             std::vector<double> t;
@@ -165,7 +200,7 @@ int main(int argc, char** argv) {
         if (eng.has_dflash()) {
             std::printf("times    draft       %.2f ms\n", median_ms([&] { eng.draft_propose(block[0]); }));
             eng.verify_batch(block.data(), 4, false);
-            std::printf("times    commit 4    %.2f ms\n", median_ms([&] { eng.commit_verify(nullptr, 4); }));
+            std::printf("times    commit 4    %.2f ms\n", median_ms([&] { eng.commit_verify(3); }));
         }
     }
     std::printf("%d checks failed\n", failed);

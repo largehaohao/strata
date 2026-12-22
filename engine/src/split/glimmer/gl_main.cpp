@@ -379,51 +379,42 @@ int main(int argc, char** argv) {
                             const int remain_gen = req.max_new - generated;
 
                             if (engine.has_dflash() && remain_ctx >= 2 && remain_gen >= 2) {
-                                std::vector<int32_t> block = engine.draft_propose(next_tok);
-                                const int max_b = std::min((int) block.size(), active_n_draft + 1);
-                                const int B = std::min(max_b, std::min(remain_ctx, remain_gen + 1));
-                                engine.verify_batch(block.data(), B, !pure_greedy);
+                                const auto& block = engine.draft_propose(next_tok);
+                                const int max_rows = std::min({fnx::gl::MAX_VERIFY_B, active_n_draft + 1, remain_ctx, remain_gen + 1});
+                                const fnx::gl::VerifyPlan plan = fnx::gl::plan_verify(block, max_rows, engine.can_verify_alternatives());
+                                engine.verify(plan, !pure_greedy);
                                 ++spec_steps;
 
-                                int n_acc = 0;
+                                // Walk the plan along the target's own tokens. `row` is the last accepted one.
+                                int row = 0;
                                 int bonus_tok = -1;
-                                for (int r = 0; r < B; ++r) {
+                                for (;;) {
                                     if (cancel.load(std::memory_order_acquire)) {
                                         finish = "cancel";
                                         break;
                                     }
-                                    const int draft_next = (r + 1 < B) ? block[r + 1] : -1;
-                                    bool acc = false;
-                                    const int target_tok = engine.verify_sample_step(
-                                        r, draft_next, req.sp, seen, rng, acc);
+                                    const int target_tok = engine.verify_sample(row, req.sp, seen, rng);
                                     seen.push_back(target_tok);
-                                    if (r + 1 < B) ++drafts_offered;
+                                    if (plan.has_child(row)) ++drafts_offered;
 
                                     say("T " + std::to_string(target_tok));
                                     ++generated;
                                     bonus_tok = target_tok;
 
+                                    const int next = plan.child(row, target_tok);
+                                    if (next >= 0) {
+                                        row = next;
+                                        ++drafts_accepted;
+                                    }
                                     if (!req.ignore_eos && is_eos(target_tok)) {
-                                        if (acc) { ++n_acc; ++drafts_accepted; }
                                         finish = "stop";
                                         break;
                                     }
-                                    if (generated >= req.max_new) {
-                                        if (acc) { ++n_acc; ++drafts_accepted; }
-                                        finish = "length";
-                                        break;
-                                    }
-                                    if (acc) {
-                                        ++n_acc;
-                                        ++drafts_accepted;
-                                    } else {
-                                        break;
-                                    }
+                                    if (next < 0 || generated >= req.max_new) break;
                                 }
 
-                                // Commit all verified positions cleanly (even on cancel/EOS) so KV stays synced with history_
-                                const int n_commit = std::min(n_acc + 1, B);
-                                engine.commit_verify(block.data(), n_commit);
+                                // Commit the accepted path (even on cancel/EOS) so KV stays synced with history_
+                                engine.commit_verify(row);
                                 next_tok = bonus_tok;
                             } else {
                                 engine.forward_one(next_tok, true);

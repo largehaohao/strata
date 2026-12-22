@@ -64,6 +64,34 @@ void test_tp_geometry() {
     CHECK(kv_rows(131072) == 131072 + DF_BLOCK_SIZE);
     CHECK(kv_rows(1000) >= 1000 + DF_BLOCK_SIZE && kv_rows(1000) % 16 == 0);
 
+    // Verify plan: every row of a sure block, none behind a hopeless first draft, a cut where the confidence collapses
+    {
+        const auto block = [](auto&& conf) {
+            DraftBlock d{};
+            for (int i = 0; i < DF_BLOCK_SIZE; ++i) {
+                d.id[i] = 100 + i; d.conf[i] = conf(i);
+                for (int k = 0; k < DF_ALTS; ++k) { d.alt_id[i][k] = 1000 + 10 * i + k; d.alt_conf[i][k] = (1.0f - d.conf[i]) * (k == 0 ? 0.8f : 0.05f); }
+            }
+            return d;
+        };
+        const DraftBlock sure = block([](int) { return 1.0f; }), none = block([](int) { return 0.0f; });
+        const DraftBlock cut = block([](int i) { return i < 6 ? 1.0f : 0.01f; }), open = block([](int i) { return i == 2 ? 0.5f : 0.98f; });
+        CHECK(plan_verify(sure, DF_BLOCK_SIZE, false).rows == DF_BLOCK_SIZE);
+        CHECK(plan_verify(none, DF_BLOCK_SIZE, false).rows == 1);
+        CHECK(plan_verify(cut, DF_BLOCK_SIZE, false).rows == 6);
+        CHECK(plan_verify(sure, 3, true).rows == 3);
+        CHECK(plan_verify(sure, 1, true).rows == 1);
+        // The uncertain draft 2 gets its runner-up as an extra row: at draft 2's position, reached from main row 1 only.
+        const VerifyPlan p = plan_verify(open, DF_BLOCK_SIZE, true);
+        CHECK(p.rows <= MAX_VERIFY_B && p.n_main > 2 && p.rows > p.n_main);
+        const int alt = p.child(1, 1020);
+        CHECK(alt >= p.n_main && p.at[alt] == 2);
+        CHECK(p.child(1, 102) == 2 && p.child(0, 1020) == -1 && p.child(1, 5) == -1 && p.child(alt, 103) == -1);
+        CHECK(p.has_child(1) && !p.has_child(alt) && !p.has_child(p.rows - 1));
+        for (int r = 0; r < p.n_main; ++r) CHECK(p.at[r] == r && p.token[r] == 100 + r);
+        for (int r = p.n_main; r < p.rows; ++r) CHECK(p.at[r] >= 1 && p.at[r] <= p.n_main);
+    }
+
     // Supported matrix & dequant types
     CHECK(is_supported_mat_type(0));   // F32
     CHECK(is_supported_mat_type(1));   // F16
