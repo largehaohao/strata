@@ -711,6 +711,10 @@ NcEngine::~NcEngine() {
     if (host_verify_logits_) (void) cudaFreeHost(host_verify_logits_);
 }
 
+#ifdef FNX_NC_FAULT_INJECT
+std::atomic<bool> g_fault_card1_forward{false};
+#endif
+
 void NcEngine::worker_loop(int c) {
     try {
         ck(cudaSetDevice(cs_[c]->dev), "worker cudaSetDevice");
@@ -758,6 +762,10 @@ void NcEngine::worker_loop(int c) {
                 ck(cudaMemsetAsync(st.d_hc_ss, 0, 2 * MAX_VERIFY_B * sizeof(float), st.stream), "reset hc_ss");
                 ck(cudaMemsetAsync(st.d_mqa_done, 0, sizeof(uint32_t), st.stream), "reset mqa_done");
                 ck(cudaStreamSynchronize(st.stream), "reset sync");
+                if (ar_resync_) {
+                    const uint64_t seq = ar_epoch_ << 32;  // above every tag used so far, so an old flag cannot match
+                    ck(cudaMemcpy(st.d_ar_seq, &seq, sizeof(seq), cudaMemcpyHostToDevice), "resync ar_seq");
+                }
                 if (elastic_kv_) {
                     for (auto& eb : st.kv_elastic) eb.trim(0);
                 }
@@ -778,6 +786,9 @@ void NcEngine::worker_loop(int c) {
                     ck(cudaStreamSynchronize(st.stream), "pf promote sync");
                 }
             } else if (cmd == Cmd::Forward) {
+#ifdef FNX_NC_FAULT_INJECT
+                if (c == 1 && g_fault_card1_forward.exchange(false)) throw std::runtime_error("injected fault on card 1");
+#endif
                 run_forward_card(c, cur_tokens_, cur_batch_, cur_pos_, cur_need_logits_);
             } else if (cmd == Cmd::MtpDraft) {
                 run_mtp_draft_card(c);
@@ -1987,7 +1998,7 @@ void NcEngine::run_forward_card(int c, const int32_t* tokens, int B, int pos0, b
             constexpr int K_SZ = GDP_R * GDP_H_CARD * GDP_D;
             constexpr int V_SZ = GDP_R * GDP_H_CARD * GDP_V;
             const int gi = lm.gdp_idx;
-            float* qkv_buf   = verify_mode ? (st.gdp_qkv_save   + (size_t) gi * MAX_VERIFY_B * GDP_C_CARD)          : st.gdp_qkv;
+            float* qkv_buf   = st.gdp_qkv;
             float* alpha_buf = verify_mode ? (st.gdp_alpha_save + (size_t) gi * MAX_VERIFY_B * GDP_H_CARD)          : st.gdp_alpha;
             float* beta_buf  = verify_mode ? (st.gdp_beta_save  + (size_t) gi * MAX_VERIFY_B * GDP_R * GDP_H_CARD)  : st.gdp_beta;
             if (B == 1) {
@@ -2019,6 +2030,15 @@ void NcEngine::run_forward_card(int c, const int32_t* tokens, int B, int pos0, b
                 gemm_q8s(st, lw.gdp_wg, st.cur, st.gdp_gate, N, GDP_H_CARD * GDP_V, B, GDP_H_CARD * GDP_V, 0, 1.0f, false, false, q8_ready, f16);
             }
 
+            const int ckpt_off = verify_mode ? 0 : cur_ckpt_off_;
+            if (ckpt_off > 0) {
+                ck(cudaMemcpyAsync(st.gdp_conv_bak + (size_t) gi * 3 * GDP_C_CARD, qkv_buf + (size_t) (ckpt_off - 3) * GDP_C_CARD,
+                                   (size_t) 3 * GDP_C_CARD * sizeof(float), cudaMemcpyDeviceToDevice, s), "ckpt conv");
+            }
+            if (verify_mode) {   // the convolution below works in place, and a rollback replays the raw projections
+                ck(cudaMemcpyAsync(st.gdp_qkv_save + (size_t) gi * MAX_VERIFY_B * GDP_C_CARD, qkv_buf,
+                                   (size_t) B * GDP_C_CARD * sizeof(float), cudaMemcpyDeviceToDevice, s), "save raw qkv");
+            }
             const int n_tiles = (B + GDP_CONV_BT - 1) / GDP_CONV_BT;
             k_gdp_save_halos<<<grid_256(GDP_C_CARD), 256, 0, s>>>(
                 qkv_buf, B, n_tiles, st.gdp_conv_state[(size_t) gi], st.gdp_halo, GDP_C_CARD);
@@ -2026,9 +2046,19 @@ void NcEngine::run_forward_card(int c, const int32_t* tokens, int B, int pos0, b
                 qkv_buf, lw.gdp_conv1d, st.gdp_halo, GDP_C_CARD, B);
             k_gdp_l2norm_batch<<<dim3((unsigned) (GDP_H_CARD * 4), (unsigned) B), 128, 0, s>>>(
                 qkv_buf, B);
-            k_gdp_scan_wave32<<<dim3((unsigned) GDP_H_CARD, (unsigned) (GDP_V / 4)), 128, 0, s>>>(
-                qkv_buf, alpha_buf, beta_buf, lw.gdp_ssm_a, lw.gdp_dt_b,
-                arch.ssm_decay_min, st.gdp_state[(size_t) gi], st.gdp_out, B);
+            auto scan = [&](int t0, int n) {
+                k_gdp_scan_wave32<<<dim3((unsigned) GDP_H_CARD, (unsigned) (GDP_V / 4)), 128, 0, s>>>(
+                    qkv_buf + (size_t) t0 * GDP_C_CARD, alpha_buf + (size_t) t0 * GDP_H_CARD,
+                    beta_buf + (size_t) t0 * GDP_R * GDP_H_CARD, lw.gdp_ssm_a, lw.gdp_dt_b,
+                    arch.ssm_decay_min, st.gdp_state[(size_t) gi], st.gdp_out + (size_t) t0 * GDP_H_CARD * GDP_V, n);
+            };
+            if (ckpt_off > 0) {
+                constexpr size_t STATE = (size_t) GDP_H_CARD * GDP_D * GDP_V;
+                scan(0, ckpt_off);
+                ck(cudaMemcpyAsync(st.gdp_state_bak + (size_t) gi * STATE, st.gdp_state[(size_t) gi],
+                                   STATE * sizeof(float), cudaMemcpyDeviceToDevice, s), "ckpt state");
+            }
+            scan(ckpt_off, B - ckpt_off);
             k_gdp_out_norm_silu_batch<<<dim3((unsigned) GDP_H_CARD, (unsigned) B), GDP_V, 0, s>>>(
                 st.gdp_out, st.gdp_gate, lw.gdp_ssm_norm, arch.rms_eps);
             gemm_q8s(st, lw.gdp_wo, st.gdp_out, st.upd, GDP_H_CARD * GDP_V, N, B, N, 0, 1.0f, false, false);
@@ -2212,6 +2242,10 @@ void NcEngine::run_forward_card(int c, const int32_t* tokens, int B, int pos0, b
     } else if (model_.has_mtp() && B > 1) {
         // Compute final head hidden states for ALL B tokens in this prefill chunk, then advance MTP KV on shifted pairs
         k_hc_read_rmsnorm_batch<<<B, 256, 0, s>>>(st.streams, cw.hc_head_read, cw.output_norm, arch.rms_eps, st.mtp_pf_h);
+        if (cur_ckpt_off_ > 0) {   // row 1: run_mtp_prefill_chunk_card uses row 0
+            ck(cudaMemcpyAsync(st.mtp_h_save + N, st.mtp_pf_h + (size_t) (cur_ckpt_off_ - 1) * N, (size_t) N * sizeof(float),
+                               cudaMemcpyDeviceToDevice, s), "ckpt mtp_h");
+        }
         if (need_logits) {
             const float* last_h = st.mtp_pf_h + (size_t) (B - 1) * N;
             gemm_q8s(st, cw.output_w, last_h, st.logits, N, VOCAB_CARD, 1, VOCAB_CARD, 0, 1.0f, false, false);
@@ -2261,6 +2295,8 @@ void NcEngine::reset() {
         worker_err_ = nullptr;
     }
     bar_.reset_abort();
+    ar_resync_ = dirty_state_;
+    if (ar_resync_) ++ar_epoch_;
     dispatch_cmd(Cmd::Reset);
     if (worker_err_) std::rethrow_exception(worker_err_);
     pos_ = 0;
@@ -2311,7 +2347,7 @@ size_t NcEngine::kv_mapped_bytes() const {
     return total;
 }
 
-const float* NcEngine::forward_batch(const int* token_ids, int B, bool compute_logits_last) {
+const float* NcEngine::forward_batch(const int* token_ids, int B, bool compute_logits_last, int ckpt_off) {
     if (B <= 0 || B > PREFILL_MAX_B) {
         throw std::runtime_error("nemochonk: invalid batch size " + std::to_string(B));
     }
@@ -2333,6 +2369,7 @@ const float* NcEngine::forward_batch(const int* token_ids, int B, bool compute_l
     cur_batch_       = B;
     cur_pos_         = pos_;
     cur_need_logits_ = compute_logits_last;
+    cur_ckpt_off_    = ckpt_off;
     if (cpu_experts_ && B == 1) {
         for (int c = 0; c < NCARD; ++c) cs_[c]->cpu_worker.set_active(true);
     }
@@ -2527,29 +2564,34 @@ int NcEngine::eval_prompt(const std::vector<int>& tokens,
     const int align_stop = (prefix_cache_ && total > NcPrefixCache::PAGE_TOKS)
         ? (((total - 1) / NcPrefixCache::PAGE_TOKS) * NcPrefixCache::PAGE_TOKS)
         : 0;
-    const int prev_stop = (align_stop >= 2 * NcPrefixCache::PAGE_TOKS)
-        ? (align_stop - NcPrefixCache::PAGE_TOKS)
-        : 0;
     int done = reused;
-    // Scan contiguous cached prefix so decode-generated pages skipped by history_ reuse are still persisted.
+    // Scan contiguous cached prefix so decode-generated pages skipped by history_ reuse are still persisted,
+    // and touch active root pages so stale branches/checkpoints are evicted before Page 0.
     int cached_up_to = (prefix_cache_ && align_stop > 0)
         ? prefix_cache_->first_missing_page_tokens(tokens.data(), align_stop)
         : ((reused / NcPrefixCache::PAGE_TOKS) * NcPrefixCache::PAGE_TOKS);
+    if (prefix_cache_ && cached_up_to > 0) {
+        prefix_cache_->touch_prefix(tokens.data(), cached_up_to);
+    }
     bool promoted_early = false;
     int last_promote_done = reused;
     for (int i = reused; i < total; ) {
         if (cancel_flag.load(std::memory_order_acquire)) break;
         int B = std::min(prefill_chunk_, total - i);
         if (pos_ < IDX_TOP_K && pos_ + B > IDX_TOP_K) B = IDX_TOP_K - pos_;
-        if (prev_stop > pos_ && pos_ + B > prev_stop) B = prev_stop - pos_;
-        if (align_stop > pos_ && pos_ + B > align_stop) B = align_stop - pos_;
+        // The checkpoint at align_stop is taken inside the pass. It needs the last 3 inputs before it from this pass.
+        int ckpt_off = (align_stop > pos_ && pos_ + B > align_stop) ? (align_stop - pos_) : 0;
+        if (ckpt_off > 0 && ckpt_off < 3) {
+            B = ckpt_off;
+            ckpt_off = 0;
+        }
         const bool last = (i + B == total);
-        forward_batch(tokens.data() + i, B, last);
+        forward_batch(tokens.data() + i, B, last, ckpt_off);
         i += B;
         done = i;
-        if (prefix_cache_ && !cancel_flag.load(std::memory_order_acquire) && done > cached_up_to &&
-            (done == align_stop || done == prev_stop || (done % 8192 == 0))) {
-            save_prefix_pages_and_ckpt(tokens.data(), cached_up_to, done, false, true);
+        if (prefix_cache_ && !cancel_flag.load(std::memory_order_acquire) && done > reused &&
+            (ckpt_off > 0 || done == align_stop || (done % 8192 == 0))) {
+            save_prefix_pages_and_ckpt(tokens.data(), cached_up_to, (ckpt_off > 0) ? align_stop : done, false, true, ckpt_off > 0);
         }
         if (on_progress) {
             on_progress(done, total);
@@ -2558,7 +2600,10 @@ int NcEngine::eval_prompt(const std::vector<int>& tokens,
             (done - reused) >= 512 && (total - done) >= 2048 && model_.arch().n_moe_layers > 0) {
             bar_.reset_abort();
             dispatch_cmd(Cmd::PromotePrefill);
-            if (worker_err_) std::rethrow_exception(worker_err_);
+            if (worker_err_) {
+                dirty_state_ = true;
+                std::rethrow_exception(worker_err_);
+            }
             promoted_early = true;
             last_promote_done = done;
         }
@@ -2571,7 +2616,10 @@ int NcEngine::eval_prompt(const std::vector<int>& tokens,
     if (!cancel_flag.load(std::memory_order_acquire) && (done - last_promote_done) >= 64 && model_.arch().n_moe_layers > 0) {
         bar_.reset_abort();
         dispatch_cmd(Cmd::PromotePrefill);
-        if (worker_err_) std::rethrow_exception(worker_err_);
+        if (worker_err_) {
+            dirty_state_ = true;
+            std::rethrow_exception(worker_err_);
+        }
     }
     if (out_processed) *out_processed = done;
     if (model_.has_mtp() && draft_vocab_base_ > 0 && done > 0) {
@@ -2581,288 +2629,14 @@ int NcEngine::eval_prompt(const std::vector<int>& tokens,
 }
 
 int NcEngine::sample(const SampleParams& sp, const std::vector<int>& history, std::mt19937_64& rng) const {
-    const bool has_pen = (sp.repeat_penalty != 1.0f || sp.presence_penalty != 0.0f || sp.frequency_penalty != 0.0f) && !history.empty();
-
-    // Zero-allocation fast path for greedy decoding without penalties
-    if (sp.temperature <= 0.0f && !has_pen) {
-        int best = -1;
-        float best_v = -INFINITY;
-        for (int i = 0; i < VOCAB; ++i) {
-            const float v = host_logits_[i];
-            if (std::isfinite(v) && (best < 0 || v > best_v)) {
-                best_v = v;
-                best = i;
-            }
-        }
-        return (best >= 0) ? best : 0;
-    }
-
-    sample_buf_.resize(VOCAB);
-    std::memcpy(sample_buf_.data(), host_logits_, (size_t) VOCAB * sizeof(float));
-    float* lg = sample_buf_.data();
-
-    if (has_pen) {
-        const int n = (int) history.size();
-        const int start = std::max(0, n - std::max(1, sp.repeat_last_n));
-        std::vector<int> seen;
-        seen.reserve((size_t) (n - start));
-        for (int i = start; i < n; ++i) seen.push_back(history[(size_t) i]);
-        std::sort(seen.begin(), seen.end());
-        for (size_t i = 0; i < seen.size(); ) {
-            const int tok = seen[i];
-            size_t j = i + 1;
-            while (j < seen.size() && seen[j] == tok) ++j;
-            const int cnt = (int) (j - i);
-            i = j;
-            if (tok < 0 || tok >= VOCAB) continue;
-            float& v = lg[tok];
-            if (!std::isfinite(v)) continue;
-            if (sp.repeat_penalty != 1.0f) {
-                v = (v > 0.0f) ? (v / sp.repeat_penalty) : (v * sp.repeat_penalty);
-            }
-            v -= sp.presence_penalty + sp.frequency_penalty * (float) cnt;
-        }
-    }
-
-    if (sp.temperature <= 0.0f) {
-        int best = -1;
-        float best_v = -INFINITY;
-        for (int i = 0; i < VOCAB; ++i) {
-            const float v = lg[i];
-            if (std::isfinite(v) && (best < 0 || v > best_v)) {
-                best_v = v;
-                best = i;
-            }
-        }
-        return (best >= 0) ? best : 0;
-    }
-
-    const float inv_t = 1.0f / sp.temperature;
-    float max_l = -INFINITY;
-    int best_finite = -1;
-    for (int i = 0; i < VOCAB; ++i) {
-        if (std::isfinite(lg[i])) {
-            lg[i] *= inv_t;
-            if (best_finite < 0 || lg[i] > max_l) {
-                max_l = lg[i];
-                best_finite = i;
-            }
-        }
-    }
-    if (best_finite < 0) return 0;
-
-    std::vector<std::pair<float, int>> cand;
-    cand.reserve(1024);
-    const float min_p_thresh = (sp.min_p > 0.0f) ? (max_l + std::log(sp.min_p)) : -INFINITY;
-    for (int i = 0; i < VOCAB; ++i) {
-        if (std::isfinite(lg[i]) && lg[i] >= min_p_thresh) {
-            cand.emplace_back(lg[i], i);
-        }
-    }
-    if (cand.empty()) return best_finite;
-
-    if (sp.top_k > 0 && (int) cand.size() > sp.top_k) {
-        std::nth_element(cand.begin(), cand.begin() + sp.top_k, cand.end(),
-                         [](const auto& a, const auto& b) { return a.first > b.first; });
-        cand.resize((size_t) sp.top_k);
-    }
-    std::sort(cand.begin(), cand.end(), [](const auto& a, const auto& b) { return a.first > b.first; });
-
-    double sum_p = 0.0;
-    for (auto& kv : cand) {
-        kv.first = (float) std::exp((double) kv.first - (double) max_l);
-        sum_p += kv.first;
-    }
-    if (sp.top_p > 0.0f && sp.top_p < 1.0f) {
-        const double cutoff = sp.top_p * sum_p;
-        double cum = 0.0;
-        size_t keep = 0;
-        for (; keep < cand.size(); ++keep) {
-            cum += cand[keep].first;
-            if (cum >= cutoff) { ++keep; break; }
-        }
-        cand.resize(std::max<size_t>(1, keep));
-        sum_p = cum;
-    }
-
-    std::uniform_real_distribution<double> dist(0.0, sum_p);
-    double r = dist(rng);
-    for (const auto& kv : cand) {
-        r -= kv.first;
-        if (r <= 0.0) return kv.second;
-    }
-    return cand.back().second;
+    bool accepted = false;
+    return sampler_.sample(host_logits_, VOCAB, sp, history.data(), (int) history.size(), rng, -1, accepted);
 }
 
 int NcEngine::verify_sample_step(int row, int draft_tok, const SampleParams& sp, int hist_len,
                                  std::mt19937_64& rng, bool& accepted_draft) const {
-    const bool has_pen = (sp.repeat_penalty != 1.0f || sp.presence_penalty != 0.0f || sp.frequency_penalty != 0.0f) && hist_len > 0;
-    const float* src_lg = verify_logits(row);
-
-    auto& cand = sample_cand_;
-    cand.clear();
-    if (cand.capacity() < 1024) cand.reserve(1024);
-
-    float max_l = -INFINITY;
-    int best_finite = -1;
-
-    if (!has_pen && sp.temperature > 0.0f && sp.min_p > 0.0f) {
-        // Zero-copy fast path: scan read-only host logits once for max, then filter at raw threshold.
-        float raw_max = -INFINITY;
-        for (int i = 0; i < VOCAB; ++i) {
-            const float v = src_lg[i];
-            if (std::isfinite(v) && (best_finite < 0 || v > raw_max)) {
-                raw_max = v;
-                best_finite = i;
-            }
-        }
-        if (best_finite < 0) {
-            accepted_draft = (draft_tok == 0);
-            return 0;
-        }
-        const float inv_t = 1.0f / sp.temperature;
-        max_l = raw_max * inv_t;
-        const float raw_thresh = raw_max + sp.temperature * std::log(sp.min_p);
-        for (int i = 0; i < VOCAB; ++i) {
-            const float v = src_lg[i];
-            if (std::isfinite(v) && v >= raw_thresh) {
-                cand.emplace_back(v * inv_t, i);
-            }
-        }
-    } else {
-        sample_buf_.resize(VOCAB);
-        std::memcpy(sample_buf_.data(), src_lg, (size_t) VOCAB * sizeof(float));
-        float* lg = sample_buf_.data();
-
-        if (has_pen) {
-            const int n = std::min<int>(hist_len, (int) history_.size());
-            const int start = std::max(0, n - std::max(1, sp.repeat_last_n));
-            std::vector<int> seen;
-            seen.reserve((size_t) (n - start));
-            for (int i = start; i < n; ++i) seen.push_back(history_[(size_t) i]);
-            std::sort(seen.begin(), seen.end());
-            for (size_t i = 0; i < seen.size(); ) {
-                const int tok = seen[i];
-                size_t j = i + 1;
-                while (j < seen.size() && seen[j] == tok) ++j;
-                const int cnt = (int) (j - i);
-                i = j;
-                if (tok < 0 || tok >= VOCAB) continue;
-                float& v = lg[tok];
-                if (!std::isfinite(v)) continue;
-                if (sp.repeat_penalty != 1.0f) {
-                    v = (v > 0.0f) ? (v / sp.repeat_penalty) : (v * sp.repeat_penalty);
-                }
-                v -= sp.presence_penalty + sp.frequency_penalty * (float) cnt;
-            }
-        }
-
-        if (sp.temperature <= 0.0f) {
-            int best = -1;
-            float best_v = -INFINITY;
-            for (int i = 0; i < VOCAB; ++i) {
-                const float v = lg[i];
-                if (std::isfinite(v) && (best < 0 || v > best_v)) {
-                    best_v = v;
-                    best = i;
-                }
-            }
-            const int y = (best >= 0) ? best : 0;
-            accepted_draft = (draft_tok >= 0 && y == draft_tok);
-            return y;
-        }
-
-        const float inv_t = 1.0f / sp.temperature;
-        for (int i = 0; i < VOCAB; ++i) {
-            if (std::isfinite(lg[i])) {
-                lg[i] *= inv_t;
-                if (best_finite < 0 || lg[i] > max_l) {
-                    max_l = lg[i];
-                    best_finite = i;
-                }
-            }
-        }
-        if (best_finite < 0) {
-            accepted_draft = (draft_tok == 0);
-            return 0;
-        }
-
-        const float min_p_thresh = (sp.min_p > 0.0f) ? (max_l + std::log(sp.min_p)) : -INFINITY;
-        for (int i = 0; i < VOCAB; ++i) {
-            if (std::isfinite(lg[i]) && lg[i] >= min_p_thresh) {
-                cand.emplace_back(lg[i], i);
-            }
-        }
-    }
-    if (cand.empty()) {
-        accepted_draft = (draft_tok >= 0 && best_finite == draft_tok);
-        return best_finite;
-    }
-
-    if (sp.top_k > 0 && (int) cand.size() > sp.top_k) {
-        std::nth_element(cand.begin(), cand.begin() + sp.top_k, cand.end(),
-                         [](const auto& a, const auto& b) { return a.first > b.first; });
-        cand.resize((size_t) sp.top_k);
-    }
-    std::sort(cand.begin(), cand.end(), [](const auto& a, const auto& b) { return a.first > b.first; });
-
-    double sum_p = 0.0;
-    for (auto& kv : cand) {
-        kv.first = (float) std::exp((double) kv.first - (double) max_l);
-        sum_p += kv.first;
-    }
-    if (sp.top_p > 0.0f && sp.top_p < 1.0f) {
-        const double cutoff = sp.top_p * sum_p;
-        double cum = 0.0;
-        size_t keep = 0;
-        for (; keep < cand.size(); ++keep) {
-            cum += cand[keep].first;
-            if (cum >= cutoff) { ++keep; break; }
-        }
-        cand.resize(std::max<size_t>(1, keep));
-        sum_p = 0.0;
-        for (const auto& kv : cand) sum_p += kv.first;
-    }
-
-    if (draft_tok < 0 || sum_p <= 0.0) {
-        accepted_draft = false;
-        std::uniform_real_distribution<double> dist(0.0, sum_p);
-        double r = dist(rng);
-        for (const auto& kv : cand) {
-            r -= kv.first;
-            if (r <= 0.0) return kv.second;
-        }
-        return cand.back().second;
-    }
-
-    double w_draft = 0.0;
-    for (const auto& kv : cand) {
-        if (kv.second == draft_tok) {
-            w_draft = kv.first;
-            break;
-        }
-    }
-    const double p_draft = w_draft / sum_p;
-    std::uniform_real_distribution<double> udist(0.0, 1.0);
-    if (udist(rng) < p_draft) {
-        accepted_draft = true;
-        return draft_tok;
-    }
-    accepted_draft = false;
-    const double rem = sum_p - w_draft;
-    if (rem <= 0.0) {
-        return cand[0].second;
-    }
-    double r = udist(rng) * rem;
-    for (const auto& kv : cand) {
-        if (kv.second == draft_tok) continue;
-        r -= kv.first;
-        if (r <= 0.0) return kv.second;
-    }
-    for (auto it = cand.rbegin(); it != cand.rend(); ++it) {
-        if (it->second != draft_tok) return it->second;
-    }
-    return cand[0].second;
+    return sampler_.sample(verify_logits(row), VOCAB, sp, history_.data(), std::min(hist_len, (int) history_.size()),
+                           rng, draft_tok, accepted_draft);
 }
 
 std::vector<VramCardInfo> NcEngine::vram_info() const {
@@ -3961,7 +3735,7 @@ size_t NcEngine::prefix_cache_pages() const {
     return prefix_cache_ ? prefix_cache_->num_pages() : 0;
 }
 
-void NcEngine::save_prefix_pages_and_ckpt(const int* tokens, int p_start_tok, int p_end_tok, bool save_pages, bool save_ckpt) {
+void NcEngine::save_prefix_pages_and_ckpt(const int* tokens, int p_start_tok, int p_end_tok, bool save_pages, bool save_ckpt, bool from_pass) {
     if (!prefix_cache_ || p_end_tok <= 0) return;
     constexpr int P = NcPrefixCache::PAGE_TOKS;
     const int n_pages_total = p_end_tok / P;
@@ -4033,7 +3807,8 @@ void NcEngine::save_prefix_pages_and_ckpt(const int* tokens, int p_start_tok, in
                 ck(cudaSetDevice(cs_[c]->dev), "prefix bulk sync dev");
                 ck(cudaStreamSynchronize(cs_[c]->stream), "prefix bulk sync");
             }
-            for (int p = p0; p < n_pages_total; ++p) {
+            // Insert leaf-to-root and refresh earlier prefix pages so Page 0 always stays newest.
+            for (int p = n_pages_total - 1; p >= p0; --p) {
                 const uint64_t h = hashes[(size_t) p];
                 if (prefix_cache_->has_page(h)) continue;
                 const size_t rel = (size_t) (p - p0);
@@ -4064,6 +3839,9 @@ void NcEngine::save_prefix_pages_and_ckpt(const int* tokens, int p_start_tok, in
                 }
                 prefix_cache_->put_page(h, std::move(buf));
             }
+            if (p0 > 0) {
+                prefix_cache_->touch_prefix(tokens, p0 * P);
+            }
         }
     }
 
@@ -4081,17 +3859,17 @@ void NcEngine::save_prefix_pages_and_ckpt(const int* tokens, int p_start_tok, in
                 CardState& st = *cs_[c];
                 ck(cudaSetDevice(st.dev), "prefix ckpt setDevice");
                 if (conv_cnt > 0) {
-                    ck(cudaMemcpy(dst, st.gdp_conv_state_buf, conv_cnt * sizeof(float), cudaMemcpyDeviceToHost), "pc conv");
+                    ck(cudaMemcpy(dst, from_pass ? st.gdp_conv_bak : st.gdp_conv_state_buf, conv_cnt * sizeof(float), cudaMemcpyDeviceToHost), "pc conv");
                     dst += conv_cnt * sizeof(float);
                 }
                 if (state_cnt > 0) {
-                    ck(cudaMemcpy(tmp_f.data(), st.gdp_state_buf, state_cnt * sizeof(float), cudaMemcpyDeviceToHost), "pc state");
+                    ck(cudaMemcpy(tmp_f.data(), from_pass ? st.gdp_state_bak : st.gdp_state_buf, state_cnt * sizeof(float), cudaMemcpyDeviceToHost), "pc state");
                     uint16_t* bf = reinterpret_cast<uint16_t*>(dst);
                     for (size_t i = 0; i < state_cnt; ++i) bf[i] = nc_f32_to_bf16(tmp_f[i]);
                     dst += state_cnt * sizeof(uint16_t);
                 }
                 if (has_mtp) {
-                    ck(cudaMemcpy(dst, st.mtp_h_cur, mtp_h_b, cudaMemcpyDeviceToHost), "pc mtp_h");
+                    ck(cudaMemcpy(dst, from_pass ? st.mtp_h_save + N : st.mtp_h_cur, mtp_h_b, cudaMemcpyDeviceToHost), "pc mtp_h");
                     dst += mtp_h_b;
                 }
             }
@@ -4100,15 +3878,10 @@ void NcEngine::save_prefix_pages_and_ckpt(const int* tokens, int p_start_tok, in
     }
 }
 
-void NcEngine::restore_prefix_from_cache(const int* tokens, int matched_tokens,
-                                         const std::vector<const void*>& pages, const void* ckpt_ptr) {
+void NcEngine::upload_prefix_pages(const std::vector<const void*>& pages) {
     constexpr int P = NcPrefixCache::PAGE_TOKS;
-    const auto* ckpt = static_cast<const NcPrefixCache::Checkpoint*>(ckpt_ptr);
     const NcArch& arch = model_.arch();
     const bool has_mtp = model_.has_mtp();
-
-    reset();
-    ensure_kv_mapped(matched_tokens);
 
     const size_t kq_b   = (size_t) P * HD;
     const size_t kd_b   = (size_t) P * (HD / 32) * sizeof(uint16_t);
@@ -4186,6 +3959,26 @@ void NcEngine::restore_prefix_from_cache(const int* tokens, int matched_tokens,
             ck(cudaMemcpyAsync(st.mtp_k_idx_q, d.mkiq.data(), ns * kiq_b, cudaMemcpyHostToDevice, st.stream), "pr b_mkiq");
             ck(cudaMemcpyAsync(st.mtp_k_idx_d, d.mkid.data(), ns * kid_b, cudaMemcpyHostToDevice, st.stream), "pr b_mkid");
         }
+    }
+}
+
+void NcEngine::restore_prefix_from_cache(const int* tokens, int matched_tokens,
+                                         const std::vector<const void*>& pages, const void* ckpt_ptr) {
+    const auto* ckpt = static_cast<const NcPrefixCache::Checkpoint*>(ckpt_ptr);
+    const NcArch& arch = model_.arch();
+    const bool has_mtp = model_.has_mtp();
+
+    // The next turn of the same conversation: the cards still hold the KV of the whole matched prefix, so only the
+    // recurrent state goes back to the checkpoint. The two-stage index keeps page envelopes that a rewind would leave stale.
+    const bool kv_live = !dirty_state_ && !two_stage_idx_ && history_.size() >= (size_t) matched_tokens &&
+                         std::equal(tokens, tokens + matched_tokens, history_.begin()) &&
+                         (!has_mtp || mtp_pos_ >= matched_tokens - 1);
+    if (kv_live) {
+        if (has_mtp && draft_vocab_base_ > 0) set_mtp_draft_vocab(draft_vocab_base_);
+    } else {
+        reset();
+        ensure_kv_mapped(matched_tokens);
+        upload_prefix_pages(pages);
     }
 
     const size_t conv_cnt  = (size_t) arch.n_gdp_layers * 3 * GDP_C_CARD;

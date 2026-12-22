@@ -7653,7 +7653,8 @@ static __global__ void k_mqa_attn_shared_q8(
     const int h     = tid >> 5;
     const int lane  = tid & 31;
     const int t     = blockIdx.x;
-    const int n_sel = topk_all ? n_sel_override : (pos0 + t + 1);
+    // a row that sees fewer than n_sel_override tokens has -1 in the rest of its list
+    const int n_sel = topk_all ? min(n_sel_override, pos0 + t + 1) : (pos0 + t + 1);
     const int32_t* t_topk = topk_all ? (topk_all + (size_t) t * IDX_TOP_K) : nullptr;
 
     float4* o4 = reinterpret_cast<float4*>(out_all + ((size_t) t * N_HEAD_CARD + h) * HD);

@@ -7,6 +7,7 @@
 
 #include <cstdint>
 #include <cstring>
+#include <limits>
 #include <list>
 #include <memory>
 #include <unordered_map>
@@ -48,6 +49,7 @@ public:
         // BF16-compressed GDP recurrent states + FP32 conv states + HC streams (per card).
         // Exact size depends on n_gdp_layers and whether MTP state is included.
         std::vector<uint8_t> state_bytes;
+        uint64_t last_used = 0;
     };
 
     struct LookupResult {
@@ -106,7 +108,7 @@ public:
                 res.matched_tokens = np * PAGE_TOKS;
                 res.checkpoint = cit->second.get();
                 res.pages.resize((size_t) np);
-                for (int i = 0; i < np; ++i) {
+                for (int i = np - 1; i >= 0; --i) {
                     auto pit = pages_.find(hashes[(size_t) i]);
                     touch_page(pit->second);
                     res.pages[(size_t) i] = &pit->second.page;
@@ -132,6 +134,21 @@ public:
         return p * PAGE_TOKS;
     }
 
+    // Touch cached prefix pages leaf-to-root so root Page 0 stays newest even across in-KV fast-path turns.
+    void touch_prefix(const int32_t* toks, int n_tokens) {
+        if (max_bytes_ == 0 || n_tokens < PAGE_TOKS) return;
+        const auto hashes = compute_page_hashes(toks, n_tokens);
+        for (int i = (int) hashes.size() - 1; i >= 0; --i) {
+            auto pit = pages_.find(hashes[(size_t) i]);
+            if (pit != pages_.end()) {
+                touch_page(pit->second);
+            }
+        }
+        if (!hashes.empty()) {
+            touch_ckpt(hashes.back());
+        }
+    }
+
     bool has_checkpoint(uint64_t hash) const {
         return ckpts_.find(hash) != ckpts_.end();
     }
@@ -148,6 +165,7 @@ public:
         PageEntry e;
         e.page.hash = hash;
         e.page.bytes = std::move(bytes);
+        e.last_used = ++seq_;
         e.lru_it = lru_pages_.begin();
         used_bytes_ += e.page.bytes.size();
         pages_.emplace(hash, std::move(e));
@@ -165,6 +183,7 @@ public:
         ck->hash = hash;
         ck->n_tokens = n_tokens;
         ck->state_bytes = std::move(state_bytes);
+        ck->last_used = ++seq_;
         used_bytes_ += ck->state_bytes.size();
         lru_ckpts_.push_front(hash);
         ckpt_lru_map_[hash] = lru_ckpts_.begin();
@@ -178,6 +197,7 @@ public:
         lru_ckpts_.clear();
         ckpt_lru_map_.clear();
         used_bytes_ = 0;
+        seq_ = 0;
     }
 
     size_t used_bytes() const { return used_bytes_; }
@@ -188,27 +208,47 @@ public:
 private:
     struct PageEntry {
         KvPage page;
+        uint64_t last_used = 0;
         std::list<uint64_t>::iterator lru_it;
     };
 
     void touch_page(PageEntry& e) {
-        lru_pages_.erase(e.lru_it);
-        lru_pages_.push_front(e.page.hash);
-        e.lru_it = lru_pages_.begin();
+        e.last_used = ++seq_;
+        lru_pages_.splice(lru_pages_.begin(), lru_pages_, e.lru_it);
     }
 
     void touch_ckpt(uint64_t h) {
+        auto cit = ckpts_.find(h);
+        if (cit == ckpts_.end()) return;
+        cit->second->last_used = ++seq_;
         auto it = ckpt_lru_map_.find(h);
         if (it == ckpt_lru_map_.end()) return;
-        lru_ckpts_.erase(it->second);
-        lru_ckpts_.push_front(h);
-        it->second = lru_ckpts_.begin();
+        lru_ckpts_.splice(lru_ckpts_.begin(), lru_ckpts_, it->second);
+    }
+
+    void erase_checkpoint(uint64_t h) {
+        auto it = ckpts_.find(h);
+        if (it == ckpts_.end()) return;
+        used_bytes_ -= it->second->state_bytes.size();
+        auto mit = ckpt_lru_map_.find(h);
+        if (mit != ckpt_lru_map_.end()) {
+            lru_ckpts_.erase(mit->second);
+            ckpt_lru_map_.erase(mit);
+        }
+        ckpts_.erase(it);
     }
 
     void evict_for(size_t need) {
-        // Evict oldest pages first, then oldest checkpoints if still above budget.
+        // Unified LRU across pages and checkpoints so stale checkpoints cannot starve KV pages,
+        // and co-evict any checkpoint anchored at an evicted page hash.
         while (used_bytes_ + need > max_bytes_ && (!lru_pages_.empty() || !lru_ckpts_.empty())) {
-            if (!lru_pages_.empty()) {
+            const uint64_t max_u64 = std::numeric_limits<uint64_t>::max();
+            const uint64_t page_seq = lru_pages_.empty() ? max_u64 : pages_.at(lru_pages_.back()).last_used;
+            const uint64_t ckpt_seq = lru_ckpts_.empty() ? max_u64 : ckpts_.at(lru_ckpts_.back())->last_used;
+            if (!lru_ckpts_.empty() && (lru_pages_.empty() || ckpt_seq <= page_seq)) {
+                const uint64_t victim = lru_ckpts_.back();
+                erase_checkpoint(victim);
+            } else {
                 const uint64_t victim = lru_pages_.back();
                 lru_pages_.pop_back();
                 auto it = pages_.find(victim);
@@ -216,21 +256,14 @@ private:
                     used_bytes_ -= it->second.page.bytes.size();
                     pages_.erase(it);
                 }
-            } else {
-                const uint64_t victim = lru_ckpts_.back();
-                lru_ckpts_.pop_back();
-                ckpt_lru_map_.erase(victim);
-                auto it = ckpts_.find(victim);
-                if (it != ckpts_.end()) {
-                    used_bytes_ -= it->second->state_bytes.size();
-                    ckpts_.erase(it);
-                }
+                erase_checkpoint(victim);
             }
         }
     }
 
     size_t max_bytes_ = 0;
     size_t used_bytes_ = 0;
+    uint64_t seq_ = 0;
     std::list<uint64_t> lru_pages_;
     std::list<uint64_t> lru_ckpts_;
     std::unordered_map<uint64_t, PageEntry> pages_;

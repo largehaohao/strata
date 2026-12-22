@@ -557,8 +557,8 @@ int main(int argc, char** argv) {
                         int x = engine.sample(req.sp, engine.history(), rng);
                         say("T " + std::to_string(x));
                         generated++;
-                        if (pred_cursor.active()) pred_cursor.begin(x);
                         commit_drafter_tok(x);
+                        if (pred_cursor.active()) pred_cursor.begin(x);   // after the commit: begin() counts x itself
                         if (is_eos(x)) {
                             finish = "stop";
                         } else if (engine.pos() >= engine.max_ctx()) {
@@ -595,7 +595,13 @@ int main(int argc, char** argv) {
                                 int look_match_len = 0;
                                 // 1. Predicted Outputs (PRED) cursor takes priority when active
                                 if (allow_spec && pred_cursor.active() && max_k >= 1) {
-                                    pred_cursor.realign(engine.history(), gen_hist_start);
+                                    if (pred_cursor.pcur < 0) {
+                                        const auto& h = engine.history();                     // realign() reads at most 48 tokens back
+                                        const size_t from = std::max(gen_hist_start, h.size() > 64 ? h.size() - 64 : (size_t) 0);
+                                        std::vector<int> reply(h.begin() + (ptrdiff_t) from, h.end());
+                                        reply.push_back(x);
+                                        pred_cursor.realign(reply, 0);
+                                    }
                                     int prun = 0;
                                     drafts = pred_cursor.propose(max_k, fnx::nc::VOCAB, &prun);
                                     if (!drafts.empty()) {

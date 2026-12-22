@@ -265,6 +265,7 @@ struct NcPredCursor {
         prun = 0;
     }
 
+    // `hist` ends with the last token the reply has, the one the next draft follows (the engine's own history lacks it).
     void realign(const std::vector<int>& hist, size_t gen_start) {
         if (P.empty() || pcur >= 0 || hist.size() < gen_start + 3) return;
         auto it = pidx.find(pkey(hist.data() + hist.size() - 3));

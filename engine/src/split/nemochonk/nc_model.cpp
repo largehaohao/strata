@@ -814,12 +814,19 @@ void NcModel::init_test_embd() {
     ck(cudaHostAlloc((void**) &embd_host_, total_bytes, cudaHostAllocMapped | cudaHostAllocPortable),
        "cudaHostAlloc(test_embd)");
     std::memset(embd_host_, 0, total_bytes);
-    for (int tok = 0; tok < 1024; ++tok) {
+    // Every token gets its own direction: with equal rows no test could tell a wrong token or a stale state from a right one
+    uint32_t rnd = 2463534242u;
+    for (int tok = 0; tok < 8192; ++tok) {
         uint8_t* row = embd_host_ + (size_t) tok * row_bytes;
         for (int b = 0; b < N / 32; ++b) {
             row[b * Q8_0_BLOCK_SIZE]     = 0x00;
             row[b * Q8_0_BLOCK_SIZE + 1] = 0x28;
-            std::memset(row + b * Q8_0_BLOCK_SIZE + 2, (tok % 7) + 1, 32);
+            for (int i = 0; i < 32; ++i) {
+                rnd ^= rnd << 13;
+                rnd ^= rnd >> 17;
+                rnd ^= rnd << 5;
+                row[b * Q8_0_BLOCK_SIZE + 2 + i] = (uint8_t) (int8_t) ((int) (rnd % 15u) - 7);
+            }
         }
     }
     for (int c = 0; c < NCARD; ++c) {

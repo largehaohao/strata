@@ -569,6 +569,24 @@ if(STRATA_BUILD_TESTS)
       set_source_files_properties(${_sp}/nemochonk/nc_model.cpp PROPERTIES LANGUAGE CUDA)
       set_target_properties(split_nemochonk_gpu_test PROPERTIES CXX_STANDARD 17 CUDA_STANDARD 17 CUDA_STANDARD_REQUIRED ON CUDA_ARCHITECTURES "${STRATA_SPLIT_ARCH}-real")
     endif()
+    target_compile_definitions(split_nemochonk_gpu_test PRIVATE FNX_NC_FAULT_INJECT=1)
+    # real-model parity of the execution paths (needs the GGUF and both cards; not a ctest)
+    add_executable(split_nemochonk_parity EXCLUDE_FROM_ALL
+                   ${_sp}/tools/nemochonk_parity.cu
+                   ${_sp}/src/gguf.cpp
+                   ${_sp}/nemochonk/nc_model.cpp
+                   ${_sp}/nemochonk/nc_engine.cu
+                   $<$<BOOL:${_fnx_hip}>:$<TARGET_OBJECTS:strata_nc_wmma>>)
+    foreach(_prop INCLUDE_DIRECTORIES COMPILE_DEFINITIONS COMPILE_OPTIONS LINK_LIBRARIES CXX_STANDARD HIP_STANDARD HIP_STANDARD_REQUIRED
+                  HIP_ARCHITECTURES CUDA_STANDARD CUDA_STANDARD_REQUIRED CUDA_ARCHITECTURES)
+      get_target_property(_value split_nemochonk_gpu_test ${_prop})
+      if(_value)
+        set_property(TARGET split_nemochonk_parity PROPERTY ${_prop} "${_value}")
+      endif()
+    endforeach()
+    if(_fnx_hip)
+      set_source_files_properties(${_sp}/tools/nemochonk_parity.cu PROPERTIES LANGUAGE HIP)
+    endif()
   endif()
   add_executable(split_dinkelbach_test ${_sp}/tools/dinkelbach_test.cpp)
   target_include_directories(split_dinkelbach_test PRIVATE ${_sp}/src)

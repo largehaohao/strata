@@ -16,20 +16,9 @@
 
 #include "nc_config.hpp"
 #include "nc_model.hpp"
+#include "nc_sampler.hpp"
 
 namespace fnx::nc {
-
-struct SampleParams {
-    float temperature       = 0.0f;
-    float top_p             = 1.0f;
-    float min_p             = 0.005f;
-    int   top_k             = 0;
-    float repeat_penalty    = 1.0f;
-    float presence_penalty  = 0.0f;
-    float frequency_penalty = 0.0f;
-    int   repeat_last_n     = 64;
-    uint64_t seed           = 0;
-};
 
 struct VramCardInfo {
     int    dev              = 0;
@@ -44,6 +33,12 @@ struct VramCardInfo {
     size_t static_vram_b    = 0;
 };
 
+#ifdef FNX_NC_FAULT_INJECT
+extern std::atomic<bool> g_fault_card1_forward;   // GPU test only: card 1 throws in its next forward pass, card 0 runs it
+#endif
+
+class NcPrefixCache;
+
 class NcEngine {
 public:
     NcEngine(NcModel& model, int max_ctx);
@@ -57,7 +52,8 @@ public:
 
     // Forward a batch of B tokens (1 <= B <= PREFILL_MAX_B) starting at current position `pos_`.
     // Returns pointer to VOCAB logits for the last token if compute_logits_last==true.
-    const float* forward_batch(const int* token_ids, int B, bool compute_logits_last);
+    // ckpt_off > 0 (at least 3, less than B): also keep the recurrent state after the first ckpt_off tokens for a checkpoint
+    const float* forward_batch(const int* token_ids, int B, bool compute_logits_last, int ckpt_off = 0);
 
     // Forward a single token at current position `pos_`. Returns pointer to VOCAB logits if compute_logits==true.
     const float* forward_one(int token_id, bool compute_logits);
@@ -89,10 +85,12 @@ public:
     size_t kv_mapped_bytes() const;
     void clear_prefix_cache();
     bool has_prefix_cache() const { return prefix_cache_ != nullptr; }
+    NcPrefixCache* prefix_cache() { return prefix_cache_.get(); }
     void save_decode_checkpoint();
     size_t prefix_cache_used_bytes() const;
     size_t prefix_cache_pages() const;
     const std::vector<int>& history() const { return history_; }
+    const float* last_logits() const { return host_logits_; }  // [VOCAB] of the last forward that asked for logits
 
     // Native NemoChonk MTP (MistralLarge5MTP) speculative drafting & state sync
     bool has_mtp() const { return model_.has_mtp(); }
@@ -118,9 +116,10 @@ private:
     int mtp_pos_       = 0;
     int prefill_chunk_ = 64;
     bool dirty_state_  = false;
+    uint64_t ar_epoch_ = 0;      // raised by a reset() after an error: the cards may have counted different numbers of passes
+    bool ar_resync_    = false;  // this Reset sets both cards' d_ar_seq to ar_epoch_ << 32
     std::vector<int> history_;
-    mutable std::vector<float> sample_buf_;
-    mutable std::vector<std::pair<float, int>> sample_cand_;
+    mutable NcSampler sampler_;
 
     std::unique_ptr<CardState> cs_[NCARD];
 
@@ -183,6 +182,7 @@ private:
     int     verify_pos0_            = 0;
     int     verify_B_               = 0;
     int     cur_rollback_keep_      = 0;
+    int     cur_ckpt_off_           = 0;
     int     mtp_anchor_tok_         = 0;
     int     mtp_K_                  = 0;
     int     mtp_sync_matched_       = 0;
@@ -200,7 +200,7 @@ private:
     bool    cpu_experts_            = false;
     int     cpu_threads_per_card_   = 6;
     bool    prefix_cache_on_        = false;
-    std::unique_ptr<class NcPrefixCache> prefix_cache_;
+    std::unique_ptr<NcPrefixCache> prefix_cache_;
     static constexpr int PROF_BUCKETS = 19;
     double  prof_ms_[PROF_BUCKETS]{};
     int     prof_verify_calls_      = 0;
@@ -241,7 +241,9 @@ private:
     void allreduce_hc_write_card(int c, const HcMix9& mix, const HcVec3& hw, int B, int upd_stride, int& call_id);
     void dump_and_reset_prof(const char* tag);
     void ensure_kv_mapped(int min_tokens);
-    void save_prefix_pages_and_ckpt(const int* tokens, int p_start_tok, int p_end_tok, bool save_pages, bool save_ckpt);
+    void save_prefix_pages_and_ckpt(const int* tokens, int p_start_tok, int p_end_tok, bool save_pages, bool save_ckpt,
+                                    bool from_pass = false);   // from_pass: the state forward_batch kept at ckpt_off
+    void upload_prefix_pages(const std::vector<const void*>& pages);
     void restore_prefix_from_cache(const int* tokens, int matched_tokens,
                                    const std::vector<const void*>& pages, const void* ckpt);
 };

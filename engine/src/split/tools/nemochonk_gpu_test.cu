@@ -1,6 +1,8 @@
 // Real dual-GPU HIP parity & benchmark suite for NemoChonk-Nano-95B-A7B MXFP4_MOE.
 #include <algorithm>
+#include <array>
 #include <atomic>
+#undef NDEBUG   // the checks below are assert(): a Release build must not drop them
 #include <cassert>
 #include <chrono>
 #include <cmath>
@@ -25,6 +27,7 @@
 #include "nc_config.hpp"
 #include "nc_elastic_hip.hpp"
 #include "nc_engine.hpp"
+#include "nc_prefix_cache.hpp"
 #include "nc_kernels.cuh"
 #include "nc_model.hpp"
 
@@ -39,6 +42,20 @@ bool approx(double a, double b, double rtol = 1e-4, double atol = 1e-4) {
     if (!std::isfinite(a) || !std::isfinite(b)) return false;
     return std::fabs(a - b) <= atol + rtol * (std::fabs(a) + std::fabs(b));
 }
+
+// For kernels that quantize activations to 8 bits: the error of a whole output against its size, checked at scope end.
+// One wrong value in 768 is already 3.6 %, and values near zero do not fail on rounding alone.
+struct RmsCheck {
+    const char* what;
+    double limit, err = 0, ref = 0;
+    RmsCheck(const char* w, double l) : what(w), limit(l) {}
+    void add(double got, double want) { err += (got - want) * (got - want); ref += want * want; }
+    ~RmsCheck() {
+        const double rel = std::sqrt(err / ref);
+        if (!(rel <= limit)) std::fprintf(stderr, "%s: relative rms error %g, limit %g\n", what, rel, limit);
+        assert(rel <= limit);
+    }
+};
 
 // Quantize float array [n_rows, n_cols] -> raw Q8_0 bytes, and also return Split-Q8_0 (q, d)
 void quantize_q8_host(const float* src, int n_rows, int n_cols,
@@ -388,10 +405,11 @@ void test_gpu_q8_and_mxfp4_kernels() {
         CK(cudaDeviceSynchronize());
         std::vector<float> got_s8((size_t) 8 * n_out);
         CK(cudaMemcpy(got_s8.data(), d_ys, got_s8.size() * sizeof(float), cudaMemcpyDeviceToHost));
+        RmsCheck rc_s8("s8", 0.01);
         for (int t = 0; t < 8; ++t) {
             for (int r = 0; r < n_out; ++r) {
                 double ref = clamped_relu_sqr((float) dot_q8_0_f32_host(raw_w.data() + (size_t) r * (n_in / 32) * 34, h_x.data() + t * n_in, n_in));
-                assert(approx(got_s8[(size_t) t * n_out + r], ref, 8e-3, 3e-2));
+                rc_s8.add(got_s8[(size_t) t * n_out + r], ref);
             }
         }
         CK(cudaFree(d_ys));
@@ -621,6 +639,10 @@ void test_gpu_mxfp4_moe_and_router() {
         std::vector<float> got_grp_q8((size_t) B_m * STRIDE);
         CK(cudaMemcpy(got_grp_q8.data(), d_upd, got_grp_q8.size() * sizeof(float), cudaMemcpyDeviceToHost));
 
+        RmsCheck rc_dec("dec", 0.015);
+        RmsCheck rc_fused("fused", 0.015);
+        RmsCheck rc_grp("grp", 0.015);
+        RmsCheck rc_grp_q8("grp_q8", 0.015);
         for (int t = 0; t < B_m; ++t) {
             std::vector<double> ref_out(MOE_LATENT, 0.0);
             for (int k = 0; k < TOPK; ++k) {
@@ -635,11 +657,11 @@ void test_gpu_mxfp4_moe_and_router() {
             }
             for (int r = 0; r < MOE_LATENT; ++r) {
                 if (t == 0) {
-                    assert(approx(got_dec[N + r], ref_out[r], 1.5e-2, 2e-2));
-                    assert(approx(got_dec_fused[N + r], ref_out[r], 1.5e-2, 2e-2));
+                    rc_dec.add(got_dec[N + r], ref_out[r]);
+                    rc_fused.add(got_dec_fused[N + r], ref_out[r]);
                 }
-                assert(approx(got_grp[(size_t) t * STRIDE + N + r], ref_out[r], 1.5e-2, 2e-2));
-                assert(approx(got_grp_q8[(size_t) t * STRIDE + N + r], ref_out[r], 1.5e-2, 2e-2));
+                rc_grp.add(got_grp[(size_t) t * STRIDE + N + r], ref_out[r]);
+                rc_grp_q8.add(got_grp_q8[(size_t) t * STRIDE + N + r], ref_out[r]);
             }
         }
 #if defined(__HIP_PLATFORM_AMD__) || defined(FNX_HIP)
@@ -662,6 +684,7 @@ void test_gpu_mxfp4_moe_and_router() {
             CK(cudaDeviceSynchronize());
             std::vector<float> got_wm_sm((size_t) B_m * STRIDE);
             CK(cudaMemcpy(got_wm_sm.data(), d_upd, got_wm_sm.size() * sizeof(float), cudaMemcpyDeviceToHost));
+            RmsCheck rc_wm("wm", 0.001);
             for (int t = 0; t < B_m; ++t) {
                 std::vector<double> ref_out(MOE_LATENT, 0.0);
                 for (int k = 0; k < TOPK; ++k) {
@@ -675,7 +698,7 @@ void test_gpu_mxfp4_moe_and_router() {
                     }
                 }
                 for (int r = 0; r < MOE_LATENT; ++r) {
-                    assert(approx(got_wm_sm[(size_t) t * STRIDE + N + r], ref_out[r], 2e-2, 2.5e-2));
+                    rc_wm.add(got_wm_sm[(size_t) t * STRIDE + N + r], ref_out[r]);
                 }
             }
 
@@ -724,6 +747,7 @@ void test_gpu_mxfp4_moe_and_router() {
             assert(h_n_tiles > h_n_act);
             std::vector<float> got_wm70((size_t) B_wm * STRIDE);
             CK(cudaMemcpy(got_wm70.data(), d_upd70, got_wm70.size() * sizeof(float), cudaMemcpyDeviceToHost));
+            RmsCheck rc_wm70("wm70", 0.001);
             for (int t : {0, 15, 63, 64, 69}) {
                 std::vector<double> ref_out(MOE_LATENT, 0.0);
                 for (int k = 0; k < TOPK; ++k) {
@@ -737,7 +761,7 @@ void test_gpu_mxfp4_moe_and_router() {
                     }
                 }
                 for (int r = 0; r < MOE_LATENT; ++r) {
-                    assert(approx(got_wm70[(size_t) t * STRIDE + N + r], ref_out[r], 2e-2, 2.5e-2));
+                    rc_wm70.add(got_wm70[(size_t) t * STRIDE + N + r], ref_out[r]);
                 }
             }
             CK(cudaFree(d_lat70)); CK(cudaFree(d_tids70)); CK(cudaFree(d_tws70));
@@ -857,9 +881,10 @@ void test_gpu_mxfp4_moe_and_router() {
         for (int j = 0; j < FF_SH_CARD; ++j) {
             sh_h[j] = clamped_relu_sqr((float) dot_q8_0_f32_host(raw_sh_up.data() + (size_t) j * (N / 32) * 34, h_sc.data(), N));
         }
+        RmsCheck rc_sh("sh", 0.015);
         for (int r = 0; r < N; ++r) {
             double ref_sh = dot_q8_0_f32_host(raw_sh_dn.data() + (size_t) r * (FF_SH_CARD / 32) * 34, sh_h.data(), FF_SH_CARD);
-            assert(approx(got_full_upd[r], ref_sh, 2e-2, 2e-2));
+            rc_sh.add(got_full_upd[r], ref_sh);
         }
 
         // CPU FP64 Routed-MoE reference -> upd[N..N+MOE_LATENT-1]
@@ -878,8 +903,9 @@ void test_gpu_mxfp4_moe_and_router() {
                 ref_moe[r] += (double) got_w[k] * (double) dot_mxfp4_f32_host(raw_dn[e].data() + (size_t) r * EXP_DN_ROW_BYTES, hc.data(), FF_EXP_CARD);
             }
         }
+        RmsCheck rc_moe("moe", 0.015);
         for (int r = 0; r < MOE_LATENT; ++r) {
-            assert(approx(got_full_upd[N + r], ref_moe[r], 2e-2, 2e-2));
+            rc_moe.add(got_full_upd[N + r], ref_moe[r]);
         }
 
         CK(cudaFree(d_sc_v)); CK(cudaFree(d_gw)); CK(cudaFree(d_gb)); CK(cudaFree(d_rlg)); CK(cudaFree(d_rprob));
@@ -1645,7 +1671,7 @@ void test_gpu_gdp_and_mqa_indexer() {
                 CK(cudaMalloc(&d_mxd8, (size_t) N_HEAD_CARD * 8 * sizeof(float)));
                 CK(cudaMemcpy(d_tk8, h_tk8.data(), h_tk8.size() * sizeof(int32_t), cudaMemcpyHostToDevice));
                 CK(cudaMemset(dout, 0, (size_t) 2 * N_HEAD_CARD * HD * sizeof(float)));
-                k_mqa_attn_shared_q8<<<2, 256>>>(dq, dk_q8, dk_d8, dv_q8, dv_d8, d_tk8, 0, IDX_TOP_K, dout);
+                k_mqa_attn_shared_q8<<<2, 256>>>(dq, dk_q8, dk_d8, dv_q8, dv_d8, d_tk8, n_kv - 2, IDX_TOP_K, dout);
                 CK(cudaDeviceSynchronize());
                 std::vector<float> g_q8_sp((size_t) 2 * N_HEAD_CARD * HD);
                 CK(cudaMemcpy(g_q8_sp.data(), dout, g_q8_sp.size() * sizeof(float), cudaMemcpyDeviceToHost));
@@ -1713,6 +1739,7 @@ void test_gpu_gdp_and_mqa_indexer() {
                 std::vector<int32_t> got_q8_tk(IDX_TOP_K);
                 CK(cudaMemcpy(got_q8_sc.data(), d_pscores, n_kv * sizeof(float), cudaMemcpyDeviceToHost));
                 CK(cudaMemcpy(got_q8_tk.data(), d_ptk, IDX_TOP_K * sizeof(int32_t), cudaMemcpyDeviceToHost));
+                RmsCheck rc_sc("sc", 0.01);
                 for (int s = 0; s < n_kv; ++s) {
                     double tot = 0.0;
                     for (int h = 0; h < IDX_HEADS; ++h) {
@@ -1720,7 +1747,7 @@ void test_gpu_gdp_and_mqa_indexer() {
                         for (int i = 0; i < IDX_DIM; ++i) dot += (double) hqi[h * IDX_DIM + i] * dq_ki[(size_t) s * IDX_DIM + i];
                         if (dot > 0.0) tot += dot * (double) hwi[h];
                     }
-                    assert(approx(got_q8_sc[s], tot, 1e-4, 1e-4));
+                    rc_sc.add(got_q8_sc[s], tot);
                 }
                 verify_topk(got_q8_tk, got_q8_sc, n_kv);
 
@@ -1815,20 +1842,60 @@ void test_gpu_gdp_and_mqa_indexer() {
 // -----------------------------------------------------------------------------
 // 3. Synthetic Full-Geometry 2-Card Prototype Fixture (for E2E & Bench on dual RX 7900 XTX)
 // -----------------------------------------------------------------------------
+// Two runs of the same prompt differ by about 1 % already: the prefill sums experts in no fixed order.
+void check_logits(const char* what, const float* got, const float* want) {
+    RmsCheck c(what, 0.1);
+    for (int i = 0; i < VOCAB; ++i) c.add(got[i], want[i]);
+}
+
+// The token the cards picked must be the best one of the reference row, or tie with it within that noise.
+void check_argmax(int32_t got, const std::vector<float>& want) {
+    double sq = 0;
+    for (float v : want) sq += (double) v * v;
+    const float best = *std::max_element(want.begin(), want.end());
+    assert(got >= 0 && got < VOCAB);
+    assert(best - want[(size_t) got] <= 0.2 * std::sqrt(sq / VOCAB));
+}
+
+// Distinct tokens: with one repeated token a wrong position reads the right value.
+std::vector<int> varied_prompt(int n) {
+    std::vector<int> p((size_t) n);
+    for (int i = 0; i < n; ++i) p[(size_t) i] = 1 + (i * 13) % 5000;
+    return p;
+}
+
 struct SyntheticFixture {
     NcArch arch;
     std::unique_ptr<NcModel> model;
     uint8_t* h_embd = nullptr;
 
-    static void fill_q8_split(NcCardW& cw, Q8Split& dst, int n_out, int n_in, float val_scale = 0.01f) {
+    // Pseudo-random weights: with constant ones every prompt gives the same logits, and a wrong or stale state goes unseen.
+    // Both cards draw the same sequence, so tensors that each card holds in full are equal on both.
+    uint64_t rnd = 0;
+    uint64_t next() {
+        rnd ^= rnd << 13;
+        rnd ^= rnd >> 7;
+        rnd ^= rnd << 17;
+        return rnd;
+    }
+    void fill_bytes(uint8_t* p, size_t n) {
+        for (size_t i = 0; i < n; i += 8) {
+            const uint64_t v = next();
+            std::memcpy(p + i, &v, std::min<size_t>(8, n - i));
+        }
+    }
+
+    void fill_q8_split(NcCardW& cw, Q8Split& dst, int n_out, int n_in) {
         int nb = n_in / 32;
         int8_t* dq = nullptr;
         uint16_t* dd = nullptr;
         CK(cudaMalloc(&dq, (size_t) n_out * n_in));
         CK(cudaMalloc(&dd, (size_t) n_out * nb * 2));
-        CK(cudaMemset(dq, 1, (size_t) n_out * n_in));
-        std::vector<uint16_t> hd((size_t) n_out * nb, 0x2400); // small positive fp16
-        (void) val_scale;
+        std::vector<int8_t> hq((size_t) n_out * n_in);
+        fill_bytes(reinterpret_cast<uint8_t*>(hq.data()), hq.size());
+        for (int8_t& v : hq) v = (int8_t) ((v & 15) - 8 + ((v >> 4) & 1));   // -8..8, mean 0
+        CK(cudaMemcpy(dq, hq.data(), hq.size(), cudaMemcpyHostToDevice));
+        std::vector<uint16_t> hd((size_t) n_out * nb, 0x1C00);   // 2^-8: a row has a norm of about 1
         CK(cudaMemcpy(dd, hd.data(), hd.size() * 2, cudaMemcpyHostToDevice));
         cw.dev_allocs.push_back(dq);
         cw.dev_allocs.push_back(dd);
@@ -1845,10 +1912,11 @@ struct SyntheticFixture {
         return d;
     }
 
-    static uint16_t* alloc_f16_const(NcCardW& cw, size_t cnt, float v) {
+    uint16_t* alloc_f16_random(NcCardW& cw, size_t cnt, float amp) {
         uint16_t* d = nullptr;
         CK(cudaMalloc(&d, cnt * 2));
-        std::vector<uint16_t> h(cnt, fp32_to_fp16_host(v));
+        std::vector<uint16_t> h(cnt);
+        for (uint16_t& v : h) v = fp32_to_fp16_host(amp * ((float) (next() >> 40) / (float) (1 << 23) - 1.0f));
         CK(cudaMemcpy(d, h.data(), cnt * 2, cudaMemcpyHostToDevice));
         cw.dev_allocs.push_back(d);
         return d;
@@ -1878,14 +1946,16 @@ struct SyntheticFixture {
             CK(cudaSetDevice(devs[c]));
             NcCardW& cw = model->card(c);
             cw.output_norm  = alloc_f32_const(cw, N, 1.0f);
-            fill_q8_split(cw, cw.output_w, VOCAB_CARD, N);
+            rnd = 0x9E3779B97F4A7C15ull + (uint64_t) c;
+            fill_q8_split(cw, cw.output_w, VOCAB_CARD, N);   // each card has its own half of the vocabulary
+            rnd = 0xD1B54A32D192ED03ull;
             cw.hc_head_read = {{0.33f, 0.33f, 0.34f}};
 
             // Prototype layer weights (aliased across the 40 layers to test full 95B geometry in <1.5 GiB VRAM)
             float* f32_n      = alloc_f32_const(cw, N, 1.0f);
             float* f32_idxd   = alloc_f32_const(cw, IDX_DIM, 1.0f);
             float* f32_lat    = alloc_f32_const(cw, MOE_LATENT, 1.0f);
-            uint16_t* f16_gate = alloc_f16_const(cw, (size_t) NEXP * N, 0.001f);
+            uint16_t* f16_gate = alloc_f16_random(cw, (size_t) NEXP * N, 0.03f);
             float* f32_bias   = alloc_f32_const(cw, NEXP, 0.0f);
             // Bias experts 400..409 slightly so Swap-Pool promotion from host spill -> VRAM is exercised!
             std::vector<float> hb(NEXP, 0.0f);
@@ -1909,8 +1979,8 @@ struct SyntheticFixture {
             fill_q8_split(cw, q8_gdp_o, N, GDP_H_CARD * GDP_V);
             fill_q8_split(cw, q8_gdp_a, GDP_H_CARD, N);
             fill_q8_split(cw, q8_gdp_b, GDP_R * GDP_H_CARD, N);
-            float* f32_conv = alloc_f32_const(cw, (size_t) GDP_C_CARD * GDP_K, 0.01f);
-            float* f32_ssma = alloc_f32_const(cw, GDP_H_CARD, -0.5f);
+            float* f32_conv = alloc_f32_const(cw, (size_t) GDP_C_CARD * GDP_K, 0.25f);
+            float* f32_ssma = alloc_f32_const(cw, GDP_H_CARD, -0.005f);   // slow decay: a wrong state still shows 64 tokens later
             float* f32_dtb  = alloc_f32_const(cw, GDP_H_CARD, 0.1f);
             float* f32_ssmn = alloc_f32_const(cw, GDP_H_CARD * GDP_V, 1.0f);
 
@@ -1932,11 +2002,19 @@ struct SyntheticFixture {
             ec.promote_thresh = 2;
             ec.max_swaps_step = 4;
             CK(cudaMalloc((void**) &ec.d_pool, (size_t) ec.n_vram_slots * EXP_SLOT_BYTES));
-            CK(cudaMemset(ec.d_pool, 0x20, (size_t) ec.n_vram_slots * EXP_SLOT_BYTES));
             CK(cudaHostAlloc((void**) &ec.h_pool, (size_t) ec.n_host_slots * EXP_SLOT_BYTES, cudaHostAllocMapped | cudaHostAllocPortable));
             CK(cudaHostGetDevicePointer((void**) &ec.h_pool_dev, ec.h_pool, 0));
-            std::memset(ec.h_pool, 0x20, (size_t) ec.n_host_slots * EXP_SLOT_BYTES);
             (void) host_slots;
+            // 13 different experts, repeated: weights of a few hundredths
+            constexpr int N_PROTO = 13;
+            std::vector<uint8_t> proto((size_t) N_PROTO * EXP_SLOT_BYTES);
+            fill_bytes(proto.data(), proto.size());
+            for (int e = 0; e < N_PROTO; ++e) {
+                uint8_t* slot = proto.data() + (size_t) e * EXP_SLOT_BYTES;
+                std::memset(slot + EXP_UP_QS_BYTES, 121, EXP_UP_BYTES - EXP_UP_QS_BYTES);
+                std::memset(slot + EXP_UP_BYTES + EXP_DN_QS_BYTES, 119, EXP_SLOT_BYTES - EXP_UP_BYTES - EXP_DN_QS_BYTES);
+            }
+            auto proto_of = [&](int ge) { return proto.data() + (size_t) (ge % N_PROTO) * EXP_SLOT_BYTES; };
 
             ec.exp_to_vslot.assign(ec.total_experts, -1);
             ec.exp_to_hslot.assign(ec.total_experts, -1);
@@ -1951,8 +2029,10 @@ struct SyntheticFixture {
                     ec.slot_to_exp[ge] = ge;
                     ec.h_ep_up[ge] = ec.d_pool + (size_t) ge * EXP_SLOT_BYTES;
                     ec.h_ep_dn[ge] = ec.h_ep_up[ge] + EXP_UP_BYTES;
+                    CK(cudaMemcpy(ec.d_pool + (size_t) ge * EXP_SLOT_BYTES, proto_of(ge), EXP_SLOT_BYTES, cudaMemcpyHostToDevice));
                 } else {
                     int hs = ge - ec.n_vram_slots;
+                    std::memcpy(ec.h_pool + (size_t) hs * EXP_SLOT_BYTES, proto_of(ge), EXP_SLOT_BYTES);
                     ec.exp_to_hslot[ge] = hs;
                     ec.h_ep_up[ge] = ec.h_pool_dev + (size_t) hs * EXP_SLOT_BYTES;
                     ec.h_ep_dn[ge] = ec.h_ep_up[ge] + EXP_UP_BYTES;
@@ -2055,8 +2135,7 @@ void test_dual_gpu_e2e_and_bench(bool do_bench) {
         NcEngine eager_eng(*fx.model, MAX_CTX);
         unsetenv("FNX_DECODE_GRAPH");
         for (int ctx_len : {64, 2560}) {
-            std::vector<int> p(ctx_len, 17);
-            p[0] = 1;
+            const std::vector<int> p = varied_prompt(ctx_len);
             eng.reset();
             eager_eng.reset();
             eng.eval_prompt(p, cancel, nullptr, nullptr);
@@ -2066,9 +2145,7 @@ void test_dual_gpu_e2e_and_bench(bool do_bench) {
                 const float* lg_g = eng.forward_one(tok, true);
                 const float* lg_e = eager_eng.forward_one(tok, true);
                 assert(lg_g != nullptr && lg_e != nullptr);
-                for (int i = 0; i < VOCAB; ++i) {
-                    assert(approx(lg_g[i], lg_e[i], 5e-4, 5e-4));
-                }
+                check_logits("graph vs eager step", lg_g, lg_e);
             }
         }
         std::printf("  [PASS] Eager vs HIP Graph B=1 Decode logit parity (ctx=64 & ctx=2560)\n");
@@ -2076,8 +2153,7 @@ void test_dual_gpu_e2e_and_bench(bool do_bench) {
         // 1c. Speculative verify_batch(B=6) + partial rollback(3) & full accept vs sequential forward_one parity
         const int32_t vtok[6] = {31, 45, 72, 88, 93, 105};
         for (int ctx_len : {64, 2560}) {
-            std::vector<int> p(ctx_len, 17);
-            p[0] = 1;
+            const std::vector<int> p = varied_prompt(ctx_len);
 
             // Case A: Partial accept (keep 3 of 6) + subsequent forward_one(111)
             eng.reset();
@@ -2085,25 +2161,14 @@ void test_dual_gpu_e2e_and_bench(bool do_bench) {
             eng.eval_prompt(p, cancel, nullptr, nullptr);
             eager_eng.eval_prompt(p, cancel, nullptr, nullptr);
             std::vector<std::vector<float>> ref_rows(6);
-            std::vector<int32_t> ref_arg(6, 0);
             for (int t = 0; t < 6; ++t) {
                 const float* rl = eager_eng.forward_one(vtok[t], true);
                 ref_rows[t].assign(rl, rl + VOCAB);
-                int bi = 0; float bv = -INFINITY; bool hf = false;
-                for (int i = 0; i < VOCAB; ++i) {
-                    if (std::isfinite(rl[i]) && (!hf || rl[i] > bv || (rl[i] == bv && i < bi))) {
-                        hf = true; bv = rl[i]; bi = i;
-                    }
-                }
-                ref_arg[t] = bi;
             }
 
             eng.verify_batch(vtok, 6, true);
             for (int t = 0; t < 6; ++t) {
-                const float* vl = eng.verify_logits(t);
-                for (int i = 0; i < VOCAB; ++i) {
-                    assert(approx(vl[i], ref_rows[t][i], 5e-4, 5e-4));
-                }
+                check_logits("verify row vs step", eng.verify_logits(t), ref_rows[t].data());
             }
             eng.rollback_verify(3);
             assert(eng.pos() == ctx_len + 3 && (int) eng.history().size() == ctx_len + 3);
@@ -2114,9 +2179,7 @@ void test_dual_gpu_e2e_and_bench(bool do_bench) {
             for (int t = 0; t < 3; ++t) eager_eng.forward_one(vtok[t], false);
             const float* ref_after_rb = eager_eng.forward_one(111, true);
             const float* got_after_rb = eng.forward_one(111, true);
-            for (int i = 0; i < VOCAB; ++i) {
-                assert(approx(got_after_rb[i], ref_after_rb[i], 5e-4, 5e-4));
-            }
+            check_logits("step after a partial rollback", got_after_rb, ref_after_rb);
 
             // Case B: Full accept verify_batch(need_full_logits=false -> GPU argmax) + subsequent forward_one(111)
             eng.reset();
@@ -2125,36 +2188,28 @@ void test_dual_gpu_e2e_and_bench(bool do_bench) {
             eager_eng.eval_prompt(p, cancel, nullptr, nullptr);
             eng.verify_batch(vtok, 6, false);
             for (int t = 0; t < 6; ++t) {
-                assert(eng.verify_argmax(t) == ref_arg[t]);
+                check_argmax(eng.verify_argmax(t), ref_rows[t]);
             }
             for (int t = 0; t < 6; ++t) eager_eng.forward_one(vtok[t], false);
             const float* ref_full = eager_eng.forward_one(111, true);
             const float* got_full = eng.forward_one(111, true);
-            for (int i = 0; i < VOCAB; ++i) {
-                assert(approx(got_full[i], ref_full[i], 5e-4, 5e-4));
-            }
+            check_logits("step after a full accept", got_full, ref_full);
         }
         std::printf("  [PASS] Dual-GPU verify_batch(B=6) + GPU argmax + GDP rollback_verify(3) logit parity (ctx=64 & ctx=2560)\n");
 
         // 1d. Sweep verify_batch(B = 2, 3, 4, 8) HIP Graph (repeat twice to verify graph replay!) + rollback parity
         const int32_t sweep_toks[8] = {19, 37, 53, 71, 89, 107, 131, 149};
+        // From 2045, B=4 and B=8 cross position 2048: their first rows see fewer tokens than the indexer selects
         for (int B_s : {2, 3, 4, 8}) {
-            for (int ctx_len : {64, 2560}) {
-                std::vector<int> p(ctx_len, 17);
-                p[0] = 1;
+            for (int ctx_len : {64, 2045, 2560}) {
+                const std::vector<int> p = varied_prompt(ctx_len);
 
                 eager_eng.reset();
                 eager_eng.eval_prompt(p, cancel, nullptr, nullptr);
-                std::vector<int32_t> ref_arg((size_t) B_s, 0);
+                std::vector<std::vector<float>> ref_rows((size_t) B_s);
                 for (int t = 0; t < B_s; ++t) {
                     const float* rl = eager_eng.forward_one(sweep_toks[t], true);
-                    int bi = 0; float bv = -INFINITY; bool hf = false;
-                    for (int i = 0; i < VOCAB; ++i) {
-                        if (std::isfinite(rl[i]) && (!hf || rl[i] > bv || (rl[i] == bv && i < bi))) {
-                            hf = true; bv = rl[i]; bi = i;
-                        }
-                    }
-                    ref_arg[(size_t) t] = bi;
+                    ref_rows[(size_t) t].assign(rl, rl + VOCAB);
                 }
 
                 // Capture verify graph on pass 0, then replay captured graph on pass 1!
@@ -2163,7 +2218,7 @@ void test_dual_gpu_e2e_and_bench(bool do_bench) {
                     eng.eval_prompt(p, cancel, nullptr, nullptr);
                     eng.verify_batch(sweep_toks, B_s, false);
                     for (int t = 0; t < B_s; ++t) {
-                        assert(eng.verify_argmax(t) == ref_arg[(size_t) t]);
+                        check_argmax(eng.verify_argmax(t), ref_rows[(size_t) t]);
                     }
                     const int keep = std::max(1, B_s / 2);
                     eng.rollback_verify(keep);
@@ -2172,13 +2227,11 @@ void test_dual_gpu_e2e_and_bench(bool do_bench) {
                     for (int t = 0; t < keep; ++t) eager_eng.forward_one(sweep_toks[t], false);
                     const float* ref_next = eager_eng.forward_one(163, true);
                     const float* got_next = eng.forward_one(163, true);
-                    for (int i = 0; i < VOCAB; ++i) {
-                        assert(approx(got_next[i], ref_next[i], 5e-4, 5e-4));
-                    }
+                    check_logits("step after a sweep rollback", got_next, ref_next);
                 }
             }
         }
-        std::printf("  [PASS] Dual-GPU verify_batch(B=2,3,4,8) HIP Graph capture+replay + GDP replay_all parity (ctx=64 & ctx=2560)\n");
+        std::printf("  [PASS] Dual-GPU verify_batch(B=2,3,4,8) HIP Graph capture+replay + GDP replay_all parity (ctx=64, across 2048 & ctx=2560)\n");
     }
 
     if (!do_bench) return;
@@ -2908,24 +2961,120 @@ void test_phase3_elastic_kv_and_cpu_experts() {
     unsetenv("FNX_CPU_EXPERTS");
     unsetenv("FNX_PREFIX_CACHE");
 
-    auto cmp_logits = [&](const std::vector<float>& a, const std::vector<float>& b) -> double {
-        double max_rel = 0.0;
-        for (int i = 0; i < VOCAB; ++i) {
-            const double d = std::fabs((double) a[i] - (double) b[i]) / (1.0 + std::fabs((double) a[i]));
-            if (d > max_rel) max_rel = d;
-        }
-        return max_rel;
-    };
-    const double d_dec = cmp_logits(ref_dec, got_dec);
-    const double d_ver = cmp_logits(ref_ver, got_ver);
-    const int arg_rd = (int) (std::max_element(ref_dec.begin(), ref_dec.end()) - ref_dec.begin());
-    const int arg_gd = (int) (std::max_element(got_dec.begin(), got_dec.end()) - got_dec.begin());
-    std::printf("  [DIAG] CPU experts done=%llu dec_rel=%.5f ver_rel=%.5f arg=%d/%d\n",
-                (unsigned long long) cpu_done, d_dec, d_ver, arg_rd, arg_gd);
     check_or_die(cpu_done > 0, "FNX_CPU_EXPERTS=1 executed 0 CPU experts");
-    check_or_die(d_dec < 0.03 && d_ver < 0.03, "FNX_CPU_EXPERTS=1 logit mismatch vs GPU path");
-    std::printf("  [PASS] Phase 3 Dual-GPU FNX_CPU_EXPERTS=1 (AVX-512 VNNI mailbox, done=%llu, dec=%.5f, ver=%.5f)\n",
-                (unsigned long long) cpu_done, d_dec, d_ver);
+    check_logits("CPU experts, step", got_dec.data(), ref_dec.data());
+    check_logits("CPU experts, verify row", got_ver.data(), ref_ver.data());
+    std::printf("  [PASS] Phase 3 Dual-GPU FNX_CPU_EXPERTS=1 (AVX-512 VNNI mailbox, done=%llu)\n", (unsigned long long) cpu_done);
+}
+
+// The checkpoint that eval_prompt takes inside a pass holds the state a pass that stops there leaves behind,
+// and the prompt continues from it alike whether the KV comes from host memory or is still on the cards.
+void test_checkpoint_inside_a_pass() {
+    int ndev = 0;
+    CK(cudaGetDeviceCount(&ndev));
+    if (ndev < 2) {
+        std::printf("  [SKIP] checkpoint inside a pass requires 2 GPUs\n");
+        return;
+    }
+    constexpr int MAX_CTX = 512;
+    size_t free_b = 0, total_b = 0;
+    CK(cudaSetDevice(0));
+    CK(cudaMemGetInfo(&free_b, &total_b));
+    const size_t avail_for_pool = (free_b > ((size_t) 5 << 30)) ? (free_b - ((size_t) 5 << 30)) : (free_b / 2);
+    SyntheticFixture fx(std::max(1024, std::min(11500, (int) (avail_for_pool / EXP_SLOT_BYTES))), 0, MAX_CTX);
+    fx.model->init_test_mtp();
+    for (int c = 0; c < NCARD; ++c) fx.model->card(c).ecache.promote_on = false;
+
+    std::vector<int> p1(256), p2;
+    for (int i = 0; i < 256; ++i) p1[(size_t) i] = 1 + (i * 13) % 5000;
+    p2 = p1;
+    for (int i = 192; i < 256; ++i) p2[(size_t) i] = 6000 + i;
+    std::atomic<bool> cancel{false};
+
+    struct Out {
+        std::vector<float> lg;
+        std::vector<int> drafts;
+    };
+    auto finish = [](NcEngine& eng) {
+        Out o;
+        const float* lg = eng.forward_one(99, true);
+        o.lg.assign(lg, lg + VOCAB);
+        eng.mtp_draft(99, 3, o.drafts);
+        return o;
+    };
+    // conv state, recurrent state and draft hidden state of the checkpoint at 192, for both cards
+    using Parts = std::array<std::vector<float>, 3>;
+    auto checkpoint = [&](NcEngine& eng) {
+        const auto hit = eng.prefix_cache()->lookup(p2.data(), 193);
+        assert(hit.checkpoint != nullptr && hit.matched_tokens == 192);
+        const size_t n_gdp = (size_t) fx.model->arch().n_gdp_layers;
+        const size_t conv = n_gdp * 3 * GDP_C_CARD, state = n_gdp * GDP_H_CARD * GDP_D * GDP_V;
+        const uint8_t* src = hit.checkpoint->state_bytes.data();
+        assert(hit.checkpoint->state_bytes.size() == NCARD * (conv * 4 + state * 2 + N * 4));
+        Parts out;
+        for (int c = 0; c < NCARD; ++c) {
+            const float* f = reinterpret_cast<const float*>(src);
+            out[0].insert(out[0].end(), f, f + conv);
+            src += conv * 4;
+            for (size_t i = 0; i < state; ++i) out[1].push_back(nc_bf16_to_f32(reinterpret_cast<const uint16_t*>(src)[i]));
+            src += state * 2;
+            f = reinterpret_cast<const float*>(src);
+            out[2].insert(out[2].end(), f, f + N);
+            src += N * 4;
+        }
+        return out;
+    };
+    auto rel = [](const std::vector<float>& a, const std::vector<float>& b) {
+        double err = 0, sq = 0;
+        for (size_t i = 0; i < a.size(); ++i) {
+            err += ((double) a[i] - b[i]) * ((double) a[i] - b[i]);
+            sq += (double) a[i] * a[i];
+        }
+        return std::sqrt(err / sq);
+    };
+
+    setenv("FNX_PREFIX_CACHE", "1", 1);
+    setenv("FNX_PREFIX_CACHE_MIB", "256", 1);
+    {
+        NcEngine eng(*fx.model, MAX_CTX);
+        eng.reset();
+        eng.forward_batch(p2.data(), 192, false);
+        eng.save_decode_checkpoint();
+        eng.forward_batch(p2.data() + 192, 64, true);
+        // the page before the checkpoint is only saved once the draft model has passed it
+        eng.save_decode_checkpoint();
+        const Parts want = checkpoint(eng);
+        const Out two = finish(eng);
+
+        eng.clear_prefix_cache();
+        eng.reset();
+        assert(eng.eval_prompt(p2, cancel, nullptr, nullptr) == 0);
+        const Parts got = checkpoint(eng);
+        const Out one = finish(eng);
+
+        eng.reset();
+        assert(eng.eval_prompt(p2, cancel, nullptr, nullptr) == 192);
+        const Out host = finish(eng);
+        // decode on with a rejected draft, then send p1 and p2: both go back to 192 with the KV on the cards
+        const int32_t v[4] = {99, 5, 6, 7};
+        eng.verify_batch(v, 4, true);
+        eng.rollback_and_mtp_sync(2, v, 1, false);
+        assert(eng.eval_prompt(p1, cancel, nullptr, nullptr) == 192);
+        assert(eng.eval_prompt(p2, cancel, nullptr, nullptr) == 192);
+        const Out live = finish(eng);
+
+        std::fprintf(stderr, "  [DIAG] checkpoint in a pass, relative rms error: conv %.2g, state %.2g, draft %.2g; logits one pass %.2g, restored %.2g, rewound %.2g\n",
+                     rel(want[0], got[0]), rel(want[1], got[1]), rel(want[2], got[2]),
+                     rel(two.lg, one.lg), rel(two.lg, host.lg), rel(two.lg, live.lg));
+        for (int k = 0; k < 3; ++k) assert(rel(want[(size_t) k], got[(size_t) k]) < 0.05);
+        for (const Out* o : {&one, &host, &live}) {
+            check_logits("prompt with a checkpoint inside", o->lg.data(), two.lg.data());
+            assert(o->drafts.size() == 3);
+        }
+    }
+    unsetenv("FNX_PREFIX_CACHE");
+    unsetenv("FNX_PREFIX_CACHE_MIB");
+    std::printf("  [PASS] A checkpoint inside a prefill pass equals one at its end, and restores from host memory and on the cards\n");
 }
 
 void test_phase4_prefix_cache_parity() {
@@ -2985,13 +3134,62 @@ void test_phase4_prefix_cache_parity() {
     unsetenv("FNX_PREFIX_CACHE");
     unsetenv("FNX_PREFIX_CACHE_MIB");
 
-    double max_abs = 0.0;
-    for (int i = 0; i < VOCAB; ++i) max_abs = std::max(max_abs, (double) std::fabs(cold_lg[i] - hit_lg[i]));
-    const int arg_c = (int) (std::max_element(cold_lg.begin(), cold_lg.end()) - cold_lg.begin());
-    const int arg_h = (int) (std::max_element(hit_lg.begin(), hit_lg.end()) - hit_lg.begin());
-    std::printf("  [DIAG] prefix_cache arg=%d/%d max_abs=%.6f\n", arg_c, arg_h, max_abs);
-    check_or_die(arg_c == arg_h && max_abs < 0.05, "prefix cache restored logits mismatch vs cold");
-    std::printf("  [PASS] Phase 4 Dual-GPU 64-tok Radix Prefix Cache (192 reused + MTP, max_abs=%.5f)\n", max_abs);
+    check_logits("prefix cache hit vs cold", hit_lg.data(), cold_lg.data());
+    std::printf("  [PASS] Phase 4 Dual-GPU 64-tok Radix Prefix Cache (192 reused + MTP)\n");
+}
+
+// One card fails in a forward pass that the other card runs: the next request has to work and score as before.
+void test_recovery_after_a_one_card_error(int rounds) {   // about 10 s a round: card 0 waits that long for card 1
+    int ndev = 0;
+    CK(cudaGetDeviceCount(&ndev));
+    if (ndev < 2) {
+        std::printf("  [SKIP] one-card error recovery requires 2 GPUs\n");
+        return;
+    }
+    constexpr int MAX_CTX = 512;
+    size_t free_b = 0, total_b = 0;
+    CK(cudaSetDevice(0));
+    CK(cudaMemGetInfo(&free_b, &total_b));
+    const size_t avail_for_pool = (free_b > ((size_t) 5 << 30)) ? (free_b - ((size_t) 5 << 30)) : (free_b / 2);
+    SyntheticFixture fx(std::max(1024, std::min(11500, (int) (avail_for_pool / EXP_SLOT_BYTES))), 0, MAX_CTX);
+    fx.model->init_test_mtp();
+    for (int c = 0; c < NCARD; ++c) fx.model->card(c).ecache.promote_on = false;
+    setenv("FNX_PREFIX_CACHE", "0", 1);
+    NcEngine eng(*fx.model, MAX_CTX);
+    unsetenv("FNX_PREFIX_CACHE");
+
+    std::vector<int> p(100);
+    for (int i = 0; i < 100; ++i) p[(size_t) i] = 1 + (i * 13) % 5000;
+    std::atomic<bool> cancel{false};
+    auto score = [&]() {
+        eng.eval_prompt(p, cancel, nullptr, nullptr);
+        eng.forward_one(7, true);
+        const float* lg = eng.forward_one(9, true);
+        return std::vector<float>(lg, lg + VOCAB);
+    };
+    const std::vector<float> before = score();
+    for (int round = 0; round < rounds; ++round) {
+        g_fault_card1_forward.store(true);
+        bool threw = false;
+        try {
+            eng.forward_one(11, true);
+        } catch (const std::exception&) {
+            threw = true;
+        }
+        std::vector<float> after;
+        std::string err;
+        try {
+            after = score();
+        } catch (const std::exception& e) {
+            err = e.what();
+        }
+        if (!threw || after.empty()) {
+            std::fprintf(stderr, "  [FAIL] after a one-card error (round %d): threw=%d %s\n", round, (int) threw, err.c_str());
+            std::exit(1);
+        }
+        check_logits("after a one-card error", after.data(), before.data());
+    }
+    std::printf("  [PASS] The engine works again after an error on one card\n");
 }
 
 }  // namespace
@@ -3002,6 +3200,14 @@ int main(int argc, char** argv) {
     for (int i = 1; i < argc; ++i) {
         if (std::string(argv[i]) == "--bench") do_bench = true;
         if (std::string(argv[i]) == "--mtp-only") mtp_only = true;
+        if (std::string(argv[i]) == "--recovery-only") {
+            test_recovery_after_a_one_card_error(2);
+            return 0;
+        }
+        if (std::string(argv[i]) == "--checkpoint-only") {
+            test_checkpoint_inside_a_pass();
+            return 0;
+        }
     }
     int ndev = 0;
     CK(cudaGetDeviceCount(&ndev));
@@ -3020,6 +3226,8 @@ int main(int argc, char** argv) {
         test_dual_gpu_mtp();
         test_phase3_elastic_kv_and_cpu_experts();
         test_phase4_prefix_cache_parity();
+        test_checkpoint_inside_a_pass();
+        test_recovery_after_a_one_card_error(1);
     }
     std::printf("All split_nemochonk_gpu_test kernel parity checks passed!\n");
     return 0;

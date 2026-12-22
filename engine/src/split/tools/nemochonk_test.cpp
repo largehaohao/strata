@@ -3,6 +3,7 @@
 // GDP (r=3, d=128, v=64) batched vs sequential equivalence, Latent MoE router + 2-card MXFP4 split,
 // ExpertCache batch deduplication & CLOCK eviction, protocol CSV parsing, and GGUF T_MXFP4 type info.
 #include <algorithm>
+#undef NDEBUG   // the checks below are assert(): a Release build must not drop them
 #include <cassert>
 #include <cmath>
 #include <cstdint>
@@ -19,6 +20,7 @@
 #include "nc_cpu_mxfp4.hpp"
 #include "nc_engine.hpp"
 #include "nc_prefix_cache.hpp"
+#include "nc_sampler.hpp"
 #include "nc_spec_policy.hpp"
 
 using namespace fnx::nc;
@@ -388,6 +390,20 @@ void test_spec_policy_and_drafters() {
     auto p2 = pred.propose(2, 1000);
     assert(p2.size() == 2 && p2[0] == 8 && p2[1] == 9);
 
+    // The serve loop's own order: commit x, begin(x); after a mismatch the reply's last token is the one not yet read
+    {
+        NcPredCursor c;
+        c.set_prediction({1, 2, 3, 4, 5, 6, 7, 8, 9, 10});
+        c.note_token(1);
+        c.begin(1);
+        const auto a = c.propose(2, 1000);
+        if (!(a.size() == 2 && a[0] == 2 && a[1] == 3)) { std::fprintf(stderr, "  [FAIL] PRED: no draft after the first token\n"); std::exit(1); }
+        c.note_token(99);
+        c.realign({1, 99, 5, 6, 7}, 0);
+        const auto b = c.propose(2, 1000);
+        if (!(b.size() == 2 && b[0] == 8 && b[1] == 9)) { std::fprintf(stderr, "  [FAIL] PRED: realigned draft is shifted\n"); std::exit(1); }
+    }
+
     // 3. NcSpecPolicy: cost interpolation, 8-bin updates, renewal-reward stop gating
     NcSpecPolicy pol;
     std::vector<float> probs = {0.95f, 0.20f};
@@ -565,13 +581,49 @@ void test_prefix_cache() {
     const float vals[3] = {0.0f, 1.25f, -3.5f};
     for (float v : vals) chk(std::fabs(nc_bf16_to_f32(nc_f32_to_bf16(v)) - v) < 0.02f, "bf16 roundtrip failed");
 
+    // Old checkpoints must be evicted when stale instead of starving active KV pages down to Page 0
+    {
+        NcPrefixCache c2(16384);  // 16 KiB budget
+        std::vector<int32_t> active(256);
+        std::iota(active.begin(), active.end(), 1);
+        auto ha = NcPrefixCache::compute_page_hashes(active.data(), (int) active.size());
+        for (int i = 3; i >= 0; --i) c2.put_page(ha[i], std::vector<uint8_t>(1024, (uint8_t) i));
+        c2.put_checkpoint(ha[2], 192, std::vector<uint8_t>(2048, 0xAA));
+        // Flood with 12 stale checkpoints across other branches (each 2048 B -> 24 KiB > 16 KiB budget)
+        for (int k = 0; k < 12; ++k) {
+            c2.touch_prefix(active.data(), 192);
+            c2.put_checkpoint(0xCAFE0000ULL + (uint64_t) k, 64, std::vector<uint8_t>(2048, (uint8_t) k));
+        }
+        chk(c2.used_bytes() <= c2.max_bytes(), "checkpoint flood exceeded budget");
+        auto active_hit = c2.lookup(active.data(), (int) active.size());
+        chk(active_hit.matched_tokens == 192 && active_hit.checkpoint != nullptr,
+            "stale checkpoints starved active prefix pages/checkpoint");
+    }
+
+    // Evicting an anchor page co-evicts its now-unreachable checkpoint cleanly
+    {
+        NcPrefixCache c3(8192);
+        std::vector<int32_t> br(256);
+        std::iota(br.begin(), br.end(), 5000);
+        auto hb = NcPrefixCache::compute_page_hashes(br.data(), (int) br.size());
+        for (int i = 3; i >= 0; --i) c3.put_page(hb[i], std::vector<uint8_t>(1024, (uint8_t) i));
+        c3.put_checkpoint(hb[3], 256, std::vector<uint8_t>(2048, 0x55));  // page 3 anchors ckpt
+        // Push newer pages so branch tail (hb[3]) gets evicted
+        for (int k = 0; k < 8; ++k) {
+            c3.put_page(0xBEEF0000ULL + (uint64_t) k, std::vector<uint8_t>(1024, (uint8_t) k));
+        }
+        chk(!c3.has_page(hb[3]) && !c3.has_checkpoint(hb[3]),
+            "evicting anchor page should co-evict unreachable checkpoint");
+        chk(c3.used_bytes() <= c3.max_bytes(), "co-eviction budget mismatch");
+    }
+
     // LRU eviction respects byte cap
     for (int k = 0; k < 40; ++k) {
         std::vector<uint8_t> dummy(1024, (uint8_t) k);
         cache.put_page(0xDEAD0000ULL + (uint64_t) k, std::move(dummy));
     }
     chk(cache.used_bytes() <= cache.max_bytes(), "prefix cache exceeded max_bytes");
-    std::printf("  [PASS] NcPrefixCache (64-tok rolling hash, branching CoW, BF16, LRU cap)\n");
+    std::printf("  [PASS] NcPrefixCache (64-tok rolling hash, branching CoW, BF16, unified LRU cap)\n");
 }
 
 void test_sample_params_default_greedy() {
@@ -581,6 +633,75 @@ void test_sample_params_default_greedy() {
     assert(sp.presence_penalty == 0.0f);
     assert(sp.frequency_penalty == 0.0f);
     std::printf("  [PASS] SampleParams defaults to greedy (temp=0.0, penalties neutral)\n");
+}
+
+// Every token comes up as often as its probability says, whether or not a drafted token is tested first.
+void test_sampler_distribution() {
+    constexpr int V = 100, DRAWS = 40000;
+    std::mt19937 gen(5);
+    std::normal_distribution<float> nd(0.0f, 2.0f);
+    std::vector<float> lg((size_t) V);
+    for (float& v : lg) v = nd(gen);
+    lg[7]  = -INFINITY;
+    lg[21] = std::numeric_limits<float>::quiet_NaN();
+    lg[40] = 6.0f;
+    const std::vector<int> hist = {40, 3, 40, 12, 99};
+
+    struct Case { float temp, top_p, min_p; int top_k; float rep, pres, freq; };
+    for (const Case& cs : {Case{1.0f, 1.0f, 0.0f, 0, 1, 0, 0}, Case{0.7f, 0.95f, 0.0f, 0, 1, 0, 0}, Case{0.7f, 0.9f, 0.0f, 20, 1, 0, 0},
+                           Case{1.0f, 1.0f, 0.05f, 0, 1, 0, 0}, Case{1.3f, 0.8f, 0.01f, 30, 1.2f, 0.3f, 0.2f}}) {
+        SampleParams sp;
+        sp.temperature = cs.temp; sp.top_p = cs.top_p; sp.min_p = cs.min_p; sp.top_k = cs.top_k;
+        sp.repeat_penalty = cs.rep; sp.presence_penalty = cs.pres; sp.frequency_penalty = cs.freq;
+
+        // The definition, step by step over the fully sorted vocabulary
+        std::vector<std::pair<double, int>> c;
+        for (int t = 0; t < V; ++t) {
+            double v = lg[(size_t) t];
+            if (!std::isfinite(v)) continue;
+            const int n = (int) std::count(hist.begin(), hist.end(), t);
+            if (n > 0) v = (v > 0 ? v / cs.rep : v * cs.rep) - cs.pres - cs.freq * n;
+            c.push_back({v / cs.temp, t});
+        }
+        std::sort(c.rbegin(), c.rend());
+        const double top = c[0].first;
+        double sum = 0;
+        for (auto& x : c) x.first = std::exp(x.first - top);
+        while (c.back().first < cs.min_p) c.pop_back();
+        if (cs.top_k > 0 && (int) c.size() > cs.top_k) c.resize((size_t) cs.top_k);
+        for (const auto& x : c) sum += x.first;
+        size_t keep = 0;
+        double cum = 0;
+        while (keep < c.size() && cum < cs.top_p * sum) cum += c[keep++].first;
+        c.resize(keep);
+        std::vector<double> prob((size_t) V, 0.0);
+        for (const auto& x : c) prob[(size_t) x.second] = x.first / cum;
+
+        NcSampler smp;
+        for (int draft : {-1, 40, c[c.size() / 2].second, 7}) {
+            std::mt19937_64 rng(11);
+            std::vector<int> cnt((size_t) V, 0);
+            for (int i = 0; i < DRAWS; ++i) {
+                bool acc = false;
+                const int y = smp.sample(lg.data(), V, sp, hist.data(), (int) hist.size(), rng, draft, acc);
+                assert(y >= 0 && y < V && acc == (y == draft));
+                ++cnt[(size_t) y];
+            }
+            for (int t = 0; t < V; ++t) {
+                const double p = prob[(size_t) t], f = (double) cnt[(size_t) t] / DRAWS;
+                if (p == 0.0) assert(cnt[(size_t) t] == 0);
+                assert(std::fabs(f - p) <= 5.0 * std::sqrt(p * (1.0 - p) / DRAWS) + 4.0 / DRAWS);
+            }
+        }
+    }
+
+    NcSampler smp;
+    std::mt19937_64 rng(1);
+    bool acc = false;
+    const SampleParams greedy;
+    assert(smp.sample(lg.data(), V, greedy, nullptr, 0, rng, 40, acc) == 40 && acc);
+    const std::vector<float> none((size_t) V, -INFINITY);
+    assert(smp.sample(none.data(), V, greedy, nullptr, 0, rng, 5, acc) == 0 && !acc);
 }
 
 }  // namespace
@@ -601,6 +722,7 @@ int main() {
     test_cpu_mxfp4_avx512_vnni();
     test_prefix_cache();
     test_sample_params_default_greedy();
+    test_sampler_distribution();
     std::printf("All split_nemochonk_test checks passed!\n");
     return 0;
 }
