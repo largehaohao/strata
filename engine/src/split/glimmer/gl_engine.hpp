@@ -24,7 +24,7 @@ namespace fnx::gl {
 namespace kernels { struct RowMap; }
 
 struct SampleParams {
-    float temperature       = 1.0f;
+    float temperature       = 0.0f;   // greedy: the server leaves the key out for temperature 0
     float top_p             = 0.95f;
     float min_p             = 0.0f;
     int   top_k             = 64;
