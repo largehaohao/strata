@@ -613,6 +613,26 @@ inline void dequant_row_generic(uint32_t ggml_type, const uint8_t* src, float* d
     }
 }
 
+// Nearest BF16, ties to even.
+inline uint16_t f32_to_bf16(float x) {
+    uint32_t u = 0;
+    std::memcpy(&u, &x, sizeof(u));
+    if ((u & 0x7fffffffu) > 0x7f800000u) return (uint16_t) ((u >> 16) | 64u);
+    return (uint16_t) ((u + 0x7fffu + ((u >> 16) & 1u)) >> 16);
+}
+
+// One row of any type is_supported_dequant_type accepts, as the BF16 the DFlash-2 selector kernel reads.
+// A BF16 row is copied bit for bit.
+inline void dequant_row_bf16(uint32_t ggml_type, const uint8_t* src, uint16_t* dst, int n) {
+    if (ggml_type == 30) {
+        std::memcpy(dst, src, (size_t) n * sizeof(uint16_t));
+        return;
+    }
+    std::vector<float> f((size_t) n);
+    dequant_row_generic(ggml_type, src, f.data(), n);
+    for (int i = 0; i < n; ++i) dst[i] = f32_to_bf16(f[(size_t) i]);
+}
+
 // Muse-Glimmer applies weightless RMSNorm directly to input token embeddings
 // (replaces sqrt(hidden_size) scaling used by Gemma-family models).
 inline void apply_rms_norm_unit(float* x, int n, float eps) {

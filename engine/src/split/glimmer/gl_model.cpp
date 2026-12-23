@@ -369,8 +369,14 @@ void GlModel::load_card(int c, const fnx::Gguf& g, const fnx::Gguf* df_g) {
             add_mat_full(cw.df_sel_hidden, df_g->t("selector_hidden.weight"), DF_N, DF_SEL_RANK);
             t_sel_pred = &df_g->t("selector_predecessor.weight");
             t_sel_succ = &df_g->t("selector_successor.weight");
-            if (t_sel_pred->type != fnx::T_BF16 || t_sel_succ->type != fnx::T_BF16) {
-                throw std::runtime_error("gl_model: DFlash-2 selector_predecessor/successor must be BF16");
+            for (const fnx::Tensor* t : {t_sel_pred, t_sel_succ}) {
+                if (!is_supported_dequant_type(t->type)) {
+                    throw std::runtime_error("gl_model: unsupported DFlash-2 selector ggml_type=" +
+                                             std::to_string(t->type) + " for " + t->name);
+                }
+                if ((int) t->ne[0] != DF_SEL_RANK || (int) t->nrows() != VOCAB) {
+                    throw std::runtime_error("gl_model: bad DFlash-2 selector shape for " + t->name);
+                }
             }
             const size_t sel_bytes = (size_t) VOCAB * DF_SEL_RANK * sizeof(uint16_t);
             sel_pred_off = plan.reserve(sel_bytes);
@@ -413,10 +419,16 @@ void GlModel::load_card(int c, const fnx::Gguf& g, const fnx::Gguf* df_g) {
         const size_t sel_bytes = (size_t) VOCAB * DF_SEL_RANK * sizeof(uint16_t);
         cw.df_sel_pred = reinterpret_cast<uint16_t*>(base + sel_pred_off);
         cw.df_sel_succ = reinterpret_cast<uint16_t*>(base + sel_succ_off);
-        gl_ck(cudaMemcpy(cw.df_sel_pred, t_sel_pred->data, sel_bytes, cudaMemcpyHostToDevice),
-              "cudaMemcpy(df_sel_pred)");
-        gl_ck(cudaMemcpy(cw.df_sel_succ, t_sel_succ->data, sel_bytes, cudaMemcpyHostToDevice),
-              "cudaMemcpy(df_sel_succ)");
+        // The selector kernel reads BF16; a fully quantized drafter (Q4_0) stores these tables quantized.
+        std::vector<uint16_t> host((size_t) VOCAB * DF_SEL_RANK);
+        auto upload = [&](uint16_t* dst, const fnx::Tensor& t, const char* what) {
+            const size_t rb = t.row_bytes();
+            for (int r = 0; r < VOCAB; ++r)
+                dequant_row_bf16(t.type, t.data + (size_t) r * rb, host.data() + (size_t) r * DF_SEL_RANK, DF_SEL_RANK);
+            gl_ck(cudaMemcpy(dst, host.data(), sel_bytes, cudaMemcpyHostToDevice), what);
+        };
+        upload(cw.df_sel_pred, *t_sel_pred, "cudaMemcpy(df_sel_pred)");
+        upload(cw.df_sel_succ, *t_sel_succ, "cudaMemcpy(df_sel_succ)");
     }
 
     std::fprintf(stderr, "[glimmer] card %d (dev %d): loaded %.2f GiB static weights%s\n",

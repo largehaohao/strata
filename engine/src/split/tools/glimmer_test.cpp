@@ -193,6 +193,18 @@ void test_dequant_all_types() {
             CHECK_NEAR(out[i], -6.0f, 1e-4f);
             CHECK_NEAR(out[i + 16], 4.0f, 1e-4f);
         }
+        // The same block as BF16, the way the loader stores a Q4_0 DFlash-2 selector table
+        uint16_t bf[32] = {};
+        dequant_row_bf16(2, blk, bf, 32);
+        for (int i = 0; i < 16; ++i) {
+            CHECK(bf[i] == 0xC0C0u);       // -6.0
+            CHECK(bf[i + 16] == 0x4080u);  // 4.0
+        }
+        // BF16 rows pass through bit for bit
+        const uint16_t src[4] = {0x3F80u, 0xC000u, 0x0001u, 0x7FC1u};
+        uint16_t same[4] = {};
+        dequant_row_bf16(30, reinterpret_cast<const uint8_t*>(src), same, 4);
+        CHECK(std::memcmp(src, same, sizeof(src)) == 0);
     }
 
     // 5. Synthetic Q5_0 block: d=1.0, qh=0xFFFF0000 (hi16 have bit 4 set, lo16 clear), qs=0x00
