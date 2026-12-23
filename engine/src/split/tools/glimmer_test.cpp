@@ -60,36 +60,44 @@ void test_tp_geometry() {
     CHECK(arch.sw_pattern[3] == 0);
     CHECK(arch.sw_pattern[51] == 0);
 
-    // KV rows: the context plus one draft block behind its last token, in whole tiles of 16
-    CHECK(kv_rows(131072) == 131072 + DF_BLOCK_SIZE);
-    CHECK(kv_rows(1000) >= 1000 + DF_BLOCK_SIZE && kv_rows(1000) % 16 == 0);
+    // KV rows: the context plus one verify pass behind its last token, in whole tiles of 16
+    CHECK(kv_rows(131072) == 131072 + MAX_VERIFY_B);
+    CHECK(kv_rows(1000) >= 1000 + MAX_VERIFY_B && kv_rows(1000) % 16 == 0);
 
-    // Verify plan: every row of a sure block, none behind a hopeless first draft, a cut where the confidence collapses
+    // Verify plan: every row of a sure path, none behind a hopeless first draft, a cut where the confidence collapses
     {
-        const auto block = [](auto&& conf) {
-            DraftBlock d{};
-            for (int i = 0; i < DF_BLOCK_SIZE; ++i) {
-                d.id[i] = 100 + i; d.conf[i] = conf(i);
-                for (int k = 0; k < DF_ALTS; ++k) { d.alt_id[i][k] = 1000 + 10 * i + k; d.alt_conf[i][k] = (1.0f - d.conf[i]) * (k == 0 ? 0.8f : 0.05f); }
-            }
+        // Candidate 0 of every position holds with conf(r), candidate 1 has most of the rest, whatever stands before them. Without
+        // confidence all candidates are alike.
+        const auto table = [](auto&& conf) {
+            DraftTable d{};
+            for (int r = 0; r < DF_DRAFT_K; ++r)
+                for (int j = 0; j < DF_SEL_TOPK; ++j) {
+                    d.id[r][j] = 100 * (j + 1) + r;
+                    const float c = conf(r), p = c < 0.1f ? 1.0f / 16.0f : j == 0 ? c : (1.0f - c) * (j == 1 ? 0.9f : 0.1f / 14.0f);
+                    for (int i = 0; i < DF_SEL_TOPK; ++i) d.score[r][i][j] = p > 0.0f ? std::log(p) : -1e30f;
+                }
             return d;
         };
-        const DraftBlock sure = block([](int) { return 1.0f; }), none = block([](int) { return 0.0f; });
-        const DraftBlock cut = block([](int i) { return i < 6 ? 1.0f : 0.01f; }), open = block([](int i) { return i == 2 ? 0.5f : 0.98f; });
-        CHECK(plan_verify(sure, DF_BLOCK_SIZE, false).rows == DF_BLOCK_SIZE);
-        CHECK(plan_verify(none, DF_BLOCK_SIZE, false).rows == 1);
-        CHECK(plan_verify(cut, DF_BLOCK_SIZE, false).rows == 6);
-        CHECK(plan_verify(sure, 3, true).rows == 3);
-        CHECK(plan_verify(sure, 1, true).rows == 1);
-        // The uncertain draft 2 gets its runner-up as an extra row: at draft 2's position, reached from main row 1 only.
-        const VerifyPlan p = plan_verify(open, DF_BLOCK_SIZE, true);
-        CHECK(p.rows <= MAX_VERIFY_B && p.n_main > 2 && p.rows > p.n_main);
-        const int alt = p.child(1, 1020);
-        CHECK(alt >= p.n_main && p.at[alt] == 2);
-        CHECK(p.child(1, 102) == 2 && p.child(0, 1020) == -1 && p.child(1, 5) == -1 && p.child(alt, 103) == -1);
-        CHECK(p.has_child(1) && !p.has_child(alt) && !p.has_child(p.rows - 1));
-        for (int r = 0; r < p.n_main; ++r) CHECK(p.at[r] == r && p.token[r] == 100 + r);
-        for (int r = p.n_main; r < p.rows; ++r) CHECK(p.at[r] >= 1 && p.at[r] <= p.n_main);
+        const DraftTable sure = table([](int) { return 1.0f; }), open = table([](int r) { return r == 1 ? 0.55f : 0.98f; });
+        const DraftTable cut = table([](int r) { return r < 5 ? 1.0f : 0.0f; });
+        const auto plan = [](const DraftTable& d, int rows, int depth, bool tree) { return plan_verify(d, 7, rows, depth, tree); };
+        CHECK(plan(sure, MAX_VERIFY_B, DF_DRAFT_K, false).rows == DF_BLOCK_SIZE);
+        CHECK(plan(sure, MAX_VERIFY_B, DF_DRAFT_K, true).rows == DF_BLOCK_SIZE);
+        CHECK(plan(sure, 3, DF_DRAFT_K, true).rows == 3);
+        CHECK(plan(sure, 1, DF_DRAFT_K, true).rows == 1);
+        CHECK(plan(sure, MAX_VERIFY_B, 4, true).rows == 5);
+        CHECK(plan(cut, MAX_VERIFY_B, DF_DRAFT_K, false).rows == 6);
+        // The uncertain draft 1 gets its runner-up as well, and that path goes on.
+        const VerifyPlan p = plan(open, MAX_VERIFY_B, DF_DRAFT_K, true);
+        const int main = p.child(p.child(0, 100), 101), alt = p.child(p.child(0, 100), 201);
+        CHECK(p.token[0] == 7 && p.rows <= MAX_VERIFY_B && !p.chain());
+        CHECK(main > 0 && alt > 0 && p.at[main] == 2 && p.at[alt] == 2 && p.child(alt, 102) > alt && p.child(main, 102) > main);
+        CHECK(p.child(0, 101) == -1 && p.has_child(alt) && !p.has_child(p.rows - 1));
+        for (int r = 1; r < p.rows; ++r) {
+            CHECK(p.parent[r] < r && p.at[r] == p.at[p.parent[r]] + 1);
+            CHECK(p.path[r] == (p.path[p.parent[r]] | 1u << r));
+        }
+        CHECK(plan(open, MAX_VERIFY_B, DF_DRAFT_K, false).chain());
     }
 
     // Supported matrix & dequant types

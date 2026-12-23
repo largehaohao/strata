@@ -105,6 +105,8 @@ public:
 
     // Dequantize token IDs from host-resident token_embd.weight into dst [B, N] F32; normalized: with the target's weightless input RMSNorm
     void lookup_embeddings(const int* token_ids, int B, float* dst, bool normalized = true) const;
+    // The rows as stored, for a card to dequantize (k_embed_q8_0). False, with nothing written, when they are not Q8_0.
+    bool gather_q8_embeddings(const int* token_ids, int B, uint8_t* dst) const;
 
 private:
     GlArch  arch_;

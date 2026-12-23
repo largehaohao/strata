@@ -28,11 +28,14 @@ struct DraftCand {
     int32_t id;
 };
 
-// Positions of a verify pass (VerifyPlan::at), passed to the kernels by value. identity: row r stands at r.
+// The tree of a verify pass (VerifyPlan), passed to the kernels by value. identity: row r stands at r and sees all rows before it.
 struct RowMap {
-    bool   identity = true;
-    int8_t at[MAX_VERIFY_B]{};
+    bool     identity = true;
+    int8_t   at[MAX_VERIFY_B]{};
+    uint32_t path[MAX_VERIFY_B]{};
     __host__ __device__ int operator[](int row) const { return identity ? row : at[row]; }
+    // Whether `row` sees row `r` of the pass itself.
+    __host__ __device__ bool sees(int row, int r) const { return identity ? r <= row : r >= 0 && r < MAX_VERIFY_B && (path[row] >> r & 1u); }
 };
 
 constexpr int GQA_MAX_SPLITS   = 64;
@@ -60,6 +63,12 @@ __device__ __forceinline__ float warp_max(float v) {
 
 // The next projection's input leaves its producer as FP32 (quantized dot products) or directly as FP16 (matrix kernels).
 __device__ __forceinline__ void store4(float* p, size_t i4, const float4& v) { reinterpret_cast<float4*>(p)[i4] = v; }
+__device__ __forceinline__ float4 load4(const float* p, size_t i4) { return reinterpret_cast<const float4*>(p)[i4]; }
+__device__ __forceinline__ float4 load4(const __half* p, size_t i4) {
+    const __half2* h = reinterpret_cast<const __half2*>(reinterpret_cast<const uint2*>(p) + i4);
+    const float2 a = __half22float2(h[0]), b = __half22float2(h[1]);
+    return make_float4(a.x, a.y, b.x, b.y);
+}
 __device__ __forceinline__ void store4(__half* p, size_t i4, const float4& v) {
     const __half2 h[2] = {__floats2half2_rn(v.x, v.y), __floats2half2_rn(v.z, v.w)};
     uint2 u;
@@ -70,6 +79,33 @@ __device__ __forceinline__ void store4(__half* p, size_t i4, const float4& v) {
 // ---------------------------------------------------------------------------
 // Vectorized Elementwise & Normalization Kernels
 // ---------------------------------------------------------------------------
+
+// Q8_0 token embeddings -> y = the rows through the target's weightless RMSNorm. Grid: rows, Block: 256
+constexpr int Q8_0_ROW = N / 32 * 34;
+__global__ void k_embed_q8_0(const uint8_t* __restrict__ rows, float* __restrict__ y, float eps) {
+    static_assert(N / 32 <= 256);
+    const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
+    const bool live = tid < N / 32;
+    const uint8_t* b = rows + (size_t) blockIdx.x * Q8_0_ROW + (live ? tid : 0) * 34;
+    const float d = fp16_to_f32((uint16_t) (b[0] | b[1] << 8));
+    int8_t q[32];
+    __builtin_memcpy(q, b + 2, 32);
+    int sq = 0;
+#pragma unroll
+    for (int i = 0; i < 32; ++i) sq += (int) q[i] * q[i];
+    const float sum = warp_sum(live ? d * d * (float) sq : 0.0f);
+    __shared__ float s_w[8];
+    if (lane == 0) s_w[warp] = sum;
+    __syncthreads();
+    float tot = 0.0f;
+#pragma unroll
+    for (int i = 0; i < 8; ++i) tot += s_w[i];
+    if (!live) return;
+    const float s = d * rsqrtf(tot / (float) N + eps);
+    float* out = y + (size_t) blockIdx.x * N + tid * 32;
+#pragma unroll
+    for (int i = 0; i < 32; ++i) out[i] = s * (float) q[i];
+}
 
 __global__ void k_rmsnorm(const float* __restrict__ x, const float* __restrict__ w,
                           float* __restrict__ y, int n_embd, float eps) {
@@ -126,9 +162,9 @@ __global__ void k_rmsnorm(const float* __restrict__ x, const float* __restrict__
 }
 
 // res += RMSNorm(branch, post_eps) * post_w, then out_norm = RMSNorm(res, next_eps) * next_w. n_embd is a multiple of 4.
-template <typename Out>
+template <typename Out, typename Branch>
 __global__ void k_residual_post_rmsnorm(float* __restrict__ res,
-                                        const float* __restrict__ branch,
+                                        const Branch* __restrict__ branch,
                                         const float* __restrict__ post_w,
                                         const float* __restrict__ next_w,
                                         Out* __restrict__ out_norm,
@@ -140,7 +176,7 @@ __global__ void k_residual_post_rmsnorm(float* __restrict__ res,
     const size_t row = (size_t) blockIdx.x * n_embd;
 
     float4*       rr = reinterpret_cast<float4*>(res + row);
-    const float4* br = reinterpret_cast<const float4*>(branch + row);
+    const Branch* br = branch + row;
     const float4* pw = reinterpret_cast<const float4*>(post_w);
     const float4* xw = reinterpret_cast<const float4*>(next_w);
 
@@ -157,14 +193,14 @@ __global__ void k_residual_post_rmsnorm(float* __restrict__ res,
 
     float sq = 0.0f;
     for (int i = threadIdx.x; i < n4; i += blockDim.x) {
-        const float4 v = br[i];
+        const float4 v = load4(br, i);
         sq += v.x * v.x + v.y * v.y + v.z * v.z + v.w * v.w;
     }
     const float binv = inv_rms(sq, post_eps);
 
     sq = 0.0f;
     for (int i = threadIdx.x; i < n4; i += blockDim.x) {
-        const float4 r = rr[i], b = br[i], p = pw[i];
+        const float4 r = rr[i], b = load4(br, i), p = pw[i];
         const float4 u = make_float4(r.x + b.x * binv * p.x, r.y + b.y * binv * p.y, r.z + b.z * binv * p.z, r.w + b.w * binv * p.w);
         rr[i] = u;
         sq += u.x * u.x + u.y * u.y + u.z * u.z + u.w * u.w;
@@ -1007,76 +1043,69 @@ k_topk16_local(const float* __restrict__ logits,
     }
 }
 
-// DFlash-2 autoregressive 15-step selector chain on Card 0 (1 block of 512 threads = 16 warps).
-// Uses uint16_t BF16 codebooks (portable across HIP & CUDA without CUDA-specific bfloat16 headers).
-__global__ void k_dflash_selector_chain15(const uint16_t* __restrict__ pred_cb,
-                                          const uint16_t* __restrict__ succ_cb,
-                                          const DraftCand* __restrict__ cand,
-                                          const float* __restrict__ gate,
-                                          DraftBlock* __restrict__ out,
-                                          int32_t anchor_id,
-                                          int rank, int vocab) {
-    const int warp = threadIdx.x >> 5; // 0..15 (one warp per top-16 candidate)
-    const int lane = threadIdx.x & 31;
-    __shared__ float   s_scores[16];
-    __shared__ int32_t s_next_id;
-
-    int32_t pred_id = (anchor_id >= 0 && anchor_id < vocab) ? anchor_id : 0;
-    if (warp == 0 && lane == 0) { out->id[0] = pred_id; out->conf[0] = 1.0f; }
-
-    for (int r = 0; r < 15; ++r) {
-        const DraftCand succ = cand[r * 16 + warp];
-        const bool ok = (succ.id >= 0 && succ.id < vocab && !isnan(succ.score));
+// DraftTable::score. BF16 codebooks as uint16_t (portable across HIP and CUDA). `cand` and `score` lie in host memory, so every read
+// of them is a trip over the bus: all of a block's go at once. Grid: DF_DRAFT_K, Block: 512, a wave per candidate.
+__global__ void k_dflash_pairs(const uint16_t* __restrict__ pred_cb, const uint16_t* __restrict__ succ_cb, const DraftCand* __restrict__ cand,
+                               const float* __restrict__ gate, float* __restrict__ score, int32_t anchor) {
+    constexpr int PER = DF_SEL_RANK / 32;
+    const int r = blockIdx.x, j = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    __shared__ int32_t   s_prev[DF_SEL_TOPK];
+    __shared__ DraftCand s_cand[DF_SEL_TOPK];
+    if (threadIdx.x < DF_SEL_TOPK) {
+        s_cand[threadIdx.x] = cand[r * DF_SEL_TOPK + threadIdx.x];
+        s_prev[threadIdx.x] = r ? cand[(r - 1) * DF_SEL_TOPK + threadIdx.x].id : anchor;
+    }
+    __syncthreads();
+    const DraftCand succ = s_cand[j];
+    const bool ok = succ.id >= 0 && succ.id < VOCAB && !isnan(succ.score);
+    float g[PER];
+#pragma unroll
+    for (int k = 0; k < PER; ++k) {
+        const int at = k * 32 + lane;
+        g[k] = ok ? gate[r * DF_SEL_RANK + at] * bf16_to_f32(succ_cb[(size_t) succ.id * DF_SEL_RANK + at]) : 0.0f;
+    }
+    for (int i = 0; i < (r ? DF_SEL_TOPK : 1); ++i) {
+        const int32_t id = s_prev[i];
+        const uint16_t* pred = pred_cb + (size_t) (id >= 0 && id < VOCAB ? id : 0) * DF_SEL_RANK + lane;
         float v = 0.0f;
-        if (ok) {
-            for (int k = lane; k < rank; k += 32) {
-                const float a = bf16_to_f32(pred_cb[(size_t) pred_id * rank + k]) * gate[r * rank + k];
-                v += a * bf16_to_f32(succ_cb[(size_t) succ.id * rank + k]);
-            }
-            v = warp_sum(v);
-        }
-        if (lane == 0) s_scores[warp] = ok ? (succ.score + v) : -1e30f;
-        __syncthreads();
-
-        if (warp == 0 && lane == 0) {
-            float best_s = -1e30f;
-            int32_t best_id = cand[r * 16].id;
-            for (int j = 0; j < 16; ++j) {
-                const DraftCand c = cand[r * 16 + j];
-                if (c.id >= 0 && c.id < vocab && s_scores[j] > best_s) {
-                    best_s  = s_scores[j];
-                    best_id = c.id;
-                }
-            }
-            float sum = 0.0f;
-            for (int j = 0; j < 16; ++j) sum += expf(s_scores[j] - best_s);
-            s_next_id = best_id;
-            out->id[r + 1]   = best_id;
-            out->conf[r + 1] = 1.0f / sum;
-            uint32_t taken = 0;
-            for (int j = 0; j < 16; ++j) if (cand[r * 16 + j].id == best_id) taken |= 1u << j;
-            for (int k = 0; k < DF_ALTS; ++k) {
-                int   at = -1;
-                float s  = -1e29f;      // above the score of an invalid candidate
-                for (int j = 0; j < 16; ++j) if (!(taken >> j & 1u) && s_scores[j] > s) { s = s_scores[j]; at = j; }
-                if (at >= 0) taken |= 1u << at;
-                out->alt_id[r + 1][k]   = at >= 0 ? cand[r * 16 + at].id : -1;
-                out->alt_conf[r + 1][k] = at >= 0 ? expf(s - best_s) / sum : 0.0f;
-            }
-        }
-        __syncthreads();
-        pred_id = s_next_id;
+#pragma unroll
+        for (int k = 0; k < PER; ++k) v += g[k] * bf16_to_f32(pred[k * 32]);
+        v = warp_sum(v);
+        if (lane == 0) score[(r * DF_SEL_TOPK + i) * DF_SEL_TOPK + j] = ok ? succ.score + v : -1e30f;
     }
 }
 
-// Moves a verified row's keys and values to the slot of the draft it replaces, in every layer. k0 / v0: layer 0's caches; the
-// next layer's lie `stride` values further. Grid: layers x n_kv, Block: 128
-__global__ void k_move_kv_row(__half* __restrict__ k0, __half* __restrict__ v0, size_t stride, int n_kv, int from, int to) {
+// The accepted rows of a verify pass, in order: row from[i] goes to place i. from[i] >= i, and it grows with i.
+struct RowMoves {
+    int    n = 0;
+    int8_t from[MAX_VERIFY_B]{};
+};
+// Closes the gaps between the accepted rows' keys and values in every layer. k0 / v0: layer 0's caches; the next layer's lie
+// `stride` values further. A thread reads all its values before it writes any. Grid: layers x n_kv, Block: 128
+__global__ void k_move_kv_rows(__half* __restrict__ k0, __half* __restrict__ v0, size_t stride, int n_kv, int pos0, RowMoves m) {
     const int l = blockIdx.x / n_kv, kv_h = blockIdx.x % n_kv, d = threadIdx.x;
     __half* k = k0 + l * stride;
     __half* v = v0 + l * stride;
-    k[((size_t) to * n_kv + kv_h) * 128 + d] = k[((size_t) from * n_kv + kv_h) * 128 + d];
-    v[kv_v_index(to, n_kv, kv_h, d)] = v[kv_v_index(from, n_kv, kv_h, d)];
+    __half kr[MAX_VERIFY_B], vr[MAX_VERIFY_B];
+    for (int i = 0; i < m.n; ++i) {
+        const int from = pos0 + m.from[i];
+        kr[i] = k[((size_t) from * n_kv + kv_h) * 128 + d];
+        vr[i] = v[kv_v_index(from, n_kv, kv_h, d)];
+    }
+    for (int i = 0; i < m.n; ++i) {
+        if (m.from[i] == i) continue;
+        k[((size_t) (pos0 + i) * n_kv + kv_h) * 128 + d] = kr[i];
+        v[kv_v_index(pos0 + i, n_kv, kv_h, d)] = vr[i];
+    }
+}
+// The same for rows of `width` floats, a multiple of 4. Grid: ceil(width / 1024), Block: 256
+__global__ void k_move_rows(float* __restrict__ x, int width, RowMoves m) {
+    const int c = blockIdx.x * 256 + threadIdx.x;
+    if (c >= width / 4) return;
+    float4* x4 = reinterpret_cast<float4*>(x) + c;
+    float4 r[MAX_VERIFY_B];
+    for (int i = 0; i < m.n; ++i) r[i] = x4[(size_t) m.from[i] * (width / 4)];
+    for (int i = 0; i < m.n; ++i) if (m.from[i] != i) x4[(size_t) i * (width / 4)] = r[i];
 }
 
 // Fast per-card local argmax over [vocab_card] logits for each row in [0, B)

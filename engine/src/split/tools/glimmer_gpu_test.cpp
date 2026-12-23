@@ -17,6 +17,7 @@
 #include <cstdlib>
 #include <fstream>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include "gl_engine.hpp"
@@ -112,7 +113,7 @@ int main(int argc, char** argv) {
     auto against_last = [&](const char* name, const float* got) {
         const Cmp c = compare(last.data(), got);
         std::printf("%-8s same_top=%d kl=%.6f max_abs=%.3f (against verify)\n", name, c.same_top, c.kl, c.max_abs);
-        check(name, c.kl < 0.02);
+        check(name, c.kl < 0.002 && c.max_abs < 1.0);
         if (K) { const Cmp q = compare(ref.data() + (size_t) (K - 1) * VOCAB, got); std::printf("%-8s same_top=%d kl=%.6f (against the reference)\n", name, q.same_top, q.kl); }
     };
     eng.reset();
@@ -135,40 +136,71 @@ int main(int argc, char** argv) {
         against_last("rewind", eng.last_logits());
         check("reuse", reused == n - 1);
     }
+    if (n >= 600) {
+        // A prompt of two chunks right behind another one, whose drafter part may still run, gives what the chunks give when the
+        // card idles in front of each. The row that ends the first one there takes another kernel, hence the small tolerance.
+        std::vector<int> all;
+        for (int i = 0; i < std::min(6100, ctx - 8); ++i) all.push_back(ids[(size_t) ((i + i / n) % n)]);
+        const auto idle = [] { std::this_thread::sleep_for(std::chrono::milliseconds(100)); };
+        eng.reset();
+        idle();
+        eng.eval_prompt({all.begin(), all.begin() + std::min((int) all.size(), PREFILL_CHUNK)}, cancel, nullptr);
+        idle();
+        eng.eval_prompt(all, cancel, nullptr);
+        const std::vector<float> want(eng.last_logits(), eng.last_logits() + VOCAB);
+        const bool drafts = eng.has_dflash();
+        const DraftTable d0 = drafts ? eng.draft_propose(ids[0]) : DraftTable{};
+        for (int k = 0; k < 2; ++k) {
+            eng.reset();
+            eng.eval_prompt(all, cancel, nullptr);
+        }
+        const double off = compare(want.data(), eng.last_logits()).max_abs;
+        const DraftTable d1 = drafts ? eng.draft_propose(ids[0]) : DraftTable{};
+        const bool same_drafts = std::equal(&d0.id[0][0], &d0.id[0][0] + DF_DRAFT_K * DF_SEL_TOPK, &d1.id[0][0]);
+        std::printf("chunks   %d tokens: max_abs=%.4f, drafts %s\n", (int) all.size(), off, same_drafts ? "equal" : "differ");
+        check("chunks", off < 0.01 && same_drafts);
+    }
     if (n > 16 && eng.can_verify_alternatives()) {
-        // Three main rows, then alternatives to the second and third. Each alternative, and the row after a committed one, must
-        // give what the same tokens give as a plain prompt, wherever the pass starts within a tile of 16 keys.
-        for (int cut = 8; cut < 24 && cut + 1 < n; cut += 3) {
+        // Trees of drafts: a small one with a branch that goes on, and one of MAX_VERIFY_B rows. Every row, and the row behind a committed path
+        // with gaps, must give what the same tokens give as a plain prompt, wherever the pass starts within a tile of 16 keys.
+        const auto tree = [&](int cut, const std::vector<int>& parents, const std::vector<int>& look, int commit) {
             const std::vector<int> head(ids.begin(), ids.end() - cut);
-            const int32_t* t = ids.data() + n - cut;
             VerifyPlan p;
-            p.rows = 5; p.n_main = 3;
-            const int32_t tok[5] = {t[0], t[1], t[2], t[5], t[6]};
-            const int8_t  at[5]  = {0, 1, 2, 1, 2};
-            std::copy(tok, tok + 5, p.token);
-            std::copy(at, at + 5, p.at);
+            for (int r = 0; r < (int) parents.size(); ++r) p.add(parents[(size_t) r], ids[(size_t) (n - cut + r % cut)]);
+            const auto path = [&](int r) {
+                std::vector<int> t{p.token[r]};
+                while (r) t.insert(t.begin(), p.token[r = p.parent[r]]);
+                return t;
+            };
             const auto plain = [&](const std::vector<int>& tail) {
                 std::vector<int> all = head;
                 all.insert(all.end(), tail.begin(), tail.end());
-                eng.reset();
                 eng.eval_prompt(all, cancel, nullptr);
                 return std::vector<float>(eng.last_logits(), eng.last_logits() + VOCAB);
             };
-            const std::vector<int> paths[5] = {{t[0]}, {t[0], t[1]}, {t[0], t[1], t[2]}, {t[0], t[5]}, {t[0], t[1], t[6]}};
             std::vector<std::vector<float>> want;
-            for (const auto& path : paths) want.push_back(plain(path));
-            const std::vector<float> behind = plain({t[0], t[1], t[6], t[7]});
-            double worst = 0.0;
+            for (int r : look) want.push_back(plain(path(r)));
+            std::vector<int> behind = path(commit);
+            const int32_t next = ids[7];
+            behind.push_back(next);
+            const std::vector<float> want_behind = plain(behind);
+            std::vector<int> start = head;                       // leaves `head` in the caches, then the tree goes behind it
             eng.reset();
-            eng.eval_prompt(head, cancel, nullptr);
+            eng.eval_prompt(start, cancel, nullptr);
             eng.verify(p, true);
-            for (int r = 0; r < 5; ++r) worst = std::max(worst, (double) compare(want[(size_t) r].data(), eng.verify_logits(r)).kl);
-            check("commit", eng.commit_verify(4) == 3 && eng.pos() == n - cut + 3 && eng.history().back() == t[6]);
-            eng.verify_batch(t + 7, 1, true);
-            const double after = compare(behind.data(), eng.verify_logits(0)).kl;
-            std::printf("branch   start %% 16 = %2d  worst row kl=%.6f  behind the alternative kl=%.6f (against prompts)\n", (n - cut) % 16, worst, after);
-            check("branch", worst < 0.02 && after < 0.02);
-        }
+            double worst = 0.0;
+            for (size_t i = 0; i < look.size(); ++i) worst = std::max(worst, (double) compare(want[i].data(), eng.verify_logits(look[i])).kl);
+            const int keep = p.at[commit] + 1;
+            check("commit", eng.commit_verify(commit) == keep && eng.pos() == n - cut + keep && eng.history().back() == p.token[commit]);
+            eng.verify_batch(&next, 1, true);
+            const double after = compare(want_behind.data(), eng.verify_logits(0)).kl;
+            std::printf("tree     %2d rows, start %% 16 = %2d  worst row kl=%.6f  behind the commit kl=%.6f (against prompts)\n", p.rows, (n - cut) % 16, worst, after);
+            check("tree", worst < 0.02 && after < 0.02);
+        };
+        for (int cut = 8; cut < 24 && cut + 1 < n; cut += 3) tree(cut, {0, 0, 1, 0, 1, 3, 5}, {0, 2, 4, 6}, 6);
+        std::vector<int> wide{0};
+        for (int r = 1; r < MAX_VERIFY_B; ++r) wide.push_back(r < 8 ? r - 1 : (r * 5 + 3) % r);
+        for (int cut : {17, 23, 30}) if (cut + 1 < n) tree(cut, wide, {5, 7, 11, 14, 15}, 15);
     }
     {
         auto median_ms = [&](auto&& f) {

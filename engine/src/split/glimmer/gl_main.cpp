@@ -379,9 +379,9 @@ int main(int argc, char** argv) {
                             const int remain_gen = req.max_new - generated;
 
                             if (engine.has_dflash() && remain_ctx >= 2 && remain_gen >= 2) {
-                                const auto& block = engine.draft_propose(next_tok);
-                                const int max_rows = std::min({fnx::gl::MAX_VERIFY_B, active_n_draft + 1, remain_ctx, remain_gen + 1});
-                                const fnx::gl::VerifyPlan plan = fnx::gl::plan_verify(block, max_rows, engine.can_verify_alternatives());
+                                const auto& drafts = engine.draft_propose(next_tok);
+                                const int max_depth = std::min({active_n_draft, remain_ctx - 1, remain_gen});
+                                const fnx::gl::VerifyPlan plan = fnx::gl::plan_verify(drafts, next_tok, fnx::gl::MAX_VERIFY_B, max_depth, engine.can_verify_alternatives());
                                 engine.verify(plan, !pure_greedy);
                                 ++spec_steps;
 

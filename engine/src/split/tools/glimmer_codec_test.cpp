@@ -76,6 +76,7 @@ double product_error(const std::vector<float>& w, const std::vector<float>& x, c
 
 template <class C>
 void run(const char* name, uint32_t type, int block, std::vector<int> scales) {
+    constexpr int BLOCK = 32 * kernels::column_waves<C, 1>, BLOCK2 = 32 * kernels::column_waves<C, 2>, BLOCK_SEND = 32 * kernels::column_waves<C, 1, true>;
     const Weights w = make<C>(type, block, scales, 1), u = make<C>(type, block, scales, 2);
     const Weights v = make<kernels::Q5K>(fnx::T_Q5_K, 176, {0, 2}, 3);
 
@@ -109,20 +110,21 @@ void run(const char* name, uint32_t type, int block, std::vector<int> scales) {
     const auto both = [&](const char* what, const std::vector<float>& second, int rows) {
         check(name, what, std::max(product_error(w.ref, x, on_host(y0, ny), rows), product_error(second, x, on_host(y1, ny), rows)), 1e-3);
     };
-    kernels::k_tiled_wmma<C, 1, 1><<<N_OUT / 8, 256>>>(set, xd, N_IN, 16, nullptr);
+    kernels::k_tiled_wmma<C, 1, 1><<<N_OUT / 8, BLOCK>>>(set, xd, N_IN, 16, nullptr);
     both("16 rows", u.ref, 16);
-    kernels::k_tiled_wmma<C, 2, 2><<<N_OUT / 16, 256>>>(set, xd, N_IN, ROWS, nullptr);
+    kernels::k_tiled_wmma<C, 2, 2><<<N_OUT / 16, BLOCK2>>>(set, xd, N_IN, ROWS, nullptr);
     both("20 rows", u.ref, ROWS);
     if constexpr (std::is_same_v<C, kernels::IQ4XS>) {
         set.w[1] = v.tiled; set.other[1] = true;
-        kernels::k_tiled_wmma<C, 1, 1, false, kernels::Q5K><<<N_OUT / 8, 256>>>(set, xd, N_IN, 16, nullptr);
+        kernels::k_tiled_wmma<C, 1, 1, false, kernels::Q5K><<<N_OUT / 8, BLOCK>>>(set, xd, N_IN, 16, nullptr);
         both("+ Q5_K", v.ref, 16);
     }
 
     // The rows for the peer card, [tile][token][16 rows], equal the output
     {
         uint4* sent = on_card(std::vector<uint4>((size_t) N_OUT / 16 * 32));
-        kernels::k_tiled_wmma<C, 1, 1, true><<<N_OUT / 16, 256>>>(set, xd, N_IN, 16, sent);
+        kernels::k_tiled_wmma<C, 1, 1, true><<<N_OUT / 16, BLOCK_SEND>>>(set, xd, N_IN, 16, sent);
+        check(name, "sending", product_error(w.ref, x, on_host(y0, ny), 16), 1e-3);
         const auto a = on_host(reinterpret_cast<const uint16_t*>(sent), (size_t) N_OUT * 16);
         const auto y = on_host(y0, ny);
         double worst_sent = 0.0;
@@ -135,7 +137,7 @@ void run(const char* name, uint32_t type, int block, std::vector<int> scales) {
     }
 
     __half* h = on_card(std::vector<__half>(ny));
-    kernels::k_tiled_swiglu<C><<<N_OUT / 16, 256>>>(w.tiled, u.tiled, xd, h, N_OUT, N_IN, 16);
+    kernels::k_tiled_swiglu<C><<<N_OUT / 16, BLOCK>>>(w.tiled, u.tiled, xd, h, N_OUT, N_IN, 16);
     const auto hh = on_host(reinterpret_cast<const uint16_t*>(h), ny);
     double err = 0.0, top = 0.0;
     for (int t = 0; t < 16; ++t)
@@ -158,6 +160,7 @@ int main() {
     run<kernels::Q5K>("Q5_K", fnx::T_Q5_K, 176, {0, 2});
     run<kernels::Q6K>("Q6_K", fnx::T_Q6_K, 210, {208});
     run<kernels::Q40>("Q4_0", fnx::T_Q4_0, 18, {0});
+    run<kernels::Q80>("Q8_0", fnx::T_Q8_0, 34, {0});
     run<kernels::IQ4XS>("IQ4_XS", fnx::T_IQ4_XS, 136, {0});
     std::printf("%d checks failed\n", failed);
     return failed;

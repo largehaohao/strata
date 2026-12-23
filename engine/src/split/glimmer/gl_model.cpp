@@ -508,4 +508,13 @@ void GlModel::lookup_embeddings(const int* token_ids, int B, float* dst, bool no
     }
 }
 
+bool GlModel::gather_q8_embeddings(const int* token_ids, int B, uint8_t* dst) const {
+    if (tok_embd_type_ != 8) return false;
+    for (int b = 0; b < B; ++b) {
+        const int id = token_ids[b] < 0 || token_ids[b] >= arch_.vocab_size ? 0 : token_ids[b];
+        std::memcpy(dst + (size_t) b * tok_embd_row_bytes_, tok_embd_raw_.data() + (size_t) id * tok_embd_row_bytes_, tok_embd_row_bytes_);
+    }
+    return true;
+}
+
 }  // namespace fnx::gl

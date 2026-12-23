@@ -75,7 +75,7 @@ public:
     bool has_dflash() const { return model_.has_dflash(); }
 
     // Run 5-layer TP2 DFlash-2 on [anchor_tok, mask*15]. The result is valid until the next call.
-    const DraftBlock& draft_propose(int32_t anchor_tok);
+    const DraftTable& draft_propose(int32_t anchor_tok);
 
     // True when a verify pass may hold alternatives to its drafts (matrix attention and FP16 KV only).
     bool can_verify_alternatives() const;
@@ -141,10 +141,15 @@ private:
 
     // Per-card top-16 / argmax staging on host
     struct HostCand { float score; int32_t id; };
-    HostCand  host_argmax_[NCARD][MAX_VERIFY_B]{};
-    HostCand  host_df_topk_[NCARD][DF_DRAFT_K * DF_SEL_TOPK]{};
-    HostCand  host_df_merged_[DF_DRAFT_K * DF_SEL_TOPK]{};
-    DraftBlock host_df_block_{};
+    // Small results, host-pinned: the kernels write them in place, without a copy behind them.
+    struct HostOut {
+        HostCand   argmax[MAX_VERIFY_B];
+        HostCand   df_topk[DF_DRAFT_K * DF_SEL_TOPK];
+        HostCand   df_merged[DF_DRAFT_K * DF_SEL_TOPK];     // card 0: of both cards
+        DraftTable draft;                                   // card 0
+        uint32_t   err;                                     // an AllReduce has timed out
+    };
+    HostOut*  host_out_[NCARD]{};
 
     // Spin barrier of the two workers inside a job. abort() releases both.
     struct Barrier {
@@ -179,10 +184,11 @@ private:
     bool    job_all_logits_ = false;
     bool    job_full_copy_  = false;
     bool    job_taps_       = false;
-    int     job_tap_off_    = 0;
-    int     job_move_from_  = -1;   // row whose KV and taps replace those of the last committed row
+    bool    job_raw_emb_    = false;   // host_emb_ holds Q8_0 rows
+    bool    job_move_       = false;   // the rows on the way to commit_row_ do not lie side by side
+    int     commit_row_     = 0;
     VerifyPlan plan_;               // the last verify pass
-    bool    job_branched_   = false;   // the pass holds alternatives: rows stand where plan_.at says
+    bool    job_branched_   = false;   // the pass is a tree: rows stand where plan_.at says and see plan_.path
     int32_t job_anchor_     = 0;
 
     void cleanup() noexcept;
@@ -190,19 +196,26 @@ private:
     void dispatch_job(JobKind kind);
     void recover();
     void allreduce(int c, float* d_buf, int n_elems);
-    void allreduce_on(int c, cudaStream_t stream, float* d_buf, int n_elems);
+    void allreduce_on(int c, cudaStream_t stream, float* d_buf, int n_elems, bool half = false);
     void host_allreduce(int c, float* d_buf, int n_elems);
     void finish_job(int c);
+    void load_embeddings(const int32_t* tokens, int rows);
     struct Proj { const GlMatrix* m; float* out; };
     void project(int c, const float* x, int rows, bool same_x, std::initializer_list<Proj> ps);
     void* peer_slot(int c, const GlMatrix& m) const;
     bool attend_block(int c, const __half* ck, const __half* cv, int pos0, int T, int kv_len, int n_head, int n_kv, int sw_win,
                       bool causal, const float* gate, const kernels::RowMap& map);
     template <typename Layer> bool can_fuse_ffn(const Layer& l) const;
+    template <typename Layer> void prefetch_ffn(int c, const Layer& l);
     template <typename Layer> void fused_ffn(int c, const Layer& l, int n, int n_ff, int rows, float* out, void* peer = nullptr);
-    void project_f16(int c, const __half* x, int ldx, int rows, std::initializer_list<Proj> ps, void* peer = nullptr);
+    void project_f16(int c, const __half* x, int ldx, int rows, std::initializer_list<Proj> ps, void* peer = nullptr, bool half_out = false);
     const __half* unpacked(int c, const GlMatrix& m);
+    const __half* unpack_to(int c, int slot, const GlMatrix& m, cudaStream_t stream);
+    const __half* unpacked_set(int c, std::initializer_list<Proj> ps);
     void forget_unpacked(int c);
+    void prefetch_weights(int c, int slot, std::initializer_list<const GlMatrix*> ms);
+    void use_weights(int c, int slot);
+    void release_weights(int c);
     void tile_weights(int c);
     void dense_project(int c, const GlMatrix& m, const __half* x, int ldx, float* out, int rows);
     void attend(int c, const __half* ck, const __half* cv, int pos0, int T, int kv_len,

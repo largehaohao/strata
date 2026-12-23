@@ -73,8 +73,8 @@ static_assert(DF_TAP_DIM % NCARD == 0 && (DF_TAP_CARD % 256) == 0, "DF_TAP_CARD 
 
 // Runtime batch limits
 constexpr int PREFILL_MAX_B  = 1024;              // rows per kernel launch
-constexpr int PREFILL_CHUNK  = 2 * PREFILL_MAX_B; // rows per job: two halves, one computes while the other is on the bus
-constexpr int MAX_VERIFY_B   = DF_BLOCK_SIZE;     // 16
+constexpr int PREFILL_CHUNK  = 4 * PREFILL_MAX_B; // rows per job: up to four parts, one computes while another is on the bus
+constexpr int MAX_VERIFY_B   = DF_BLOCK_SIZE;     // 16: one tile of the matrix unit; a row more takes a pass 3 ms longer (Q8_0), 6 to 8 ms (Q4_K, IQ4_XS)
 
 // Canonical model constants
 constexpr float RMS_EPS_DEFAULT       = 1e-5f;
@@ -86,91 +86,94 @@ constexpr float LOGIT_SOFTCAP_DEFAULT = 20.0f;
 // Rows of every KV cache. All layers keep the whole context (no ring for the sliding-window layers), so a prompt that shares
 // any prefix with the last one continues from there. The draft block is written behind the last token; the attention reads
 // tiles of 16 keys.
-inline int kv_rows(int max_ctx) { return (max_ctx + DF_BLOCK_SIZE + 15) & ~15; }
+inline int kv_rows(int max_ctx) { return (max_ctx + MAX_VERIFY_B + 15) & ~15; }
 
-// What the drafter proposes: the anchor and 15 drafts, the selector's confidence in each (its share among the 16 candidates of
-// that position), and the runners-up with theirs.
-constexpr int DF_ALTS = 3;
-struct DraftBlock {
-    int32_t id[DF_BLOCK_SIZE];
-    float   conf[DF_BLOCK_SIZE];
-    int32_t alt_id[DF_BLOCK_SIZE][DF_ALTS];     // -1: none
-    float   alt_conf[DF_BLOCK_SIZE][DF_ALTS];
+// What the drafter proposes: 16 candidates for each of the 15 positions behind the anchor. score[r][i][j]: the log-probability, up
+// to a constant, of candidate j at position r behind candidate i of the position before (position 0: behind the anchor, i = 0).
+struct DraftTable {
+    int32_t id[DF_DRAFT_K][DF_SEL_TOPK];
+    float   score[DF_DRAFT_K][DF_SEL_TOPK][DF_SEL_TOPK];
 };
 
-// Rows of one verify pass. Rows 0 .. n_main - 1 are the anchor and the first drafts, in order. Every further row is an
-// alternative to one draft: it stands at that draft's position and sees the main rows before it and itself.
+// Rows of one verify pass: a tree of drafts. Row 0 is the anchor; every other row continues the row `parent`, which stands before it.
 struct VerifyPlan {
-    int     rows   = 0;
-    int     n_main = 0;
-    int32_t token[MAX_VERIFY_B]{};
-    int8_t  at[MAX_VERIFY_B]{};      // position relative to the anchor; at[r] == r on main rows
+    int      rows = 0;
+    int32_t  token[MAX_VERIFY_B]{};
+    int8_t   parent[MAX_VERIFY_B]{};
+    int8_t   at[MAX_VERIFY_B]{};       // position relative to the anchor
+    uint32_t path[MAX_VERIFY_B]{};     // bit r: row r is this row or lies on the way to it
+    static_assert(MAX_VERIFY_B <= 32);
 
+    int add(int par, int32_t tok) {
+        const int r = rows++;
+        token[r]  = tok;
+        parent[r] = (int8_t) par;
+        at[r]     = (int8_t) (r ? at[par] + 1 : 0);
+        path[r]   = (r ? path[par] : 0u) | 1u << r;
+        return r;
+    }
+    // True when every row continues the one before it.
+    bool chain() const { return rows == 0 || at[rows - 1] == rows - 1; }
     // The row that continues `row` with `tok`, or -1.
     int child(int row, int32_t tok) const {
-        for (int r = row + 1; r < rows; ++r) if (continues(row, r) && token[r] == tok) return r;
+        for (int r = row + 1; r < rows; ++r) if (parent[r] == row && token[r] == tok) return r;
         return -1;
     }
     // True when the pass holds any token behind `row`.
     bool has_child(int row) const {
-        for (int r = row + 1; r < rows; ++r) if (continues(row, r)) return true;
+        for (int r = row + 1; r < rows; ++r) if (parent[r] == row) return true;
         return false;
     }
-
-private:
-    bool continues(int row, int r) const { return row < n_main && at[r] == row + 1; }
 };
 
-// Picks the rows with the most expected tokens per millisecond. A row costs little next to the pass itself, but it does cost.
-// Measured on 2 x RX 7900 XTX: a pass with its draft takes as long as about 135 rows before its first row counts; 100 gave the
-// same or more tokens per second. Over 2200 steps a draft held about as often as confidence ^ 1.5, at most 97 %, and after a miss
-// a runner-up was right 0.8 times as often as its share of the remaining confidence says.
-constexpr float VERIFY_FIXED_ROWS = 100.0f;
-inline VerifyPlan plan_verify(const DraftBlock& d, int max_rows, bool alternatives) {
-    max_rows = std::max(1, std::min(max_rows, MAX_VERIFY_B));
-    float reach[DF_BLOCK_SIZE];      // probability that main row r is on the accepted path
-    reach[0] = 1.0f;
-    struct Alt { float gain; int row, k; };
-    std::vector<Alt> alts;
-    for (int r = 1; r < DF_BLOCK_SIZE; ++r) {
-        const float c = std::min(1.0f, std::max(0.0f, d.conf[r])), held = std::min(0.97f, std::pow(c, 1.5f));
-        reach[r] = reach[r - 1] * held;
-        for (int k = 0; alternatives && k < DF_ALTS; ++k) {
-            if (d.alt_id[r][k] < 0) continue;
-            const float share = std::min(1.0f, d.alt_conf[r][k] / std::max(1e-6f, 1.0f - c));
-            alts.push_back({reach[r - 1] * (1.0f - held) * 0.8f * share, r, k});
+// Picks the rows with the most expected tokens per millisecond. The likeliest path always grows next, so the first n rows are the
+// best n rows, and only their number is left to choose: a pass with its draft takes as long as VERIFY_FIXED_ROWS further rows.
+constexpr float VERIFY_FIXED_ROWS = 160.0f;
+// How often a candidate is the target's token: a softmax over the 16 scores and "none of them", whose weight falls with the share
+// of the best candidate and rises where the path before was unsure. Fitted to 53,000 drafts of Muse-Glimmer-1.5-30B Q8_0 with its
+// Q8_0 drafter, in greedy and sampled replies (temperature 1) to other prompts than those it was checked on.
+constexpr float DRAFT_SLOPE = 0.78f, DRAFT_RUNNER_UP = -0.17f, DRAFT_NONE = -3.2f, DRAFT_NONE_PATH = -0.4f, DRAFT_NONE_SHARE = -2.6f;
+inline VerifyPlan plan_verify(const DraftTable& d, int32_t anchor, int max_rows, int max_depth, bool tree) {
+    max_rows  = std::max(1, std::min(max_rows, MAX_VERIFY_B));
+    max_depth = std::min(max_depth, DF_DRAFT_K);
+    struct Next { float reach, share; int row, depth, cand; };   // candidate `cand` of position `depth` behind `row`; share: the lowest on the path
+    std::vector<Next> open;
+    const auto later = [](const Next& a, const Next& b) { return a.reach < b.reach; };
+    const auto expand = [&](int row, int depth, int cand, float reach, float share) {
+        if (depth >= max_depth) return;
+        const float* s = d.score[depth][cand];
+        const int  top = (int) (std::max_element(s, s + DF_SEL_TOPK) - s);
+        float p[DF_SEL_TOPK], w[DF_SEL_TOPK], sum_p = 0.0f, sum_w = 0.0f;
+        for (int j = 0; j < DF_SEL_TOPK; ++j) {
+            const bool ok = d.id[depth][j] >= 0;
+            sum_p += p[j] = ok ? std::exp(s[j] - s[top]) : 0.0f;
+            sum_w += w[j] = ok ? std::exp(DRAFT_SLOPE * (s[j] - s[top]) + (j == top ? 0.0f : DRAFT_RUNNER_UP)) : 0.0f;
         }
-    }
-    std::stable_sort(alts.begin(), alts.end(), [](const Alt& a, const Alt& b) { return a.gain > b.gain; });
-
-    float best = 0.0f, main_tokens = 0.0f;
-    int best_main = 1, best_rows = 1;
-    for (int m = 1; m <= max_rows; ++m) {
-        main_tokens += reach[m - 1];
-        float tokens = main_tokens;
-        int rows = m;
-        const auto consider = [&] {
-            const float rate = tokens / (VERIFY_FIXED_ROWS + (float) rows);
-            if (rate > best) { best = rate; best_main = m; best_rows = rows; }
-        };
-        consider();
-        for (const Alt& a : alts) {
-            if (rows == max_rows) break;
-            if (a.row > m) continue;
-            tokens += a.gain;
-            ++rows;
-            consider();
+        if (!(sum_p > 0.0f)) return;
+        sum_w += std::exp(DRAFT_NONE + DRAFT_NONE_PATH * std::log(std::max(share, 1e-4f)) - DRAFT_NONE_SHARE * std::log(sum_p));
+        for (int j = 0; j < DF_SEL_TOPK; ++j) {
+            const float q = reach * w[j] / sum_w;
+            if ((j != top && !tree) || !(q > 1e-4f)) continue;
+            open.push_back({q, std::min(share, p[j] / sum_p), row, depth, j});
+            std::push_heap(open.begin(), open.end(), later);
         }
-    }
+    };
     VerifyPlan p;
-    p.n_main = p.rows = best_main;
-    for (int r = 0; r < best_main; ++r) { p.token[r] = d.id[r]; p.at[r] = (int8_t) r; }
-    for (const Alt& a : alts) {
-        if (p.rows == best_rows) break;
-        if (a.row > best_main) continue;
-        p.token[p.rows] = d.alt_id[a.row][a.k];
-        p.at[p.rows++]  = (int8_t) a.row;
+    p.add(0, anchor);
+    expand(0, 0, 0, 1.0f, 1.0f);
+    float tokens = 1.0f, best = 0.0f;
+    int   best_rows = 1;
+    for (;;) {
+        const float rate = tokens / (VERIFY_FIXED_ROWS + (float) p.rows);
+        if (rate > best) { best = rate; best_rows = p.rows; }
+        if (p.rows == max_rows || open.empty()) break;
+        std::pop_heap(open.begin(), open.end(), later);
+        const Next n = open.back();
+        open.pop_back();
+        tokens += n.reach;
+        expand(p.add(n.row, d.id[n.depth][n.cand]), n.depth + 1, n.cand, n.reach, n.share);
     }
+    p.rows = best_rows;
     return p;
 }
 
