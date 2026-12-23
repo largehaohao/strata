@@ -531,14 +531,33 @@ void GlEngine::allreduce_on(int c, cudaStream_t stream, float* d_buf, int n_elem
     host_allreduce(c, d_buf, n_elems);
 }
 
-// Rearrange this card's Q4_K and 16-bit matrices for the matrix kernels, through a scratch buffer on the card.
+// Quantizations the matrix kernels read directly (the codecs of gl_fast.cuh).
+inline bool has_codec(uint32_t t) {
+    return t == fnx::T_Q4_K || t == fnx::T_Q5_K || t == fnx::T_Q6_K || t == fnx::T_Q4_0 || t == fnx::T_IQ4_XS;
+}
+#if defined(FNX_HIP)
+// f(codec) for a tiled matrix of type t
+template <class F>
+void with_codec(uint32_t t, F&& f) {
+    switch (t) {
+        case fnx::T_Q4_K:   return f(kernels::Q4K{});
+        case fnx::T_Q5_K:   return f(kernels::Q5K{});
+        case fnx::T_Q6_K:   return f(kernels::Q6K{});
+        case fnx::T_Q4_0:   return f(kernels::Q40{});
+        case fnx::T_IQ4_XS: return f(kernels::IQ4XS{});
+        default:            return f(kernels::F16{});
+    }
+}
+#endif
+
+// Rearrange this card's matrices for the matrix kernels, through a scratch buffer on the card.
 void GlEngine::tile_weights(int c) {
 #if defined(FNX_HIP)
     auto& s = *cs_[c];
-    // Matrices that share one launch must share one type; a group that does not (another quantization) stays in GGUF order.
+    // Matrices projected together are tiled together: one without a codec keeps its group in GGUF order.
     std::vector<const GlMatrix*> mixed;
     auto group = [&](std::initializer_list<const GlMatrix*> g) {
-        for (const GlMatrix* m : g) if (m->ggml_type != fnx::T_Q4_K) { mixed.insert(mixed.end(), g); return; }
+        for (const GlMatrix* m : g) if (!has_codec(m->ggml_type)) { mixed.insert(mixed.end(), g); return; }
     };
     const GlCardW& cw = model_.card(c);
     for (const GlLayerW& l : cw.layers) { group({&l.wq, &l.wk, &l.wv, &l.wgate}); group({&l.wffn_gate, &l.wffn_up}); }
@@ -548,10 +567,16 @@ void GlEngine::tile_weights(int c) {
     void* tmp = nullptr;
     gl_ck(cudaMalloc(&tmp, biggest), "cudaMalloc(tile scratch)");
     for (GlMatrix* m : model_.matrices(c)) {
-        const bool q4k = m->ggml_type == fnx::T_Q4_K, bf16 = m->ggml_type == fnx::T_BF16, f16 = m->ggml_type == fnx::T_F16;
-        if (m->tiled || std::find(mixed.begin(), mixed.end(), m) != mixed.end() || !(q4k || bf16 || f16) || m->n_out % 16 != 0 || m->n_in % 256 != 0) continue;
+        const bool quant = has_codec(m->ggml_type), bf16 = m->ggml_type == fnx::T_BF16, f16 = m->ggml_type == fnx::T_F16;
+        if (m->tiled || std::find(mixed.begin(), mixed.end(), m) != mixed.end() || !(quant || bf16 || f16) || m->n_out % 16 != 0 || m->n_in % 256 != 0) continue;
         gl_ck(cudaMemcpyAsync(tmp, m->d_ptr, m->bytes, cudaMemcpyDeviceToDevice, s.stream), "tile copy");
-        if (q4k)       kernels::k_tile_q4k<<<2048, 256, 0, s.stream>>>(static_cast<const uint4*>(tmp), static_cast<uint4*>(m->d_ptr), m->n_out, m->n_in / 256);
+        if (quant) {
+            with_codec(m->ggml_type, [&](auto codec) {
+                using C = decltype(codec);
+                if constexpr (!std::is_same_v<C, kernels::F16>)
+                    kernels::k_tile<C><<<2048, 256, 0, s.stream>>>(static_cast<const uint8_t*>(tmp), static_cast<uint4*>(m->d_ptr), m->n_out, m->n_in / 256);
+            });
+        }
         else if (bf16) kernels::k_tile_16bit<true><<<2048, 256, 0, s.stream>>>(static_cast<const uint16_t*>(tmp), static_cast<__half*>(m->d_ptr), m->n_out, m->n_in);
         else           kernels::k_tile_16bit<false><<<2048, 256, 0, s.stream>>>(static_cast<const uint16_t*>(tmp), static_cast<__half*>(m->d_ptr), m->n_out, m->n_in);
         m->tiled = true;
@@ -590,48 +615,66 @@ void GlEngine::project(int c, const float* x, int rows, bool same_x, std::initia
 // free: the other card has finished the AllReduce before the last one, or it could not have taken part in the last.
 void* GlEngine::peer_slot(int c, const GlMatrix& m) const {
     const auto& s = *cs_[c];
-    if (!peer_on_ || !m.tiled || m.ggml_type != fnx::T_Q4_K) return nullptr;
+    if (!peer_on_ || !m.tiled || !has_codec(m.ggml_type)) return nullptr;
     return static_cast<char*>(s.p2p_peer) + ((s.ar_tag + 1) & 1) * P2P_SLOT_BYTES;
 }
 
-// The same for tiled matrices, all Q4_K or all 16-bit, on an FP16 input with ldx values per row. With `peer` (a peer_slot, one
+// The same for tiled matrices, on an FP16 input with ldx values per row. With `peer` (a peer_slot, one
 // matrix, up to 16 rows) the rows also go to the other card.
 void GlEngine::project_f16(int c, const __half* x, int ldx, int rows, std::initializer_list<Proj> ps, void* peer) {
 #if defined(FNX_HIP)
     auto& s = *cs_[c];
     const int  n_in = ps.begin()->m->n_in;
-    const bool q4k  = ps.begin()->m->ggml_type == fnx::T_Q4_K;
-    if (q4k && rows >= DENSE_MIN_ROWS) {
+    if (has_codec(ps.begin()->m->ggml_type) && rows >= DENSE_MIN_ROWS) {
         for (const Proj& p : ps) dense_project(c, *p.m, x, ldx, p.out, rows);
         return;
     }
     if (ldx != n_in) throw std::runtime_error("strata-split-glimmer: strided input for a small batch");
-    for (int r = 0; r < rows; r += TILED_ROWS) {
-        kernels::TiledSet set{};
-        int i = 0, tiles = 0;
-        for (const Proj& p : ps) {
-            set.w[i]       = static_cast<const uint4*>(p.m->d_ptr);
-            set.out[i]     = p.out + (size_t) r * p.m->n_out;
-            set.n_out[i]   = p.m->n_out;
-            set.tiles[i++] = tiles += p.m->n_out / 16;
+    // One launch per type, but IQ4_XS takes Q5_K along: llama.cpp's IQ4_XS files keep attn_v in it.
+    const bool has_iq4 = std::any_of(ps.begin(), ps.end(), [](const Proj& p) { return p.m->ggml_type == fnx::T_IQ4_XS; });
+    const auto launch_type = [&](const Proj& p) -> uint32_t { return has_iq4 && p.m->ggml_type == fnx::T_Q5_K ? fnx::T_IQ4_XS : p.m->ggml_type; };
+    for (auto first = ps.begin(); first != ps.end(); ++first) {
+        const uint32_t type = launch_type(*first);
+        if (std::any_of(ps.begin(), first, [&](const Proj& p) { return launch_type(p) == type; })) continue;
+        for (int r = 0; r < rows; r += TILED_ROWS) {
+            kernels::TiledSet set{};
+            int i = 0, tiles = 0;
+            bool pairs = true, mixed = false;
+            for (const Proj& p : ps) {
+                if (launch_type(p) != type) continue;
+                set.other[i]   = p.m->ggml_type != type;
+                mixed          = mixed || set.other[i];
+                pairs          = pairs && p.m->n_out % 32 == 0;
+                set.w[i]       = static_cast<const uint4*>(p.m->d_ptr);
+                set.out[i]     = p.out + (size_t) r * p.m->n_out;
+                set.n_out[i]   = p.m->n_out;
+                set.tiles[i++] = tiles += p.m->n_out / 16;
+            }
+            const int T = std::min(TILED_ROWS, rows - r);
+            const auto launch = [&](auto tt, auto nt) {
+                constexpr int TT = decltype(tt)::value, NT = decltype(nt)::value;
+                const __half* xr = x + (size_t) r * n_in;
+                if (mixed) {
+                    kernels::k_tiled_wmma<kernels::IQ4XS, TT, NT, false, kernels::Q5K><<<tiles / NT, 256, 0, s.stream>>>(set, xr, n_in, T, nullptr);
+                    return;
+                }
+                with_codec(type, [&](auto codec) {
+                    kernels::k_tiled_wmma<decltype(codec), TT, NT><<<tiles / NT, 256, 0, s.stream>>>(set, xr, n_in, T, nullptr);
+                });
+            };
+            const auto by_rows = [&](auto nt) {
+                if (T <= 32)      launch(std::integral_constant<int, 2>{}, nt);
+                else if (T <= 48) launch(std::integral_constant<int, 3>{}, nt);
+                else              launch(std::integral_constant<int, 4>{}, nt);
+            };
+            if (peer) {
+                with_codec(type, [&](auto codec) {
+                    kernels::k_tiled_wmma<decltype(codec), 1, 1, true><<<tiles, 256, 0, s.stream>>>(set, x, n_in, T, static_cast<uint4*>(peer));
+                });
+            } else if (T <= 16) launch(std::integral_constant<int, 1>{}, std::integral_constant<int, 1>{});
+            else if (pairs) by_rows(std::integral_constant<int, 2>{});
+            else            by_rows(std::integral_constant<int, 1>{});
         }
-        const int T = std::min(TILED_ROWS, rows - r);
-        const auto launch = [&](auto tt, auto nt) {
-            constexpr int TT = decltype(tt)::value, NT = decltype(nt)::value;
-            const __half* xr = x + (size_t) r * n_in;
-            if (q4k) kernels::k_tiled_wmma<true, TT, NT><<<tiles / NT, 256, 0, s.stream>>>(set, xr, n_in, T, nullptr);
-            else     kernels::k_tiled_wmma<false, TT, NT><<<tiles / NT, 256, 0, s.stream>>>(set, xr, n_in, T, nullptr);
-        };
-        const auto by_rows = [&](auto nt) {
-            if (T <= 32)      launch(std::integral_constant<int, 2>{}, nt);
-            else if (T <= 48) launch(std::integral_constant<int, 3>{}, nt);
-            else              launch(std::integral_constant<int, 4>{}, nt);
-        };
-        const bool pairs = std::all_of(ps.begin(), ps.end(), [](const Proj& p) { return p.m->n_out % 32 == 0; });
-        if (peer)       kernels::k_tiled_wmma<true, 1, 1, true><<<tiles, 256, 0, s.stream>>>(set, x, n_in, T, static_cast<uint4*>(peer));
-        else if (T <= 16) launch(std::integral_constant<int, 1>{}, std::integral_constant<int, 1>{});
-        else if (pairs) by_rows(std::integral_constant<int, 2>{});
-        else            by_rows(std::integral_constant<int, 1>{});
     }
 #else
     (void) c; (void) x; (void) ldx; (void) rows; (void) ps;
@@ -642,22 +685,24 @@ void GlEngine::project_f16(int c, const __half* x, int ldx, int rows, std::initi
 template <typename Layer>
 bool GlEngine::can_fuse_ffn(const Layer& l) const {
     return cs_[0]->wmma && l.wffn_gate.tiled && l.wffn_up.tiled && l.wffn_down.tiled &&
-           l.wffn_gate.ggml_type == fnx::T_Q4_K && l.wffn_up.ggml_type == fnx::T_Q4_K;
+           has_codec(l.wffn_gate.ggml_type) && l.wffn_up.ggml_type == l.wffn_gate.ggml_type;
 }
 template <typename Layer>
 void GlEngine::fused_ffn(int c, const Layer& l, int n, int n_ff, int rows, float* out, void* peer) {
 #if defined(FNX_HIP)
     auto& s = *cs_[c];
     __half* h = reinterpret_cast<__half*>(s.ffn_g);
-    kernels::k_tiled_swiglu<<<n_ff / 16, 256, 0, s.stream>>>(static_cast<const uint4*>(l.wffn_gate.d_ptr), static_cast<const uint4*>(l.wffn_up.d_ptr),
-                                                             s.x_f16, h, n_ff, n, rows);
+    with_codec(l.wffn_gate.ggml_type, [&](auto codec) {
+        kernels::k_tiled_swiglu<decltype(codec)><<<n_ff / 16, 256, 0, s.stream>>>(static_cast<const uint4*>(l.wffn_gate.d_ptr), static_cast<const uint4*>(l.wffn_up.d_ptr),
+                                                                                  s.x_f16, h, n_ff, n, rows);
+    });
     project_f16(c, h, n_ff, rows, {{&l.wffn_down, out}}, peer);
 #else
     (void) c; (void) l; (void) n; (void) n_ff; (void) rows; (void) out; (void) peer;
 #endif
 }
 
-// The FP16 copy of a tiled Q4_K matrix in w_f16. It stays valid until forget_unpacked(), so both halves of a chunk share it.
+// The FP16 copy of a tiled quantized matrix in w_f16. It stays valid until forget_unpacked(), so both halves of a chunk share it.
 // Everything that reads w_f16 runs on `stream` in launch order, so the space may be handed out again without waiting.
 const __half* GlEngine::unpacked(int c, const GlMatrix& m) {
 #if defined(FNX_HIP)
@@ -668,7 +713,12 @@ const __half* GlEngine::unpacked(int c, const GlMatrix& m) {
     if (n > W_F16_ELEMS) throw std::runtime_error("strata-split-glimmer: matrix too large to unpack");
     __half* w = s.w_f16 + s.w_used;
     const int n_sb = m.n_in / 256;
-    kernels::k_unpack_q4k_f16<<<(m.n_out / 16 * n_sb + 1) / 2, 256, 0, s.stream>>>(static_cast<const uint4*>(m.d_ptr), w, m.n_out, n_sb);
+    const int blocks = (m.n_out / 16 * n_sb + 1) / 2;
+    const auto* src = static_cast<const uint4*>(m.d_ptr);
+    with_codec(m.ggml_type, [&](auto codec) {
+        if constexpr (std::is_same_v<decltype(codec), kernels::Q4K>) kernels::k_unpack_q4k_f16<<<blocks, 256, 0, s.stream>>>(src, w, m.n_out, n_sb);
+        else kernels::k_unpack_f16<decltype(codec)><<<blocks, 256, 0, s.stream>>>(src, w, m.n_out, n_sb);
+    });
     s.w_used += n;
     s.w_have.push_back({&m, w});
     return w;

@@ -7,6 +7,7 @@
 
 #include <cmath>
 #include <cstdint>
+#include <type_traits>
 
 #include "gl_kernels.cuh"
 
@@ -273,28 +274,28 @@ __global__ void __launch_bounds__(256) k_p2p_reduce_conv_norm(const float* __res
 
 // ---------------------------------------------------------------------------
 // Weights in tiles of 16 rows, the shape one matrix op eats: lane l of a wave loads row l, and the 16 lanes together read
-// one contiguous piece of memory. Rearranged in place after loading (k_tile_*); a tile covers the same bytes as its rows.
-//   Q4_K      [tile][superblock][9 pieces][16 rows] x 16 bytes. Piece 0 is the block header (d, dmin, packed 6-bit scales),
-//             piece 1 + g the 32 weights of scale group g: 8 per word, pair i of a word at bits 4i and 16 + 4i.
-//   F16/BF16  [tile][16 columns][16 rows] x 16 FP16 weights.
+// one contiguous piece of memory. Rearranged in place after loading (k_tile*); a tile covers the same bytes as its rows.
+//   F16/BF16   [tile][16 columns][16 rows] x 16 FP16 weights.
+//   quantized  [tile][superblock][pieces][16 rows] x 16 bytes; a codec below says which pieces. Every codec has 8 groups of 32
+//              weights per superblock. The low 4 bits of a group fill one piece, 8 weights per word: weight k at put4(k),
+//              in IQ4_XS at bit 4k.
+// A codec holds: BYTES, a superblock's size in GGUF order; CELL, uint4 per tile and superblock; tile(), which writes one row's
+// superblock; head(), the scales of a superblock; half(), weights 16 * part .. + 15 of a group as FP16, times GAIN. SPLIT: decoding
+// costs more than exchanging the result, so a wave's two halves, which need the same weights, decode 16 of the 32 each.
 // ---------------------------------------------------------------------------
 constexpr int Q4K_TILE = 9 * 16;   // uint4 per tile and superblock
 
-__global__ void k_tile_q4k(const uint4* __restrict__ src, uint4* __restrict__ dst, int n_out, int n_sb) {
-    const size_t total = (size_t) n_out * n_sb * 9;
+// Pair i of a word lies at bits 4i and 16 + 4i.
+__device__ __forceinline__ int put4(int k) { return (k & 6) * 2 + (k & 1) * 16; }
+__device__ __forceinline__ uint32_t load_u16(const uint8_t* b) { return (uint32_t) b[0] | (uint32_t) b[1] << 8; }
+
+// GGUF rows -> tiles, one superblock per thread.
+template <class C>
+__global__ void k_tile(const uint8_t* __restrict__ src, uint4* __restrict__ dst, int n_out, int n_sb) {
+    const size_t total = (size_t) n_out * n_sb;
     for (size_t e = blockIdx.x * blockDim.x + threadIdx.x; e < total; e += (size_t) gridDim.x * blockDim.x) {
-        const size_t blk = e / 9, row = blk / n_sb, sb = blk % n_sb;
-        const int    p   = (int) (e % 9);
-        const uint4* b   = src + blk * 9;
-        uint4 v = b[0];
-        if (p > 0) {
-            const int g = p - 1, sh = (g & 1) * 4;
-            const uint8_t* q = reinterpret_cast<const uint8_t*>(b + 1) + (g >> 1) * 32;
-            uint32_t o[4] = {0, 0, 0, 0};
-            for (int i = 0; i < 32; ++i) o[i >> 3] |= (uint32_t) (q[i] >> sh & 15) << ((i & 6) * 2 + (i & 1) * 16);
-            v = make_uint4(o[0], o[1], o[2], o[3]);
-        }
-        dst[((row >> 4) * n_sb + sb) * Q4K_TILE + p * 16 + (row & 15)] = v;
+        const size_t row = e / n_sb, sb = e % n_sb;
+        C::tile(src + e * C::BYTES, dst + ((row >> 4) * n_sb + sb) * C::CELL, (int) (row & 15));
     }
 }
 
@@ -308,9 +309,10 @@ __global__ void k_tile_16bit(const uint16_t* __restrict__ src, __half* __restric
     }
 }
 
-// Scale and offset of group g from a block header, as weight = (16 + q) * s + c, scaled up by Q4K_GAIN so that small
-// weights keep all FP16 bits.
+// Weights travel scaled up by GAIN so that small ones keep all FP16 bits.
 constexpr float Q4K_GAIN = 64.0f;
+// Scale and offset of group g from a Q4_K / Q5_K block header, as weight = (BIAS + q) * s + c.
+template <int BIAS = 16>
 __device__ __forceinline__ void q4k_scale(const uint4& h, int g, float gain, float& s, float& c) {
     const float2 dm = __half22float2(__builtin_bit_cast(__half2, h.x));
     const int b = (g & 3) * 8;
@@ -323,12 +325,267 @@ __device__ __forceinline__ void q4k_scale(const uint4& h, int g, float gain, flo
         lm = (h.w >> (b + 4) & 15u) | (h.z >> (b + 6) & 3u) << 4;
     }
     s = gain * dm.x * (float) ls;
-    c = -gain * dm.y * (float) lm - 16.0f * s;
+    c = -gain * dm.y * (float) lm - (float) BIAS * s;
 }
 // Weights 2i, 2i + 1 of a word as FP16 16 + q: the 4 bits go to the top of the mantissa, so no conversion is needed.
 __device__ __forceinline__ __half2 q4k_pair(uint32_t w, int i) {
     const uint32_t t = i == 0 ? w << 6 : i == 1 ? w << 2 : i == 2 ? w >> 2 : w >> 6;
     return __builtin_bit_cast(__half2, (t & 0x03C003C0u) | 0x4C004C00u);
+}
+__device__ __forceinline__ uint32_t shift_to(uint32_t w, int from, int to) { return from <= to ? w << (to - from) : w >> (from - to); }
+
+using h16 = _Float16 __attribute__((ext_vector_type(16)));
+__device__ __forceinline__ float low_half(uint32_t bits) { return (float) __builtin_bit_cast(_Float16, (uint16_t) bits); }
+__device__ __forceinline__ __half2 twice(float v) { return __floats2half2_rn(v, v); }
+// A scale rounded to 9 bits: 3 * 2^n times it is then an FP16 number, so an offset of that size cancels without an error.
+__device__ __forceinline__ float scale9(float s) { return __uint_as_float((__float_as_uint(s) + 0x4000u) & 0xFFFF8000u); }
+// 16 weights from 8 pairs, each through pair * s + c.
+template <class Pair>
+__device__ __forceinline__ h16 scaled(Pair pair, __half2 s, __half2 c) {
+    __half2 h[8];
+#pragma unroll
+    for (int i = 0; i < 8; ++i) h[i] = __hfma2(pair(i), s, c);
+    h16 v;
+    __builtin_memcpy(&v, h, 32);
+    return v;
+}
+__device__ __forceinline__ h16 q4k_fragment(uint32_t w0, uint32_t w1, __half2 s, __half2 c) {
+    return scaled([&](int i) { return q4k_pair(i < 4 ? w0 : w1, i & 3); }, s, c);
+}
+
+// Pieces: block header (d, dmin, packed 6-bit scales), 8 groups.
+struct Q4K {
+    static constexpr int BYTES = 144, CELL = Q4K_TILE;
+    static constexpr bool SPLIT = false;
+    static constexpr float GAIN = Q4K_GAIN;
+    using Head = uint4;
+    __device__ static void tile(const uint8_t* b, uint4* cell, int lo) {
+        __builtin_memcpy(cell + lo, b, 16);
+        for (int g = 0; g < 8; ++g) {
+            uint32_t o[4] = {0, 0, 0, 0};
+            for (int k = 0; k < 32; ++k) o[k >> 3] |= (uint32_t) (b[16 + (g >> 1) * 32 + k] >> (g & 1) * 4 & 15) << put4(k);
+            cell[16 + g * 16 + lo] = make_uint4(o[0], o[1], o[2], o[3]);
+        }
+    }
+    __device__ __forceinline__ static Head head(const uint4* cell, int lo) { return cell[lo]; }
+    __device__ __forceinline__ static h16 half(const uint4* cell, int lo, const Head& h, int g, int part) {
+        float s, c;
+        q4k_scale(h, g, GAIN, s, c);
+        const __half2 s2 = twice(s), c2 = twice(c);
+        const uint2 raw = reinterpret_cast<const uint2*>(cell + 16 + g * 16 + lo)[part];
+        return q4k_fragment(raw.x, raw.y, s2, c2);
+    }
+};
+
+// Pieces: the 8 blocks' FP16 scales, 8 groups. weight = (q - 8) * d.
+struct Q40 {
+    static constexpr int BYTES = 8 * 18, CELL = 9 * 16;
+    static constexpr bool SPLIT = false;
+    static constexpr float GAIN = Q4K_GAIN;
+    using Head = uint4;
+    __device__ static void tile(const uint8_t* b, uint4* cell, int lo) {
+        uint32_t d[4] = {0, 0, 0, 0};
+        for (int g = 0; g < 8; ++g, b += 18) {
+            d[g >> 1] |= load_u16(b) << (g & 1) * 16;
+            uint32_t o[4] = {0, 0, 0, 0};
+            for (int k = 0; k < 32; ++k) o[k >> 3] |= (uint32_t) (b[2 + (k & 15)] >> (k >> 4) * 4 & 15) << put4(k);
+            cell[16 + g * 16 + lo] = make_uint4(o[0], o[1], o[2], o[3]);
+        }
+        cell[lo] = make_uint4(d[0], d[1], d[2], d[3]);
+    }
+    __device__ __forceinline__ static Head head(const uint4* cell, int lo) { return cell[lo]; }
+    __device__ __forceinline__ static h16 half(const uint4* cell, int lo, const Head& h, int g, int part) {
+        const uint32_t d2 = g < 2 ? h.x : g < 4 ? h.y : g < 6 ? h.z : h.w;
+        const float s = scale9(GAIN * low_half(g & 1 ? d2 >> 16 : d2));
+        const __half2 s2 = twice(s), c2 = twice(-24.0f * s);
+        const uint2 raw = reinterpret_cast<const uint2*>(cell + 16 + g * 16 + lo)[part];
+        return q4k_fragment(raw.x, raw.y, s2, c2);
+    }
+};
+
+// Pieces: block header as Q4_K, the 5th bits (one word per group in two pieces: weight k at bit k / 2 + 16 * (k & 1)), 8 groups.
+struct Q5K {
+    static constexpr int BYTES = 176, CELL = 11 * 16;
+    static constexpr bool SPLIT = true;
+    static constexpr float GAIN = Q4K_GAIN;
+    using Head = uint4;
+    __device__ static void tile(const uint8_t* b, uint4* cell, int lo) {
+        __builtin_memcpy(cell + lo, b, 16);
+        uint32_t top[8];
+        for (int g = 0; g < 8; ++g) {
+            uint32_t o[4] = {0, 0, 0, 0};
+            top[g] = 0;
+            for (int k = 0; k < 32; ++k) {
+                o[k >> 3] |= (uint32_t) (b[48 + (g >> 1) * 32 + k] >> (g & 1) * 4 & 15) << put4(k);
+                top[g] |= (uint32_t) (b[16 + k] >> g & 1) << ((k >> 1) + (k & 1) * 16);
+            }
+            cell[48 + g * 16 + lo] = make_uint4(o[0], o[1], o[2], o[3]);
+        }
+        cell[16 + lo] = make_uint4(top[0], top[1], top[2], top[3]);
+        cell[32 + lo] = make_uint4(top[4], top[5], top[6], top[7]);
+    }
+    __device__ __forceinline__ static Head head(const uint4* cell, int lo) { return cell[lo]; }
+    __device__ __forceinline__ static h16 half(const uint4* cell, int lo, const Head& h, int g, int part) {
+        float s, c;
+        q4k_scale<32>(h, g, GAIN, s, c);
+        const __half2 s2 = twice(s), c2 = twice(c);
+        const uint2 raw = reinterpret_cast<const uint2*>(cell + 48 + g * 16 + lo)[part];
+        const uint32_t top = reinterpret_cast<const uint32_t*>(cell + 16 + (g >> 2) * 16 + lo)[g & 3] >> part * 8;
+        return scaled([&](int i) {         // 32 + q
+            return __builtin_bit_cast(__half2, (shift_to(i < 4 ? raw.x : raw.y, (i & 3) * 4, 5) & 0x01E001E0u) | (shift_to(top, i, 9) & 0x02000200u) | 0x50005000u);
+        }, s2, c2);
+    }
+};
+
+// Pieces: the 16 int8 scales, 8 groups, the upper 2 bits (two words per group in four pieces: weight k of 16 at bits
+// k / 2 * 2 + 16 * (k & 1)); then the 16 rows' FP16 d. weight = (q - 32) * d * scale.
+struct Q6K {
+    static constexpr int BYTES = 210, CELL = 210;
+    static constexpr bool SPLIT = true;
+    static constexpr float GAIN = Q4K_GAIN;
+    struct Head { uint4 sc; float d; };
+    __device__ static void tile(const uint8_t* b, uint4* cell, int lo) {
+        __builtin_memcpy(cell + lo, b + 192, 16);
+        for (int g = 0; g < 8; ++g) {
+            const int m = g & 3;
+            const uint8_t* ql = b + (g >> 2) * 64 + (m & 1) * 32;
+            const uint8_t* qh = b + 128 + (g >> 2) * 32;
+            uint32_t o[4] = {0, 0, 0, 0}, top[2] = {0, 0};
+            for (int k = 0; k < 32; ++k) {
+                o[k >> 3]   |= (uint32_t) (ql[k] >> (m >> 1) * 4 & 15) << put4(k);
+                top[k >> 4] |= (uint32_t) (qh[k] >> m * 2 & 3) << ((k & 14) + (k & 1) * 16);
+            }
+            cell[16 + g * 16 + lo] = make_uint4(o[0], o[1], o[2], o[3]);
+            __builtin_memcpy(reinterpret_cast<uint32_t*>(cell + 144 + (g >> 1) * 16 + lo) + (g & 1) * 2, top, 8);
+        }
+        reinterpret_cast<uint16_t*>(cell + 208)[lo] = (uint16_t) load_u16(b + 208);
+    }
+    __device__ __forceinline__ static Head head(const uint4* cell, int lo) {
+        return {cell[lo], GAIN * (float) reinterpret_cast<const _Float16*>(cell + 208)[lo]};
+    }
+    __device__ __forceinline__ static h16 half(const uint4* cell, int lo, const Head& h, int g, int part) {
+        const uint32_t sc = (g < 2 ? h.sc.x : g < 4 ? h.sc.y : g < 6 ? h.sc.z : h.sc.w) >> (g & 1) * 16;
+        const float s = scale9(h.d * (float) (int8_t) (sc >> part * 8));
+        const uint2 raw = reinterpret_cast<const uint2*>(cell + 16 + g * 16 + lo)[part];
+        const uint32_t top = reinterpret_cast<const uint32_t*>(cell + 144 + (g >> 1) * 16 + lo)[(g & 1) * 2 + part];
+        return scaled([&](int i) {         // 64 + q
+            return __builtin_bit_cast(__half2, (shift_to(i < 4 ? raw.x : raw.y, (i & 3) * 4, 4) & 0x00F000F0u) | (shift_to(top, i * 2, 8) & 0x03000300u) | 0x54005400u);
+        }, twice(s), twice(-96.0f * s));
+    }
+};
+
+// The IQ4 code book as bytes 128 + value, for two byte permutes: v_perm_b32 picks byte `sel` of 8 for sel 0..7. For the other
+// half of the codes it returns a constant (8..11: the sign of byte 1, 3, 5, 7; 12: 0; 13..15: 0xFF), which the other table
+// has XORed in, so lo[code] ^ hi[code ^ 8] is the entry.
+struct Iq4Book {
+    uint32_t lo[2] = {0, 0}, hi[2] = {0, 0};
+    constexpr Iq4Book() {
+        const int v[16] = {-127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113};
+        uint8_t a[8] = {}, b[8] = {};
+        const auto other = [](const uint8_t* t, int j) -> uint8_t {
+            return j < 4 ? (t[2 * j + 1] & 0x80 ? 0xFF : 0) : j == 4 ? 0 : 0xFF;
+        };
+        for (int pass = 0; pass < 8; ++pass)       // each constant hangs on a sign of the other table; the chain ends after 4
+            for (int j = 0; j < 8; ++j) {
+                a[j] = (uint8_t) (v[j] + 128) ^ other(b, j);
+                b[j] = (uint8_t) (v[j + 8] + 128) ^ other(a, j);
+            }
+        for (int j = 0; j < 8; ++j) {
+            lo[j >> 2] |= (uint32_t) a[j] << (j & 3) * 8;
+            hi[j >> 2] |= (uint32_t) b[j] << (j & 3) * 8;
+        }
+    }
+};
+// 4 codes, one per byte -> 4 bytes 128 + value
+__device__ __forceinline__ uint32_t iq4_bytes(uint32_t codes) {
+    constexpr Iq4Book T;
+    return __builtin_amdgcn_perm(T.lo[1], T.lo[0], codes) ^ __builtin_amdgcn_perm(T.hi[1], T.hi[0], codes ^ 0x08080808u);
+}
+
+// Pieces: 8 bytes per row of d and packed 6-bit scales (half a piece), 8 groups in GGUF's nibble values, weight k of a word at
+// bit 4k, so that a byte is a pair. weight = value[code] * d * (scale - 32).
+struct IQ4XS {
+    static constexpr int BYTES = 136, CELL = 136;
+    static constexpr float GAIN = Q4K_GAIN;
+    using Head = uint2;
+    __device__ static void tile(const uint8_t* b, uint4* cell, int lo) {
+        __builtin_memcpy(reinterpret_cast<uint2*>(cell) + lo, b, 8);
+        for (int g = 0; g < 8; ++g) {
+            uint32_t o[4] = {0, 0, 0, 0};
+            for (int k = 0; k < 32; ++k)
+                o[k >> 3] |= (uint32_t) (b[8 + g * 16 + (k & 15)] >> (k >> 4) * 4 & 15) << (k & 7) * 4;
+            cell[8 + g * 16 + lo] = make_uint4(o[0], o[1], o[2], o[3]);
+        }
+    }
+    // The scale of group g, times GAIN
+    __device__ __forceinline__ static float scale(const Head& h, int g) {
+        return GAIN * low_half(h.x) * (float) ((int) ((h.y >> g * 4 & 15u) | (h.x >> (16 + g * 2) & 3u) << 4) - 32);
+    }
+    __device__ __forceinline__ static Head head(const uint4* cell, int lo) { return reinterpret_cast<const uint2*>(cell)[lo]; }
+    __device__ __forceinline__ static h16 half(const uint4* cell, int lo, const Head& h, int g, int part) {
+        const float s = scale9(0.25f * scale(h, g));       // a pair is 1024 + 4 * (128 + value)
+        const __half2 s2 = twice(s), c2 = twice(-1536.0f * s);
+        const uint2 raw = reinterpret_cast<const uint2*>(cell + 8 + g * 16 + lo)[part];
+        const uint32_t even[2] = {iq4_bytes(raw.x & 0x0F0F0F0Fu), iq4_bytes(raw.y & 0x0F0F0F0Fu)};
+        const uint32_t odd[2]  = {iq4_bytes(raw.x >> 4 & 0x0F0F0F0Fu), iq4_bytes(raw.y >> 4 & 0x0F0F0F0Fu)};
+        return scaled([&](int i) {
+            const uint32_t b = i & 3, t = __builtin_amdgcn_perm(odd[i >> 2], even[i >> 2], 0x0C040C00u + b * 0x00010001u);
+            return __builtin_bit_cast(__half2, t << 2 | 0x64006400u);
+        }, s2, c2);
+    }
+};
+
+// 16-bit weights, tiled by k_tile_16bit.
+struct F16 {
+    static constexpr int CELL = 512;
+    static constexpr bool SPLIT = false;
+    static constexpr float GAIN = 1.0f;
+    struct Head {};
+    __device__ __forceinline__ static Head head(const uint4*, int) { return {}; }
+    __device__ __forceinline__ static h16 half(const uint4* cell, int lo, const Head&, int g, int part) {
+        h16 v;
+        __builtin_memcpy(&v, cell + g * 64 + part * 32 + 2 * lo, 32);
+        return v;
+    }
+};
+
+// Lanes l and l + 16 hold the weights of one row, 0..15 and 16..31 of a group: both get both.
+__device__ __forceinline__ void share_halves(const h16& own, int hi, h16& w0, h16& w1) {
+    uint32_t v[8], a[8], b[8];
+    __builtin_memcpy(v, &own, 32);
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        const uint32_t oth = __builtin_amdgcn_permlanex16(v[i], v[i], 0x76543210u, 0xfedcba98u, false, false);   // lane ^ 16
+        a[i] = hi ? oth : v[i];
+        b[i] = hi ? v[i] : oth;
+    }
+    __builtin_memcpy(&w0, a, 32);
+    __builtin_memcpy(&w1, b, 32);
+}
+// The 32 weights of a group, for a wave whose lanes l and l + 16 load the same row.
+template <class C>
+__device__ __forceinline__ void load_unit(const uint4* cell, int lane, const typename C::Head& h, int g, h16& w0, h16& w1) {
+    const int lo = lane & 15, hi = lane >> 4;
+    if constexpr (C::SPLIT) {
+        const h16 own = C::half(cell, lo, h, g, hi);
+        share_halves(own, hi, w0, w1);
+    } else {
+        w0 = C::half(cell, lo, h, g, 0);
+        w1 = C::half(cell, lo, h, g, 1);
+    }
+}
+
+// Tiled weights of the other codecs -> FP16 rows, as k_unpack_q4k_f16 does it for Q4_K.
+template <class C>
+__global__ void __launch_bounds__(256) k_unpack_f16(const uint4* __restrict__ w, __half* __restrict__ out, int n_out, int n_sb) {
+    const int unit = blockIdx.x * 8 + (threadIdx.x >> 5);          // (tile, superblock) * 4 + pair of groups
+    const int lane = threadIdx.x & 31, lo = lane & 15;
+    const int cell = unit >> 2, tile = cell / n_sb, sb = cell % n_sb, g = (unit & 3) * 2 + (lane >> 4);
+    if (tile * 16 >= n_out) return;
+    const uint4* wc = w + (size_t) cell * C::CELL;
+    const typename C::Head h = C::head(wc, lo);
+    const h16 v[2] = {C::half(wc, lo, h, g, 0) * (_Float16) (1.0f / C::GAIN), C::half(wc, lo, h, g, 1) * (_Float16) (1.0f / C::GAIN)};
+    __builtin_memcpy(out + ((size_t) (tile * 16 + lo) * n_sb + sb) * 256 + g * 32, v, 64);
 }
 
 // Tiled Q4_K -> FP16 rows for the prompt's matrix products. Block: 256, one wave per (tile, superblock, 4 scale groups).
@@ -364,10 +621,10 @@ struct TiledSet {
     float*       out[4];
     int          n_out[4];
     int          tiles[4];   // running count of 16-row tiles, up to and including this matrix
+    bool         other[4];   // tiled for the kernel's second codec
 };
 
 #if defined(GL_WMMA_DEVICE)
-using h16 = _Float16 __attribute__((ext_vector_type(16)));
 using f8  = float __attribute__((ext_vector_type(8)));
 
 __device__ __forceinline__ h16 load_h16(const void* p) {
@@ -375,79 +632,155 @@ __device__ __forceinline__ h16 load_h16(const void* p) {
     __builtin_memcpy(&v, static_cast<const uint4*>(p), 32);
     return v;
 }
-__device__ __forceinline__ h16 q4k_fragment(uint32_t w0, uint32_t w1, __half2 s, __half2 c) {
-    __half2 h[8];
+#endif
+
+#if defined(GL_WMMA_DEVICE)
+// LDS table of IQ4_XS: the values of a byte's two codes as FP16.
+__device__ __forceinline__ void fill_iq4_pairs(uint32_t* pairs) {
+    const uint32_t i = threadIdx.x, v = iq4_bytes((i & 15u) | (i >> 4 & 15u) << 8);
+    if (i < 256) pairs[i] = __builtin_bit_cast(uint32_t, __floats2half2_rn((float) (int) (v & 255u) - 128.0f, (float) (int) (v >> 8 & 255u) - 128.0f));
+}
+template <class P>
+__device__ __forceinline__ P load_at(const void* base, uint32_t bytes) { return *reinterpret_cast<const P*>(static_cast<const char*>(base) + bytes); }
+
+// tiled_columns for IQ4_XS. A wave takes two neighbouring groups of every other superblock: they read whole cache lines of x, and
+// all addresses are a base plus a 32-bit offset that grows by a constant. The weights come out of `pairs` (fill_iq4_pairs) exact,
+// with nothing left but the scale.
+template <int TT, int M>
+__device__ __forceinline__ void iq4_columns(const uint4* const (&w)[M], const __half* x, int n_in, int T, f8 (&acc)[M][TT], const uint32_t* pairs) {
+    constexpr uint32_t CELL_BYTES = IQ4XS::CELL * 16;
+    const int wave = threadIdx.x >> 5, lane = threadIdx.x & 31, lo = lane & 15, hi = lane >> 4, n_sb = n_in >> 8;
+    const int g = (wave & 3) * 2, sb0 = wave >> 2;
+    uint32_t at_h = sb0 * CELL_BYTES + lo * 8, at_w = sb0 * CELL_BYTES + (8 + g * 16 + lo) * 16 + hi * 8, at_x[TT];
 #pragma unroll
-    for (int i = 0; i < 4; ++i) {
-        h[i]     = __hfma2(q4k_pair(w0, i), s, c);
-        h[4 + i] = __hfma2(q4k_pair(w1, i), s, c);
+    for (int t = 0; t < TT; ++t) {
+        at_x[t] = (uint32_t) min(16 * t + lo, T - 1) * n_in * 2 + sb0 * 512 + g * 64;
+#pragma unroll
+        for (int j = 0; j < M; ++j) acc[j][t] = f8{0, 0, 0, 0, 0, 0, 0, 0};
     }
-    h16 v;
-    __builtin_memcpy(&v, h, 32);
-    return v;
+    for (int sb = sb0; sb < n_sb; sb += 2) {
+        uint2 raw[2][M], head[M];
+#pragma unroll
+        for (int j = 0; j < M; ++j) {
+            head[j]   = load_at<uint2>(w[j], at_h);
+            raw[0][j] = load_at<uint2>(w[j], at_w);
+            raw[1][j] = load_at<uint2>(w[j], at_w + 256);
+        }
+        at_h += 2 * CELL_BYTES;
+        at_w += 2 * CELL_BYTES;
+#pragma unroll
+        for (int k = 0; k < 2; ++k) {
+            h16 xv[TT][2], wv[M][2];
+#pragma unroll
+            for (int t = 0; t < TT; ++t) {
+                xv[t][0] = load_h16(reinterpret_cast<const char*>(x) + at_x[t] + k * 64);
+                xv[t][1] = load_h16(reinterpret_cast<const char*>(x) + at_x[t] + k * 64 + 32);
+            }
+#pragma unroll
+            for (int j = 0; j < M; ++j) {
+                const __half2 s = twice(IQ4XS::scale(head[j], g + k));
+                __half2 h[8];
+#pragma unroll
+                for (int i = 0; i < 8; ++i) {
+                    const uint32_t v = i < 4 ? raw[k][j].x : raw[k][j].y, b = i & 3;
+                    h[i] = __hmul2(load_at<__half2>(pairs, (b == 0 ? v << 2 : v >> (8 * b - 2)) & 0x3FCu), s);
+                }
+                h16 own;
+                __builtin_memcpy(&own, h, 32);
+                share_halves(own, hi, wv[j][0], wv[j][1]);
+            }
+#pragma unroll
+            for (int t = 0; t < TT; ++t)
+#pragma unroll
+                for (int j = 0; j < M; ++j) {
+                    acc[j][t] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(xv[t][0], wv[j][0], acc[j][t]);
+                    acc[j][t] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(xv[t][1], wv[j][1], acc[j][t]);
+                }
+        }
+#pragma unroll
+        for (int t = 0; t < TT; ++t) at_x[t] += 1024;
+    }
+}
+
+// One wave's part of the matrix kernels: acc = its columns of M tiles, which start at w[], times x.
+template <class C, int TT, int M>
+__device__ __forceinline__ void tiled_columns(const uint4* const (&wt)[M], const __half* x, int n_in, int T, f8 (&acc)[M][TT]) {
+    if constexpr (std::is_same_v<C, IQ4XS>) {
+        __shared__ uint32_t s_pairs[256];
+        fill_iq4_pairs(s_pairs);
+        __syncthreads();
+        iq4_columns<TT, M>(wt, x, n_in, T, acc, s_pairs);
+    } else {
+        const int wave = threadIdx.x >> 5, lane = threadIdx.x & 31, lo = lane & 15;
+        const int n_sb = n_in >> 8, u0 = wave * n_sb, u1 = u0 + n_sb;  // of n_sb * 8 scale groups
+        const __half* xr[TT];
+#pragma unroll
+        for (int t = 0; t < TT; ++t) {
+            xr[t] = x + (size_t) min(16 * t + lo, T - 1) * n_in;
+#pragma unroll
+            for (int j = 0; j < M; ++j) acc[j][t] = f8{0, 0, 0, 0, 0, 0, 0, 0};
+        }
+        typename C::Head head[M];
+        for (int u = u0; u < u1; ++u) {
+            const int sb = u >> 3, g = u & 7;
+            if (g == 0 || u == u0) {
+#pragma unroll
+                for (int j = 0; j < M; ++j) head[j] = C::head(wt[j] + (size_t) sb * C::CELL, lo);
+            }
+            if constexpr (TT == 1 && M > 1) {          // one matrix after the other keeps fewer registers alive
+                const h16 x0 = load_h16(xr[0] + u * 32), x1 = load_h16(xr[0] + u * 32 + 16);
+#pragma unroll
+                for (int j = 0; j < M; ++j) {
+                    h16 w0, w1;
+                    load_unit<C>(wt[j] + (size_t) sb * C::CELL, lane, head[j], g, w0, w1);
+                    acc[j][0] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(x0, w0, acc[j][0]);
+                    acc[j][0] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(x1, w1, acc[j][0]);
+                }
+                continue;
+            }
+            h16 w0[M], w1[M];
+#pragma unroll
+            for (int j = 0; j < M; ++j) load_unit<C>(wt[j] + (size_t) sb * C::CELL, lane, head[j], g, w0[j], w1[j]);
+#pragma unroll
+            for (int t = 0; t < TT; ++t) {
+                const h16 x0 = load_h16(xr[t] + u * 32), x1 = load_h16(xr[t] + u * 32 + 16);
+#pragma unroll
+                for (int j = 0; j < M; ++j) {
+                    acc[j][t] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(x0, w0[j], acc[j][t]);
+                    acc[j][t] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(x1, w1[j], acc[j][t]);
+                }
+            }
+        }
+    }
+}
+template <class C, int TT, int NT>
+__device__ __forceinline__ void tile_columns(const uint4* w, int tile0, const __half* x, int n_in, int T, f8 (&acc)[NT][TT]) {
+    const uint4* wt[NT];
+#pragma unroll
+    for (int j = 0; j < NT; ++j) wt[j] = w + (size_t) (tile0 + j) * (n_in >> 8) * C::CELL;
+    tiled_columns<C, TT, NT>(wt, x, n_in, T, acc);
 }
 #endif
 
-// out = W x for up to 16 * TT token rows on tiled weights: Q4_K weights become FP16 in registers and go straight into the
+// out = W x for up to 16 * TT token rows on weights tiled for codec C: quantized weights become FP16 in registers and go straight into the
 // matrix unit, once per 16 * TT tokens, so a pass costs the same for 1 row and for 16. A block owns NT neighbouring tiles of one
 // matrix, which share the loaded x; its 8 waves take equal parts of the columns (in scale groups, as n_in / 256 rarely divides
 // by 8) and add up in LDS.
 // SEND (one matrix, TT = NT = 1): each tile of 16 columns x 16 tokens also goes to the peer as FP16, [tile][token][column], 512
 // bytes in one piece, for k_p2p_reduce_norm.
+// C2: the codec of the matrices marked `other`.
 // Grid: set.tiles[last] / NT, Block: 256. Every matrix has a multiple of NT tiles.
-template <bool Q4K, int TT, int NT, bool SEND = false>
+template <class C, int TT, int NT, bool SEND = false, class C2 = C>
 __global__ void __launch_bounds__(256) k_tiled_wmma(TiledSet set, const __half* __restrict__ x, int n_in, int T, uint4* __restrict__ peer) {
 #if defined(GL_WMMA_DEVICE)
-    constexpr int CELL = Q4K ? Q4K_TILE : 512;                     // uint4 per tile and 256 columns
     int mat = 0;
     while ((int) blockIdx.x * NT >= set.tiles[mat]) ++mat;
     const int tile0 = blockIdx.x * NT - (mat ? set.tiles[mat - 1] : 0);
-    const int wave = threadIdx.x >> 5, lane = threadIdx.x & 31, lo = lane & 15;
-    const int n_sb = n_in >> 8, u0 = wave * n_sb, u1 = u0 + n_sb;  // of n_sb * 8 scale groups
-    const uint4*  wt[NT];
-    const __half* xr[TT];
+    const int wave = threadIdx.x >> 5, lane = threadIdx.x & 31;
     f8 acc[NT][TT];
-#pragma unroll
-    for (int j = 0; j < NT; ++j) wt[j] = set.w[mat] + (size_t) (tile0 + j) * n_sb * CELL + (Q4K ? lo : 2 * lo);
-#pragma unroll
-    for (int t = 0; t < TT; ++t) {
-        xr[t] = x + (size_t) min(16 * t + lo, T - 1) * n_in;
-#pragma unroll
-        for (int j = 0; j < NT; ++j) acc[j][t] = f8{0, 0, 0, 0, 0, 0, 0, 0};
-    }
-    uint4 head[NT];
-    for (int u = u0; u < u1; ++u) {
-        const int sb = u >> 3, g = u & 7;
-        if (Q4K && (g == 0 || u == u0)) {
-#pragma unroll
-            for (int j = 0; j < NT; ++j) head[j] = wt[j][(size_t) sb * CELL];
-        }
-        h16 w0[NT], w1[NT];
-#pragma unroll
-        for (int j = 0; j < NT; ++j) {
-            const uint4* ws = wt[j] + (size_t) sb * CELL;
-            if constexpr (Q4K) {
-                float s, c;
-                q4k_scale(head[j], g, Q4K_GAIN, s, c);
-                const __half2 s2 = __floats2half2_rn(s, s), c2 = __floats2half2_rn(c, c);
-                const uint4 raw = ws[16 + g * 16];
-                w0[j] = q4k_fragment(raw.x, raw.y, s2, c2);
-                w1[j] = q4k_fragment(raw.z, raw.w, s2, c2);
-            } else {
-                w0[j] = load_h16(ws + g * 64);
-                w1[j] = load_h16(ws + g * 64 + 32);
-            }
-        }
-#pragma unroll
-        for (int t = 0; t < TT; ++t) {
-            const h16 x0 = load_h16(xr[t] + u * 32), x1 = load_h16(xr[t] + u * 32 + 16);
-#pragma unroll
-            for (int j = 0; j < NT; ++j) {
-                acc[j][t] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(x0, w0[j], acc[j][t]);
-                acc[j][t] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(x1, w1[j], acc[j][t]);
-            }
-        }
-    }
+    if constexpr (std::is_same_v<C, C2>) tile_columns<C>(set.w[mat], tile0, x, n_in, T, acc);
+    else if (set.other[mat])             tile_columns<C2>(set.w[mat], tile0, x, n_in, T, acc);
+    else                                 tile_columns<C>(set.w[mat], tile0, x, n_in, T, acc);
 
     __shared__ __align__(16) float s_acc[8][32][8 * TT];
     __shared__ __align__(16) __half s_send[SEND ? 256 : 8];
@@ -467,7 +800,7 @@ __global__ void __launch_bounds__(256) k_tiled_wmma(TiledSet set, const __half* 
             float v = 0.0f;
 #pragma unroll
             for (int k = 0; k < 8; ++k) v += s_acc[k][l][8 * t + e];
-            const float y = Q4K ? v * (1.0f / Q4K_GAIN) : v;
+            const float y = v * (1.0f / C::GAIN);
             set.out[mat][(size_t) token * set.n_out[mat] + row] = y;
             if constexpr (SEND) s_send[token * 16 + (l & 15)] = __float2half(y);
         }
@@ -485,46 +818,28 @@ __global__ void __launch_bounds__(256) k_tiled_wmma(TiledSet set, const __half* 
 #endif
 }
 
-// out = silu(Wg x) * (Wu x) as FP16 for up to 16 token rows on tiled Q4_K weights: k_tiled_wmma for a tile of each matrix, which
+// out = silu(Wg x) * (Wu x) as FP16 for up to 16 token rows on tiled weights: k_tiled_wmma for a tile of each matrix, which
 // share the loaded x. Grid: n_out / 16, Block: 256
+template <class C>
 __global__ void __launch_bounds__(256) k_tiled_swiglu(const uint4* __restrict__ wg, const uint4* __restrict__ wu, const __half* __restrict__ x,
                                                       __half* __restrict__ out, int n_out, int n_in, int T) {
 #if defined(GL_WMMA_DEVICE)
-    const int wave = threadIdx.x >> 5, lane = threadIdx.x & 31, lo = lane & 15;
-    const int n_sb = n_in >> 8, u0 = wave * n_sb, u1 = u0 + n_sb;
-    const size_t at = (size_t) blockIdx.x * n_sb * Q4K_TILE + lo;
+    const size_t at = (size_t) blockIdx.x * (n_in >> 8) * C::CELL;
     const uint4* wt[2] = {wg + at, wu + at};
-    const __half* xr = x + (size_t) min(lo, T - 1) * n_in;
-    f8 acc[2] = {{0, 0, 0, 0, 0, 0, 0, 0}, {0, 0, 0, 0, 0, 0, 0, 0}};
-    uint4 head[2];
-    for (int u = u0; u < u1; ++u) {
-        const int sb = u >> 3, g = u & 7;
-        if (g == 0 || u == u0) {
-            head[0] = wt[0][(size_t) sb * Q4K_TILE];
-            head[1] = wt[1][(size_t) sb * Q4K_TILE];
-        }
-        const h16 x0 = load_h16(xr + u * 32), x1 = load_h16(xr + u * 32 + 16);
-#pragma unroll
-        for (int m = 0; m < 2; ++m) {
-            float s, c;
-            q4k_scale(head[m], g, Q4K_GAIN, s, c);
-            const __half2 s2 = __floats2half2_rn(s, s), c2 = __floats2half2_rn(c, c);
-            const uint4 raw = wt[m][(size_t) sb * Q4K_TILE + 16 + g * 16];
-            acc[m] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(x0, q4k_fragment(raw.x, raw.y, s2, c2), acc[m]);
-            acc[m] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(x1, q4k_fragment(raw.z, raw.w, s2, c2), acc[m]);
-        }
-    }
+    f8 acc[2][1];
+    tiled_columns<C, 1, 2>(wt, x, n_in, T, acc);
+    const int wave = threadIdx.x >> 5, lane = threadIdx.x & 31;
     __shared__ __align__(16) float s_acc[8][32][16];
 #pragma unroll
-    for (int i = 0; i < 8; ++i) { s_acc[wave][lane][i] = acc[0][i]; s_acc[wave][lane][8 + i] = acc[1][i]; }
+    for (int i = 0; i < 8; ++i) { s_acc[wave][lane][i] = acc[0][0][i]; s_acc[wave][lane][8 + i] = acc[1][0][i]; }
     __syncthreads();
     const int l = threadIdx.x >> 3, e = threadIdx.x & 7, token = 2 * e + (l >> 4), row = blockIdx.x * 16 + (l & 15);
     if (token >= T) return;
     float g = 0.0f, u = 0.0f;
 #pragma unroll
     for (int k = 0; k < 8; ++k) { g += s_acc[k][l][e]; u += s_acc[k][l][8 + e]; }
-    g *= 1.0f / Q4K_GAIN;
-    u *= 1.0f / Q4K_GAIN;
+    g *= 1.0f / C::GAIN;
+    u *= 1.0f / C::GAIN;
     out[(size_t) token * n_out + row] = __float2half(g / (1.0f + expf(-g)) * u);
 #else
     __builtin_trap();
