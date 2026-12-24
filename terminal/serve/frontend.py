@@ -3222,6 +3222,11 @@ class GlimmerOutputParser(JsonOutputParser):
                  recover: bool = False, declared_only: bool = False, deferred: bool = False):
         super().__init__(thinking=False, tools=tools, stream_tools=stream_tools, recover=True,
                          declared_only=declared_only, deferred=deferred)
+        # The template teaches `namespace.function`, and the model fills the namespace of a tool that has none with the tool's
+        # own name (`bash.bash`).  Any other undeclared name is still not guessed; an exactly declared name wins.
+        for name in self.schemas:
+            if f"{name}.{name}" not in self.schemas:
+                self.aliases.setdefault(f"{name}.{name}", name)
         from serve import glimmer_dialect
         self._dialect = glimmer_dialect.GlimmerDialect(self._argument)
         self.wrap_up = glimmer_dialect.wrap_up(bool(tools))

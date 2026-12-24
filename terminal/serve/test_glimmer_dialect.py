@@ -58,6 +58,17 @@ class GlimmerTests(unittest.TestCase):
             self.assertEqual((reasoning, content.strip()), ("think", ""))
             self.assertEqual(calls, [("write_file", {"path": "/tmp/ü", "text": text, "mode": 420, "tags": ["x", "<y>"], "force": True}), ("ls", {})])
 
+    def test_a_tool_name_written_as_its_own_namespace(self):
+        """The template teaches `namespace.function`, so the model writes `ls.ls` for a tool without a namespace."""
+        for step in (1, 3, 1000):
+            self.assertEqual(parse(call("ls.ls") + "<|eot|>", step)[1:3], ("", [("ls", {})]))
+            got = parse(call("write_file.write_file", path="p", text="007", mode="7") + "<|eot|>", step)[2]
+            self.assertEqual(got, [("write_file", {"path": "p", "text": "007", "mode": 7})])   # typed by the tool's own schema
+        for other in ("ls.write_file", "shell.ls", "ls.ls.ls"):     # another name is not guessed
+            self.assertEqual(parse(call(other) + "<|eot|>")[2], [], other)
+        both = [*TOOLS, {"name": "ls.ls", "parameters": {"type": "object", "properties": {}}}]
+        self.assertEqual(parse(call("ls.ls") + "<|eot|>", tools=both)[2], [("ls.ls", {})])      # a declared name wins
+
     def test_a_value_without_its_end_tag(self):
         good = call("write_file", path="p", text="a </parameter> b </atem:invoke> c")
         for tail in ("<|eot|>", ""):
