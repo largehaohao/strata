@@ -277,7 +277,9 @@ GlEngine::GlEngine(GlModel& model, int max_ctx, KvMode kv_mode)
         }
 
         if (has_df) {
-            const int dcap = kv_rows(max_ctx_);
+            const int win = model_.df_arch().sliding_window;
+            const int dcap = win > 0 && win <= DF_SW_WIN ? std::min(DF_KV_ROWS, kv_rows(max_ctx_)) : kv_rows(max_ctx_);
+            df_kv_.rows = dcap;
             size_t df_off = 0;
             size_t dk_off[DF_NL], dv_off[DF_NL];
             for (int l = 0; l < DF_NL; ++l) {
@@ -452,6 +454,7 @@ GlEngine::~GlEngine() { cleanup(); }
 void GlEngine::reset() {
     pos_ = 0;
     df_pos_ = 0;
+    df_kv_.base = 0;
     history_.clear();
     job_branched_ = job_move_ = false;      // a job that failed has left them set
 }
@@ -528,6 +531,24 @@ void GlEngine::require_finite(int rows) {
     }
     reset();
     throw NonFiniteError("strata-split-glimmer: the logits are not finite");
+}
+
+// Makes the drafter's KV caches take `rows` more rows behind df_pos_. No job is running. K and V both keep 16 rows together, so whole
+// tiles move. Pieces of `shift` rows do not overlap their target.
+void GlEngine::make_draft_room(int rows) {
+    const int shift = df_kv_.shift_for(df_pos_, rows);
+    if (shift == 0) return;
+    constexpr size_t ROW = (size_t) DF_N_KV_CARD * DF_HD;
+    const int used = (df_pos_ - df_kv_.base + 15) & ~15;
+    for (auto& s : cs_) {
+        gl_ck(cudaSetDevice(s->dev), "cudaSetDevice");
+        for (int l = 0; l < DF_NL; ++l)
+            for (__half* a : {s->df_cache_k[l], s->df_cache_v[l]})
+                for (int at = shift; at < used; at += shift)
+                    gl_ck(cudaMemcpyAsync(a + (size_t) (at - shift) * ROW, a + (size_t) at * ROW, (size_t) std::min(shift, used - at) * ROW * sizeof(__half),
+                                          cudaMemcpyDeviceToDevice, s->stream), "move drafter KV");
+    }
+    df_kv_.base += shift;
 }
 
 // After a failed job: let both cards run dry, realign the AllReduce counters and forget the cached tokens (a layer may hold
@@ -1116,7 +1137,7 @@ void GlEngine::run_target_forward(int c) {
         const auto& lw = cw.layers[l];
         project_f16(c, s.x_f16, N, h.rows, {{&lw.wk, s.k}, {&lw.wv, s.v}});
         kernels::k_qk_norm_rope_kv<<<dim3(N_KV_CARD, h.rows), HD / 2, 0, s.stream>>>(
-            nullptr, s.k, s.v, lw.q_norm, lw.k_norm, s.cache_k[l], s.cache_v[l], job_pos0_ + h.row,
+            nullptr, s.k, s.v, lw.q_norm, lw.k_norm, s.cache_k[l], s.cache_v[l], job_pos0_ + h.row, job_pos0_ + h.row,
             N_HEAD_CARD, N_KV_CARD, HD, arch.rms_eps, arch.rope_base, arch.sw_pattern[l] != 0, true, map);
     };
     // With `normed`, x_f16 holds the stage's input already.
@@ -1150,7 +1171,7 @@ void GlEngine::run_target_forward(int c) {
             if (splits > 1) kernels::k_gqa_split_reduce<<<dim3(N_HEAD_CARD, R), HD, 0, s.stream>>>(s.gqa_split, s.attn_out, N_HEAD_CARD, splits, nullptr);
         } else {
             kernels::k_qk_norm_rope_kv<<<dim3(N_HEAD_CARD + N_KV_CARD, R), HD / 2, 0, s.stream>>>(
-                s.q, s.k, s.v, lw.q_norm, lw.k_norm, s.cache_k[l], s.cache_v[l], pos0,
+                s.q, s.k, s.v, lw.q_norm, lw.k_norm, s.cache_k[l], s.cache_v[l], pos0, pos0,
                 N_HEAD_CARD, N_KV_CARD, HD, arch.rms_eps, arch.rope_base, is_sw, true, map);
             if (lw.wo.tiled && R <= MAX_VERIFY_B && attend_block(c, s.cache_k[l], s.cache_v[l], pos0, R, pos0 + R, N_HEAD_CARD, N_KV_CARD, sw_win, true, s.attn_gate, map)) {
                 project_f16(c, s.x_f16, lw.wo.n_in, R, {{&lw.wo, s.branch + (size_t) h.row * N}}, send_to(lw.wo));
@@ -1280,6 +1301,7 @@ void GlEngine::run_draft_ingest_taps(int c) {
     const auto& df = model_.df_arch();
     const int T       = job_B_;
     const int df_pos  = job_pos0_;
+    const int slot0   = df_pos - df_kv_.base;
     if (job_move_) {
         kernels::RowMoves m;
         for (int r = commit_row_; m.n < T; r = plan_.parent[r]) m.from[T - 1 - m.n++] = (int8_t) r;
@@ -1298,7 +1320,7 @@ void GlEngine::run_draft_ingest_taps(int c) {
             project(c, ctx, rows, l > 0, {{&dl.wk, s.k}, {&dl.wv, s.v}});
             kernels::k_qk_norm_rope_kv<<<dim3(DF_N_KV_CARD, rows), DF_HD / 2, 0, s.stream>>>(
                 nullptr, s.k, s.v, dl.q_norm, dl.k_norm,
-                s.df_cache_k[l], s.df_cache_v[l], df_pos + row,
+                s.df_cache_k[l], s.df_cache_v[l], df_pos + row, slot0 + row,
                 DF_N_HEAD_CARD, DF_N_KV_CARD, DF_HD, df.rms_eps, df.rope_base,
                 true, false, {});
         }
@@ -1342,6 +1364,7 @@ void GlEngine::run_draft_propose(int c) {
     const int M      = DF_BLOCK_SIZE;
     const int H      = DF_N;
     const int df_pos = job_pos0_;
+    const int slot0  = df_pos - df_kv_.base;      // attention sees distances only, so it takes the row for the position
 
     gl_ck(cudaMemcpyAsync(s.df_x, host_emb_, (size_t) H * sizeof(float),
                           cudaMemcpyHostToDevice, s.stream), "df anchor H2D");
@@ -1396,15 +1419,15 @@ void GlEngine::run_draft_propose(int c) {
         void* peer = nullptr;
         kernels::k_qk_norm_rope_kv<<<dim3(DF_N_HEAD_CARD + DF_N_KV_CARD, M), DF_HD / 2, 0, s.stream>>>(
             s.q, s.k, s.v, dl.q_norm, dl.k_norm,
-            s.df_cache_k[l], s.df_cache_v[l], df_pos,
+            s.df_cache_k[l], s.df_cache_v[l], df_pos, slot0,
             DF_N_HEAD_CARD, DF_N_KV_CARD, DF_HD, df.rms_eps, df.rope_base,
             true, false, {});
         if (fused) prefetch_ffn(c, dl, false);
-        if (fused && attend_block(c, s.df_cache_k[l], s.df_cache_v[l], df_pos, M, df_pos + M, DF_N_HEAD_CARD, DF_N_KV_CARD, df.sliding_window, false, nullptr, {})) {
+        if (fused && attend_block(c, s.df_cache_k[l], s.df_cache_v[l], slot0, M, slot0 + M, DF_N_HEAD_CARD, DF_N_KV_CARD, df.sliding_window, false, nullptr, {})) {
             peer = peer_slot(c, dl.wo);
             project_f16(c, s.x_f16, DF_Q_DIM_CARD, M, {{&dl.wo, s.branch}}, peer);
         } else {
-            attend(c, s.df_cache_k[l], s.df_cache_v[l], df_pos, M, df_pos + M, DF_N_HEAD_CARD, DF_N_KV_CARD, df.sliding_window, false, {});
+            attend(c, s.df_cache_k[l], s.df_cache_v[l], slot0, M, slot0 + M, DF_N_HEAD_CARD, DF_N_KV_CARD, df.sliding_window, false, {});
             project(c, s.attn_out, M, false, {{&dl.wo, s.branch}});
         }
         conv_out(peer != nullptr, dl.attn_conv_base, dl.ffn_norm);
@@ -1488,6 +1511,7 @@ int GlEngine::eval_prompt(const std::vector<int>& tokens,
     int reused = 0;
     const int max_common = std::min((int) history_.size(), total - 1);
     while (reused < max_common && history_[reused] == tokens[reused]) ++reused;
+    if (model_.has_dflash()) reused = df_kv_.go_back(reused, model_.df_arch().sliding_window);
 
     pos_    = reused;
     df_pos_ = reused;
@@ -1511,6 +1535,7 @@ int GlEngine::eval_prompt(const std::vector<int>& tokens,
         dispatch_job(JobKind::TargetForward);
 
         if (model_.has_dflash()) {
+            make_draft_room(chunk);
             job_pos0_ = df_pos_;
             dispatch_job(JobKind::DraftIngestTaps);
             df_pos_ += chunk;
@@ -1538,6 +1563,7 @@ const float* GlEngine::forward_one(int token_id, bool compute_logits) {
     dispatch_job(JobKind::TargetForward);
 
     if (model_.has_dflash()) {
+        make_draft_room(1);
         job_B_       = 1;
         job_pos0_    = df_pos_;
         dispatch_job(JobKind::DraftIngestTaps);
@@ -1555,6 +1581,7 @@ const DraftTable& GlEngine::draft_propose(int32_t anchor_tok) {
     }
     int a = anchor_tok;
     model_.lookup_embeddings(&a, 1, host_emb_, /*normalized=*/false);
+    make_draft_room(DF_BLOCK_SIZE);
     job_B_      = DF_BLOCK_SIZE;
     job_pos0_   = df_pos_;
     job_anchor_ = anchor_tok;
@@ -1608,6 +1635,7 @@ int GlEngine::commit_verify(int last) {
     job_pos0_      = pos_;
     commit_row_    = last;
     job_move_      = last + 1 != n_keep;     // rows off the path lie between those on it
+    if (model_.has_dflash()) make_draft_room(n_keep);
     if (model_.has_dflash() || job_move_) dispatch_job(JobKind::DraftIngestTaps);
     job_move_      = false;
     history_.resize(history_.size() + n_keep);

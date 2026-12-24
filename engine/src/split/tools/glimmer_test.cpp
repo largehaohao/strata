@@ -2,10 +2,12 @@
 // Verifies TP sharding geometry, FP16/BF16 helpers, all CPU dequantizers
 // (Q4_K/Q5_K/Q6_K/Q8_0/Q4_0/Q5_0/Q5_1/IQ4_NL/IQ4_XS), weightless RMSNorm,
 // SWA/DFlash-2 ring capacities, DFlash-2 dynamic conv reference math, and SWA/NoPE topology.
+#include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <random>
 #include <vector>
 
 #include "gl_config.hpp"
@@ -162,6 +164,44 @@ void test_fp16_bf16() {
     // BF16: 0x3F80 = 1.0f, 0xC000 = -2.0f
     CHECK_NEAR(bf16_to_f32(0x3F80u), 1.0f, 1e-6f);
     CHECK_NEAR(bf16_to_f32(0xC000u), -2.0f, 1e-6f);
+}
+
+// The drafter's cache through prompts, replies and rewinds: before every draft the rows of its window hold their positions.
+void test_draft_window() {
+    using namespace fnx::gl;
+    std::mt19937 rng(5);
+    for (const int ctx : {4096, 20000, 196608}) {
+        DraftWindow w;
+        w.rows = std::min(DF_KV_ROWS, kv_rows(ctx));
+        std::vector<int> row((size_t) w.rows, -1);
+        int pos = 0, shifts = 0, restarts = 0, bad = 0;
+        const auto room = [&](int n) {
+            const int by = w.shift_for(pos, n);
+            if (by) { std::copy(row.begin() + by, row.end(), row.begin()); w.base += by; ++shifts; }
+            bad += w.base % 16 != 0 || pos < w.base || pos + n - w.base > w.rows;
+        };
+        const auto store = [&](int n) {
+            room(n);
+            for (int i = 0; i < n && !bad; ++i, ++pos) row[(size_t) (pos - w.base)] = pos;
+        };
+        for (int turn = 0; turn < 300 && !bad; ++turn) {
+            const int shared = turn % 7 == 0 ? 0 : turn % 3 == 0 ? (int) (rng() % (unsigned) (pos + 1)) : std::max(0, pos - (int) (rng() % 3000u));
+            const int start  = w.go_back(shared, DF_SW_WIN);
+            CHECK(start == shared || (start < shared && shared - start <= DF_SW_WIN + 15));
+            restarts += start < shared;
+            pos = start;
+            const int total = std::min(ctx - 1, shared + 1 + (int) (rng() % 9000u));
+            while (pos < total && !bad) store(std::min(PREFILL_CHUNK, total - pos));
+            for (int step = 0; step < 200 && pos + DF_BLOCK_SIZE < ctx && !bad; ++step) {
+                room(DF_BLOCK_SIZE);
+                for (int p = std::max(0, pos + 1 - DF_SW_WIN); p < pos; ++p) bad += row[(size_t) (p - w.base)] != p;
+                std::fill_n(row.begin() + (pos - w.base), DF_BLOCK_SIZE, -1);      // the draft's own rows
+                store(1 + (int) (rng() % DF_BLOCK_SIZE));
+            }
+        }
+        CHECK(bad == 0);
+        CHECK((shifts > 0) == (ctx > DF_KV_ROWS) && (restarts > 0) == (ctx > DF_KV_ROWS));   // a short context keeps every row
+    }
 }
 
 void test_weightless_rmsnorm() {
@@ -341,6 +381,7 @@ void test_dflash_conv_math() {
 int main() {
     test_tp_geometry();
     test_fp16_bf16();
+    test_draft_window();
     test_weightless_rmsnorm();
     test_dequant_all_types();
     test_dflash_conv_math();

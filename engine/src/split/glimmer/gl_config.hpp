@@ -86,10 +86,33 @@ constexpr float ROPE_BASE_DEFAULT     = 500000.0f;
 constexpr float LOGIT_SCALE_DEFAULT   = 0.1961161345243454f;
 constexpr float LOGIT_SOFTCAP_DEFAULT = 20.0f;
 
-// Rows of every KV cache. All layers keep the whole context (no ring for the sliding-window layers), so a prompt that shares
+// Rows of the target's KV caches. All layers keep the whole context (no ring for the sliding-window layers), so a prompt that shares
 // any prefix with the last one continues from there. The draft block is written behind the last token; the attention reads
 // tiles of 16 keys.
 inline int kv_rows(int max_ctx) { return (max_ctx + MAX_VERIFY_B + 15) & ~15; }
+
+// Rows of the drafter's KV caches, whose layers see DF_SW_WIN keys only. They hold the last rows of a longer context; when they are
+// full, the rows that stay move to the front. What is more than the window lets a prompt go back a few thousand tokens for free.
+constexpr int DF_KV_ROWS  = 12288;
+constexpr int DF_KV_SHIFT = 2048;      // rows dropped at a time, at least
+static_assert(DF_KV_ROWS % 16 == 0 && DF_KV_SHIFT % 16 == 0 && DF_KV_ROWS - PREFILL_CHUNK - 16 >= DF_SW_WIN && DF_KV_ROWS - DF_BLOCK_SIZE - DF_KV_SHIFT >= DF_SW_WIN);
+
+// The drafter's cache as a window on the positions: row 0 holds position `base`, a multiple of 16.
+struct DraftWindow {
+    int rows = 0;      // capacity
+    int base = 0;
+
+    // Rows to drop from the front before `n` more fit behind position `pos`.
+    int shift_for(int pos, int n) const {
+        const int over = pos + n - base - rows;
+        return over <= 0 ? 0 : std::max(DF_KV_SHIFT, (over + 15) & ~15);
+    }
+    // A prompt shares `reused` tokens with the last one. Returns where it has to start, so that the drafter finds its window.
+    int go_back(int reused, int window) {
+        const int first = std::max(0, reused - window);
+        return base <= first ? reused : base = first & ~15;
+    }
+};
 
 // What the drafter proposes: 16 candidates for each of the 15 positions behind the anchor. score[r][i][j]: the log-probability, up
 // to a constant, of candidate j at position r behind candidate i of the position before (position 0: behind the anchor, i = 0).

@@ -572,7 +572,7 @@ __global__ void k_qk_norm_rope_kv(float* __restrict__ q,
                                   const float* __restrict__ k_norm,
                                   __half* __restrict__ cache_k,
                                   __half* __restrict__ cache_v,
-                                  int pos0,
+                                  int pos0, int slot0,
                                   int n_head, int n_kv, int head_dim,
                                   float eps, float rope_base,
                                   bool use_rope, bool interleaved_rope, RowMap map) {
@@ -626,7 +626,7 @@ __global__ void k_qk_norm_rope_kv(float* __restrict__ q,
         qr[i0] = x0;
         qr[i1] = x1;
     } else {
-        const int slot = pos0 + row;
+        const int slot = slot0 + row;
         __half* ck = cache_k + ((size_t) slot * n_kv + kv_h) * head_dim;
         const float* vr = v + ((size_t) row * n_kv + kv_h) * head_dim;
         ck[i0] = __float2half(x0);

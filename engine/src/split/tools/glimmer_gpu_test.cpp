@@ -9,6 +9,7 @@
 //   single   the last 8 tokens through forward_one after a rewind: the last row
 //   times    ms per decode part at the end of the prompt, median of 15
 //   rewind   300 tokens of other text after the prompt, then the prompt again: the last row, and how much was reused
+//   window   the drafts behind a text whose rows were moved inside the drafter's caches, or were gone and read again
 #include <algorithm>
 #include <atomic>
 #include <chrono>
@@ -161,6 +162,33 @@ int main(int argc, char** argv) {
         const bool same_drafts = std::equal(&d0.id[0][0], &d0.id[0][0] + DF_DRAFT_K * DF_SEL_TOPK, &d1.id[0][0]);
         std::printf("chunks   %d tokens: max_abs=%.4f, drafts %s\n", (int) all.size(), off, same_drafts ? "equal" : "differ");
         check("chunks", off < 0.01 && same_drafts);
+    }
+    if (n >= 600 && eng.has_dflash() && ctx >= DF_KV_ROWS + 6000) {
+        // A context longer than the drafter's caches. The drafts behind a text are the same whether its rows were moved or not, and
+        // whether the prompt came back to it with its rows still there or gone.
+        std::vector<int> all;
+        for (int i = 0; i < DF_KV_ROWS + 5000; ++i) all.push_back(ids[(size_t) ((i + i / n) % n)]);
+        const auto drafts_behind = [&](int len) {
+            const int reused = eng.eval_prompt({all.begin(), all.begin() + len}, cancel, nullptr);
+            return std::pair{reused, eng.draft_propose(ids[0])};
+        };
+        const auto differ = [](const DraftTable& a, const DraftTable& b) {
+            int d = 0;
+            for (int r = 0; r < DF_DRAFT_K; ++r) for (int j = 0; j < DF_SEL_TOPK; ++j) d += a.id[r][j] != b.id[r][j];
+            return d;
+        };
+        const int near = DF_KV_ROWS - 100, far = 5000;
+        eng.reset();
+        const DraftTable far_plain = drafts_behind(far).second;
+        eng.reset();
+        const DraftTable near_plain = drafts_behind(near).second;
+        eng.reset();
+        drafts_behind((int) all.size());
+        const auto [near_reused, near_moved] = drafts_behind(near);
+        const auto [far_reused, far_again]   = drafts_behind(far);
+        const int dn = differ(near_plain, near_moved), df = differ(far_plain, far_again);
+        std::printf("window   back to %d: reused %d, %d of %d candidates differ; back to %d: reused %d, %d differ\n", near, near_reused, dn, DF_DRAFT_K * DF_SEL_TOPK, far, far_reused, df);
+        check("window", near_reused == near - 1 && far_reused < far - 1 && far_reused >= far - 1 - DF_SW_WIN - 15 && dn <= 12 && df <= 12);
     }
     if (n > 16 && eng.can_verify_alternatives()) {
         // Trees of drafts: a small one with a branch that goes on, and one of MAX_VERIFY_B rows. Every row, and the row behind a committed path

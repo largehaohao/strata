@@ -78,7 +78,8 @@ public:
 
     void reset();
 
-    // Evaluate prompt tokens with prefix reuse. Returns the reused token count.
+    // Evaluate prompt tokens with prefix reuse. Returns the reused token count, which is up to DF_SW_WIN + 15 below the shared
+    // prefix when the drafter's caches do not reach back that far.
     // on_progress(done, total): first with the reused prefix, then after every chunk.
     int eval_prompt(const std::vector<int>& tokens,
                     const std::atomic<bool>& cancel_flag,
@@ -140,6 +141,7 @@ private:
     KvMode kv_mode_ = KvMode::Fp16;
     int pos_             = 0;
     int df_pos_          = 0;
+    DraftWindow df_kv_;      // the positions the drafter's KV caches hold
     std::vector<int> history_;
     mutable std::vector<float> sample_buf_;
 
@@ -218,6 +220,7 @@ private:
     void dispatch_job(JobKind kind);
     void recover();
     void require_finite(int rows);
+    void make_draft_room(int rows);
     void allreduce(int c, float* d_buf, int n_elems);
     void allreduce_on(int c, cudaStream_t stream, float* d_buf, int n_elems, bool half = false);
     void host_allreduce(int c, float* d_buf, int n_elems);
