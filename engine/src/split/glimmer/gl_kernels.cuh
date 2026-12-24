@@ -839,11 +839,12 @@ k_gqa_attention_q8_w32(const float* __restrict__ q,
     }
 }
 
-// Numerically exact Split-KV online-softmax reducer: Grid(n_head, B), Block(128)
+// Numerically exact Split-KV online-softmax reducer, times sigmoid(gate) if there is a gate: Grid(n_head, B), Block(128)
+template <typename Out>
 __global__ void __launch_bounds__(128)
 k_gqa_split_reduce(const float* __restrict__ split_buf,
-                   float* __restrict__ out,
-                   int n_head, int n_splits) {
+                   Out* __restrict__ out,
+                   int n_head, int n_splits, const float* __restrict__ gate) {
     const int h   = blockIdx.x;
     const int row = blockIdx.y;
     const int tid = threadIdx.x; // 0..127
@@ -871,7 +872,11 @@ k_gqa_split_reduce(const float* __restrict__ split_buf,
     }
 
     const float inv_l = (l_sum > 0.0f) ? (1.0f / l_sum) : 0.0f;
-    out[((size_t) row * n_head + h) * 128 + tid] = acc * inv_l;
+    const size_t at = ((size_t) row * n_head + h) * 128 + tid;
+    float y = acc * inv_l;
+    if (gate) y /= 1.0f + expf(-gate[at]);
+    if constexpr (std::is_same_v<Out, float>) out[at] = y;
+    else                                      out[at] = __float2half(y);
 }
 
 // Splits of the key range so that a small batch still fills the card. rows_per_wave: 16 (matrix attention) or 1.
@@ -901,6 +906,57 @@ __global__ void k_dflash_conv(const float* __restrict__ x,
     const float p = (b == 0) ? 0.0f : ((bk[H] + d[416]) * x[i - H]);
     if constexpr (std::is_same_v<Out, __half>) y[i] = __float2half(a + p);
     else                                        y[i] = a + p;
+}
+
+// The SAMPLE_TOPK best of this card's logits per row, best first, for the CPU to sample from. Each thread takes the maximum of its part
+// of the row; the 64th best of these 256 bounds the row's 64th best from below, and few logits reach it. A row where more than CAP do
+// gets id -1 in its first place: the CPU then reads the row itself. Grid: rows, Block: 256
+__global__ void __launch_bounds__(256) k_sample_candidates(const float* __restrict__ logits, DraftCand* __restrict__ out, int vocab_card, int vocab_offset) {
+    static_assert(SAMPLE_TOPK <= 256 && VOCAB_CARD % 4 == 0);
+    constexpr int CAP = 1024;
+    __shared__ float     s_part[256];
+    __shared__ float     s_bound;
+    __shared__ int32_t   s_n;
+    __shared__ DraftCand s_cand[CAP];
+    const int row = blockIdx.x, tid = threadIdx.x, n4 = vocab_card / 4;
+    const float4* l4 = reinterpret_cast<const float4*>(logits + (size_t) row * vocab_card);
+    const auto best_of = [](const float4& v) { return fmaxf(fmaxf(v.x, v.y), fmaxf(v.z, v.w)); };
+    float top = -1e30f;
+    for (int i = tid; i < n4; i += 256) top = fmaxf(top, best_of(l4[i]));
+    s_part[tid] = top;
+    if (tid == 0) s_n = 0;
+    __syncthreads();
+    int place = 0;
+    for (int j = 0; j < 256; ++j) place += s_part[j] > top || (s_part[j] == top && j < tid);
+    if (place == SAMPLE_TOPK - 1) s_bound = top;
+    __syncthreads();
+    const float bound = s_bound;
+    for (int i = tid; i < n4; i += 256) {
+        const float4 v = l4[i];
+        if (!(best_of(v) >= bound)) continue;
+        const float f[4] = {v.x, v.y, v.z, v.w};
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            if (!(f[j] >= bound)) continue;
+            const int at = atomicAdd(&s_n, 1);
+            if (at < CAP) s_cand[at] = DraftCand{f[j], 4 * i + j};
+        }
+    }
+    __syncthreads();
+    const int n = s_n;
+    if (n < SAMPLE_TOPK || n > CAP) {
+        if (tid == 0) out[row * SAMPLE_TOPK].id = -1;
+        return;
+    }
+    for (int i = tid; i < n; i += 256) {
+        const DraftCand me = s_cand[i];
+        int rank = 0;
+        for (int j = 0; j < n && rank < SAMPLE_TOPK; ++j) {
+            const DraftCand o = s_cand[j];
+            rank += o.score > me.score || (o.score == me.score && o.id < me.id);
+        }
+        if (rank < SAMPLE_TOPK) out[row * SAMPLE_TOPK + rank] = DraftCand{me.score, vocab_offset + me.id};
+    }
 }
 
 // Exact per-card local Top-16 over [vocab_card] logits for each draft row, best first, equal scores by id.

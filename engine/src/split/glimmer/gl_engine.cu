@@ -62,9 +62,11 @@ constexpr int MAX_PARTS      = 4;
 // longer one. Measured on 2 x RX 7900 XTX with Q8_0: 2048 tokens took 704 ms with 2, 672 with 4 and 678 with 8, whose writes the
 // other kernels' memory accesses wait behind; 256 tokens took 124 ms with 2 and 125 with 4.
 constexpr int P2P_BUS_BLKS   = 2;
-// Tiles of 16 keys up to which one block per head does the attention of a decode step.
+// Attention of a decode step: tiles of 16 keys up to which one block per head does it. Beyond, 3 blocks for each of the 16 heads fill
+// the 48 work group processors of a RX 7900 XTX.
 constexpr int ATTN_BLOCK_TILES = 512;
 constexpr int ATTN_BLOCK_WAVES = 16;
+constexpr int ATTN_LONG_BLOCKS = 3;
 // Unpacked weights of one stage: the FFN's three matrices, or the drafter's tap projection.
 constexpr size_t W_F16_ELEMS = std::max((size_t) 3 * FF_CARD * N, (size_t) DF_N * DF_TAP_CARD);
 // The same of an attention stage. It has a place of its own, so that the next stage's weights can be unpacked while this one runs.
@@ -647,7 +649,7 @@ void* GlEngine::peer_slot(int c, const GlMatrix& m) const {
 }
 
 // The same for tiled matrices, on an FP16 input with ldx values per row. With `peer` (a peer_slot, one
-// matrix, up to 16 rows) the rows also go to the other card.
+// matrix, up to 32 rows) the rows also go to the other card.
 void GlEngine::project_f16(int c, const __half* x, int ldx, int rows, std::initializer_list<Proj> ps, void* peer, bool half_out) {
 #if defined(FNX_HIP)
     auto& s = *cs_[c];
@@ -709,10 +711,15 @@ void GlEngine::project_f16(int c, const __half* x, int ldx, int rows, std::initi
                 else              launch(std::integral_constant<int, 4>{}, nt);
             };
             if (peer) {
-                with_codec(type, [&](auto codec) {
-                    kernels::k_tiled_wmma<decltype(codec), 1, 1, true><<<tiles, 32 * kernels::column_waves<decltype(codec), 1, true>, 0, s.stream>>>(
-                        set, x, n_in, T, static_cast<uint4*>(peer));
-                });
+                const auto send = [&](auto tt) {
+                    constexpr int TT = decltype(tt)::value;
+                    with_codec(type, [&](auto codec) {
+                        kernels::k_tiled_wmma<decltype(codec), TT, 1, true><<<tiles, 32 * kernels::column_waves<decltype(codec), TT, true>, 0, s.stream>>>(
+                            set, x, n_in, T, static_cast<uint4*>(peer));
+                    });
+                };
+                if (T <= 16) send(std::integral_constant<int, 1>{});
+                else         send(std::integral_constant<int, 2>{});
             } else if (T <= 16) launch(std::integral_constant<int, 1>{}, std::integral_constant<int, 1>{});
             else if (pairs) by_rows(std::integral_constant<int, 2>{});
             else            by_rows(std::integral_constant<int, 1>{});
@@ -728,10 +735,11 @@ void GlEngine::project_f16(int c, const __half* x, int ldx, int rows, std::initi
 // 2 x RX 7900 XTX, a verify pass of 16 rows went from 20.5 to 19.6 ms, while Q4_K got slower. With more groups or bytes the
 // kernels beside it lose more than the FFN gains.
 template <typename Layer>
-void GlEngine::prefetch_ffn(int c, const Layer& l) {
+void GlEngine::prefetch_ffn(int c, const Layer& l, bool wide) {
 #if defined(FNX_HIP)
-    constexpr int    GROUPS = 20;
-    constexpr size_t BYTES  = 20'000'000;      // of each matrix
+    // Behind the long attention of a layer that sees the whole context there is time for more, and fewer groups disturb it less.
+    const int    GROUPS = wide ? 12 : 20;
+    const size_t BYTES  = wide ? 30'000'000 : 20'000'000;      // of each matrix
     if (!can_fuse_ffn(l) || l.wffn_gate.ggml_type != fnx::T_Q8_0) return;
     auto& s = *cs_[c];
     gl_ck(cudaEventRecord(s.computed[0], s.stream), "event(prefetch)");
@@ -743,7 +751,7 @@ void GlEngine::prefetch_ffn(int c, const Layer& l) {
 #endif
 }
 
-// The FFN of up to 16 rows from x_f16 in two launches.
+// The FFN of up to 32 rows from x_f16 in two launches.
 template <typename Layer>
 bool GlEngine::can_fuse_ffn(const Layer& l) const {
     return cs_[0]->wmma && l.wffn_gate.tiled && l.wffn_up.tiled && l.wffn_down.tiled &&
@@ -755,8 +763,13 @@ void GlEngine::fused_ffn(int c, const Layer& l, int n, int n_ff, int rows, float
     auto& s = *cs_[c];
     __half* h = reinterpret_cast<__half*>(s.ffn_g);
     with_codec(l.wffn_gate.ggml_type, [&](auto codec) {
-        kernels::k_tiled_swiglu<decltype(codec)><<<n_ff / 16, 32 * kernels::column_waves<decltype(codec), 1>, 0, s.stream>>>(
-            static_cast<const uint4*>(l.wffn_gate.d_ptr), static_cast<const uint4*>(l.wffn_up.d_ptr), s.x_f16, h, n_ff, n, rows);
+        const auto launch = [&](auto tt) {
+            constexpr int TT = decltype(tt)::value;
+            kernels::k_tiled_swiglu<decltype(codec), TT><<<n_ff / 16, 32 * kernels::column_waves<decltype(codec), TT>, 0, s.stream>>>(
+                static_cast<const uint4*>(l.wffn_gate.d_ptr), static_cast<const uint4*>(l.wffn_up.d_ptr), s.x_f16, h, n_ff, n, rows);
+        };
+        if (rows <= 16) launch(std::integral_constant<int, 1>{});
+        else            launch(std::integral_constant<int, 2>{});
     });
     project_f16(c, h, n_ff, rows, {{&l.wffn_down, out}}, peer);
 #else
@@ -880,20 +893,22 @@ void GlEngine::attend(int c, const __half* ck, const __half* cv, int pos0, int T
         kernels::k_gqa_attention_fp16_w32<<<dim3(n_head, T, splits), 32, 0, s.stream>>>(
             s.q, ck, cv, s.attn_out, s.gqa_split, pos0, kv_len, n_head, n_kv, sw_win, causal, scale, splits);
     }
-    if (splits > 1) kernels::k_gqa_split_reduce<<<dim3(n_head, T), HD, 0, s.stream>>>(s.gqa_split, s.attn_out, n_head, splits);
+    if (splits > 1) kernels::k_gqa_split_reduce<<<dim3(n_head, T), HD, 0, s.stream>>>(s.gqa_split, s.attn_out, n_head, splits, nullptr);
 }
 
-// The attention of a decode step in one launch, with the output gate if there is one, into x_f16. False, with nothing launched,
-// when the split kernels suit the shape better.
+// The attention of a decode step, with the output gate if there is one, into x_f16. False, with nothing launched, where the matrix
+// kernel cannot do it.
 bool GlEngine::attend_block(int c, const __half* ck, const __half* cv, int pos0, int T, int kv_len, int n_head, int n_kv, int sw_win,
                             bool causal, const float* gate, const kernels::RowMap& map) {
 #if defined(FNX_HIP)
     auto& s = *cs_[c];
-    const int seen = sw_win > 0 ? std::min(kv_len, sw_win) : kv_len;
-    if (!s.wmma || T > MAX_VERIFY_B || (seen + 15) / 16 > ATTN_BLOCK_TILES) return false;
-    kernels::k_attention_wmma<ATTN_BLOCK_WAVES><<<dim3(n_head, (T + 15) / 16, 1), 32 * ATTN_BLOCK_WAVES, 0, s.stream>>>(
-        s.q, ck, cv, nullptr, nullptr, pos0, T, kv_len, n_head, n_kv, sw_win, causal, 1.0f / std::sqrt((float) HD), ATTN_BLOCK_WAVES,
+    if (!s.wmma || T > MAX_VERIFY_B) return false;
+    const int seen   = sw_win > 0 ? std::min(kv_len, sw_win) : kv_len;
+    const int blocks = (seen + 15) / 16 > ATTN_BLOCK_TILES ? ATTN_LONG_BLOCKS : 1;
+    kernels::k_attention_wmma<ATTN_BLOCK_WAVES><<<dim3(n_head, (T + 15) / 16, blocks), 32 * ATTN_BLOCK_WAVES, 0, s.stream>>>(
+        s.q, ck, cv, nullptr, s.gqa_split, pos0, T, kv_len, n_head, n_kv, sw_win, causal, 1.0f / std::sqrt((float) HD), blocks * ATTN_BLOCK_WAVES,
         gate, s.x_f16, map);
+    if (blocks > 1) kernels::k_gqa_split_reduce<<<dim3(n_head, T), HD, 0, s.stream>>>(s.gqa_split, s.x_f16, n_head, blocks, gate);
     return true;
 #else
     (void) c; (void) ck; (void) cv; (void) pos0; (void) T; (void) kv_len; (void) n_head; (void) n_kv; (void) sw_win; (void) causal; (void) gate; (void) map;
@@ -985,7 +1000,7 @@ void GlEngine::run_target_forward(int c) {
     if (T >= (peer_on_ ? PIPE_MIN_ROWS : PREFILL_MAX_B + 1)) {
         const int want = std::max(2, (T + PREFILL_MAX_B - 1) / PREFILL_MAX_B);
         const int tile = T / want >= DENSE_MIN_ROWS ? 128 : TILED_ROWS;   // rows the matrix kernels take at a time
-        const int each = std::min((T / want + tile - 1) / tile * tile, PREFILL_MAX_B);
+        const int each = std::min(((T + want - 1) / want + tile - 1) / tile * tile, PREFILL_MAX_B);   // at most `want` parts
         n_parts = 0;
         for (int r = 0; r < T; r += each, ++n_parts) parts[n_parts] = {n_parts, r, std::min(each, T - r)};
     }
@@ -1033,9 +1048,10 @@ void GlEngine::run_target_forward(int c) {
                     POST_NORM_EPS, arch.rms_eps, s.p2p_buf, s.p2p_peer, s.p2p_flag, s.p2p_pflag, P2P_SLOT_BYTES, tag, s.d_err);
             };
             const auto by_mode = [&](auto* out) {
-                if (T == 1)    launch(std::false_type{}, std::false_type{}, out);
-                else if (sent) launch(std::true_type{}, std::true_type{}, out);
-                else           launch(std::true_type{}, std::false_type{}, out);
+                if (T == 1)       launch(std::false_type{}, std::integral_constant<int, 0>{}, out);
+                else if (!sent)   launch(std::true_type{}, std::integral_constant<int, 0>{}, out);
+                else if (T <= 16) launch(std::true_type{}, std::integral_constant<int, 1>{}, out);
+                else              launch(std::true_type{}, std::integral_constant<int, 2>{}, out);
             };
             if (f16) by_mode(s.x_f16);
             else     by_mode(s.x_norm);
@@ -1099,7 +1115,7 @@ void GlEngine::run_target_forward(int c) {
             tap(h, l - 1);
         }
         project_next(h, s.x_norm, l > 0, {{&lw.wq, s.q}, {&lw.wk, s.k}, {&lw.wv, s.v}, {&lw.wgate, s.attn_gate}});
-        if (fused) prefetch_ffn(c, lw);
+        if (fused) prefetch_ffn(c, lw, !is_sw && pos0 > 8192);
 
         if (kv_mode_ == KvMode::Q8Full && !is_sw) {
             const int splits = kernels::choose_gqa_splits(pos0 + R, R, N_HEAD_CARD, 1);
@@ -1111,7 +1127,7 @@ void GlEngine::run_target_forward(int c) {
                 s.q, s.cache_k_q8[l], s.cache_k_s[l], s.cache_v_q8[l], s.cache_v_s[l],
                 s.attn_out, s.gqa_split, pos0, pos0 + R,
                 N_HEAD_CARD, N_KV_CARD, true, 1.0f / std::sqrt((float) HD), splits);
-            if (splits > 1) kernels::k_gqa_split_reduce<<<dim3(N_HEAD_CARD, R), HD, 0, s.stream>>>(s.gqa_split, s.attn_out, N_HEAD_CARD, splits);
+            if (splits > 1) kernels::k_gqa_split_reduce<<<dim3(N_HEAD_CARD, R), HD, 0, s.stream>>>(s.gqa_split, s.attn_out, N_HEAD_CARD, splits, nullptr);
         } else {
             kernels::k_qk_norm_rope_kv<<<dim3(N_HEAD_CARD + N_KV_CARD, R), HD / 2, 0, s.stream>>>(
                 s.q, s.k, s.v, lw.q_norm, lw.k_norm, s.cache_k[l], s.cache_v[l], pos0,
@@ -1219,7 +1235,11 @@ void GlEngine::run_target_forward(int c) {
         kernels::k_argmax_local<<<logit_rows, 256, 0, s.stream>>>(
             s.logits, reinterpret_cast<kernels::DraftCand*>(host_out_[c]->argmax), VOCAB_CARD, c * VOCAB_CARD);
 
-        if (job_full_copy_) {
+        if (job_need_ == Logits::Candidates) {
+            kernels::k_sample_candidates<<<logit_rows, 256, 0, s.stream>>>(
+                s.logits, reinterpret_cast<kernels::DraftCand*>(host_out_[c]->cands), VOCAB_CARD, c * VOCAB_CARD);
+        }
+        if (job_need_ == Logits::All) {
             float* h_dst = job_all_logits_ ? host_verify_logits_ : host_logits_;
             for (int r = 0; r < logit_rows; ++r) {
                 gl_ck(cudaMemcpyAsync(h_dst + (size_t) r * VOCAB + c * VOCAB_CARD,
@@ -1359,7 +1379,7 @@ void GlEngine::run_draft_propose(int c) {
             s.df_cache_k[l], s.df_cache_v[l], df_pos,
             DF_N_HEAD_CARD, DF_N_KV_CARD, DF_HD, df.rms_eps, df.rope_base,
             true, false, {});
-        if (fused) prefetch_ffn(c, dl);
+        if (fused) prefetch_ffn(c, dl, false);
         if (fused && attend_block(c, s.df_cache_k[l], s.df_cache_v[l], df_pos, M, df_pos + M, DF_N_HEAD_CARD, DF_N_KV_CARD, df.sliding_window, false, nullptr, {})) {
             peer = peer_slot(c, dl.wo);
             project_f16(c, s.x_f16, DF_Q_DIM_CARD, M, {{&dl.wo, s.branch}}, peer);
@@ -1466,7 +1486,7 @@ int GlEngine::eval_prompt(const std::vector<int>& tokens,
         job_pos0_       = pos_;
         job_logits_     = is_last;
         job_all_logits_ = false;
-        job_full_copy_  = is_last;
+        job_need_       = is_last ? Logits::All : Logits::Best;
         job_taps_       = model_.has_dflash();
         dispatch_job(JobKind::TargetForward);
 
@@ -1493,7 +1513,7 @@ const float* GlEngine::forward_one(int token_id, bool compute_logits) {
     job_pos0_       = pos_;
     job_logits_     = compute_logits;
     job_all_logits_ = false;
-    job_full_copy_  = compute_logits;
+    job_need_       = compute_logits ? Logits::All : Logits::Best;
     job_taps_       = model_.has_dflash();
     dispatch_job(JobKind::TargetForward);
 
@@ -1524,14 +1544,14 @@ const DraftTable& GlEngine::draft_propose(int32_t anchor_tok) {
 
 bool GlEngine::can_verify_alternatives() const { return cs_[0]->wmma && kv_mode_ == KvMode::Fp16; }
 
-void GlEngine::verify_batch(const int32_t* token_ids, int B, bool need_full_logits) {
+void GlEngine::verify_batch(const int32_t* token_ids, int B, Logits need) {
     if (B <= 0 || B > MAX_VERIFY_B) throw std::runtime_error("verify_batch: invalid B");
     VerifyPlan p;
     for (int r = 0; r < B; ++r) p.add(r - 1, token_ids[r]);
-    verify(p, need_full_logits);
+    verify(p, need);
 }
 
-void GlEngine::verify(const VerifyPlan& plan, bool need_full_logits) {
+void GlEngine::verify(const VerifyPlan& plan, Logits need) {
     const int B = plan.rows;
     if (B <= 0 || B > MAX_VERIFY_B) throw std::runtime_error("verify: invalid plan");
     if (pos_ + *std::max_element(plan.at, plan.at + B) + 1 > max_ctx_) throw std::runtime_error("verify: context full");
@@ -1543,7 +1563,7 @@ void GlEngine::verify(const VerifyPlan& plan, bool need_full_logits) {
     job_pos0_       = pos_;
     job_logits_     = true;
     job_all_logits_ = true;
-    job_full_copy_  = need_full_logits;
+    job_need_       = need;
     job_taps_       = model_.has_dflash();
     job_branched_   = !plan.chain();
     dispatch_job(JobKind::TargetForward);
@@ -1612,6 +1632,44 @@ std::vector<std::pair<float, int>> top_candidates(const float* v, int K, float s
     return c;
 }
 
+// Samples from candidates, best first: the top_k best tokens, or fewer where the others are out of reach at this temperature.
+int sample_from_candidates(const std::vector<std::pair<float, int>>& cands, const SampleParams& sp, std::mt19937_64& rng) {
+    const float inv_t = 1.0f / sp.temperature;
+    double sum = 0.0;
+    std::vector<double> probs(cands.size());
+    for (size_t i = 0; i < cands.size(); ++i) {
+        probs[i] = std::exp((double) (cands[i].first - cands[0].first) * inv_t);
+        sum += probs[i];
+    }
+    for (double& p : probs) p /= sum;
+
+    size_t keep = probs.size();
+    if (sp.min_p > 0.0f) {
+        const double thresh = probs[0] * sp.min_p;
+        while (keep > 1 && probs[keep - 1] < thresh) --keep;
+    }
+    if (sp.top_p > 0.0f && sp.top_p < 1.0f) {
+        double cum = 0.0;
+        size_t p_keep = 0;
+        for (size_t i = 0; i < keep; ++i) {
+            cum += probs[i];
+            p_keep = i + 1;
+            if (cum >= sp.top_p) break;
+        }
+        keep = std::max<size_t>(1, p_keep);
+    }
+
+    double keep_sum = 0.0;
+    for (size_t i = 0; i < keep; ++i) keep_sum += probs[i];
+    std::uniform_real_distribution<double> u01(0.0, keep_sum);
+    double r = u01(rng);
+    for (size_t i = 0; i < keep; ++i) {
+        r -= probs[i];
+        if (r <= 0.0) return cands[i].second;
+    }
+    return cands[keep - 1].second;
+}
+
 int sample_from_logits(const float* logits, std::vector<float>& buf,
                        const SampleParams& sp, const std::vector<int>& history,
                        std::mt19937_64& rng) {
@@ -1650,43 +1708,8 @@ int sample_from_logits(const float* logits, std::vector<float>& buf,
         return (int) (std::max_element(logits, logits + VOCAB) - logits);
     }
 
-    const float inv_t = 1.0f / sp.temperature;
     const int K = (sp.top_k > 0 && sp.top_k < VOCAB) ? sp.top_k : VOCAB;
-    const auto cands = top_candidates(logits, K, 20.0f * sp.temperature);
-
-    double sum = 0.0;
-    std::vector<double> probs(cands.size());
-    for (size_t i = 0; i < cands.size(); ++i) {
-        probs[i] = std::exp((double) (cands[i].first - cands[0].first) * inv_t);
-        sum += probs[i];
-    }
-    for (double& p : probs) p /= sum;
-
-    size_t keep = probs.size();
-    if (sp.min_p > 0.0f) {
-        const double thresh = probs[0] * sp.min_p;
-        while (keep > 1 && probs[keep - 1] < thresh) --keep;
-    }
-    if (sp.top_p > 0.0f && sp.top_p < 1.0f) {
-        double cum = 0.0;
-        size_t p_keep = 0;
-        for (size_t i = 0; i < keep; ++i) {
-            cum += probs[i];
-            p_keep = i + 1;
-            if (cum >= sp.top_p) break;
-        }
-        keep = std::max<size_t>(1, p_keep);
-    }
-
-    double keep_sum = 0.0;
-    for (size_t i = 0; i < keep; ++i) keep_sum += probs[i];
-    std::uniform_real_distribution<double> u01(0.0, keep_sum);
-    double r = u01(rng);
-    for (size_t i = 0; i < keep; ++i) {
-        r -= probs[i];
-        if (r <= 0.0) return cands[i].second;
-    }
-    return cands[keep - 1].second;
+    return sample_from_candidates(top_candidates(logits, K, 20.0f * sp.temperature), sp, rng);
 }
 
 }  // namespace
@@ -1700,6 +1723,28 @@ int GlEngine::verify_sample(int row, const SampleParams& sp, const std::vector<i
     const bool pure_greedy = (sp.temperature <= 0.0f && sp.repeat_penalty == 1.0f &&
                               sp.presence_penalty == 0.0f && sp.frequency_penalty == 0.0f);
     if (pure_greedy) return verify_argmax_id_[row];
+    if (logits_for(sp) == Logits::Candidates) {
+        std::vector<std::pair<float, int>> c;
+        c.reserve((size_t) NCARD * SAMPLE_TOPK);
+        bool complete = true;
+        for (int k = 0; k < NCARD; ++k) {
+            const HostCand* from = host_out_[k]->cands + (size_t) row * SAMPLE_TOPK;
+            complete = complete && from[0].id >= 0;
+            for (int i = 0; i < SAMPLE_TOPK; ++i) c.emplace_back(from[i].score, from[i].id);
+        }
+        if (complete) {
+            std::sort(c.begin(), c.end(), [](const auto& a, const auto& b) { return a.first > b.first; });
+            size_t keep = std::min(c.size(), (size_t) sp.top_k);
+            while (keep > 1 && c[keep - 1].first < c[0].first - 20.0f * sp.temperature) --keep;
+            c.resize(keep);
+            return sample_from_candidates(c, sp, rng);
+        }
+        for (int k = 0; k < NCARD; ++k) {       // the pass has left its logits on the cards
+            gl_ck(cudaSetDevice(cs_[k]->dev), "cudaSetDevice");
+            gl_ck(cudaMemcpy(host_verify_logits_ + (size_t) row * VOCAB + (size_t) k * VOCAB_CARD, cs_[k]->logits + (size_t) row * VOCAB_CARD,
+                             (size_t) VOCAB_CARD * sizeof(float), cudaMemcpyDeviceToHost), "logits row");
+        }
+    }
     return sample_from_logits(verify_logits(row), sample_buf_, sp, history, rng);
 }
 

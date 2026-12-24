@@ -16,8 +16,10 @@
 #include <cstdio>
 #include <cstdlib>
 #include <fstream>
+#include <set>
 #include <string>
 #include <thread>
+#include <tuple>
 #include <vector>
 
 #include "gl_engine.hpp"
@@ -89,7 +91,7 @@ int main(int argc, char** argv) {
         if (head > 0) prompt(std::vector<int>(ids.begin(), ids.begin() + head));
         for (int i = head; i < n; i += MAX_VERIFY_B) {
             const int B = std::min(MAX_VERIFY_B, n - i);
-            eng.verify_batch(ids.data() + i, B, true);
+            eng.verify_batch(ids.data() + i, B, Logits::All);
             for (int r = 0; r < B; ++r) {
                 const int k = i + r - (n - K);
                 if (k >= 0 && K > 0) {
@@ -187,12 +189,12 @@ int main(int argc, char** argv) {
             std::vector<int> start = head;                       // leaves `head` in the caches, then the tree goes behind it
             eng.reset();
             eng.eval_prompt(start, cancel, nullptr);
-            eng.verify(p, true);
+            eng.verify(p, Logits::All);
             double worst = 0.0;
             for (size_t i = 0; i < look.size(); ++i) worst = std::max(worst, (double) compare(want[i].data(), eng.verify_logits(look[i])).kl);
             const int keep = p.at[commit] + 1;
             check("commit", eng.commit_verify(commit) == keep && eng.pos() == n - cut + keep && eng.history().back() == p.token[commit]);
-            eng.verify_batch(&next, 1, true);
+            eng.verify_batch(&next, 1, Logits::All);
             const double after = compare(want_behind.data(), eng.verify_logits(0)).kl;
             std::printf("tree     %2d rows, start %% 16 = %2d  worst row kl=%.6f  behind the commit kl=%.6f (against prompts)\n", p.rows, (n - cut) % 16, worst, after);
             check("tree", worst < 0.02 && after < 0.02);
@@ -201,6 +203,29 @@ int main(int argc, char** argv) {
         std::vector<int> wide{0};
         for (int r = 1; r < MAX_VERIFY_B; ++r) wide.push_back(r < 8 ? r - 1 : (r * 5 + 3) % r);
         for (int cut : {17, 23, 30}) if (cut + 1 < n) tree(cut, wide, {5, 7, 11, 14, 15}, 15);
+    }
+    if (n > MAX_VERIFY_B) {
+        // What the sampler draws from the cards' candidates is what it draws from all logits.
+        prompt(std::vector<int>(ids.begin(), ids.end() - MAX_VERIFY_B));
+        const std::vector<int32_t> rows(ids.end() - MAX_VERIFY_B, ids.end());
+        std::vector<int> drawn[2];
+        for (const Logits need : {Logits::All, Logits::Candidates}) {
+            eng.verify_batch(rows.data(), MAX_VERIFY_B, need);
+            for (const auto& [temperature, top_p, top_k] : {std::tuple{1.0f, 0.95f, 64}, std::tuple{1.5f, 1.0f, 40}, std::tuple{0.3f, 0.9f, 20}}) {
+                SampleParams sp;
+                sp.temperature = temperature;
+                sp.top_p       = top_p;
+                sp.top_k       = top_k;
+                if (need == Logits::All) sp.presence_penalty = 1.0f;      // asks for all logits; without a history it changes none
+                std::mt19937_64 rng(11);
+                for (int i = 0; i < 100 * MAX_VERIFY_B; ++i) drawn[need == Logits::Candidates].push_back(eng.verify_sample(i % MAX_VERIFY_B, sp, {}, rng));
+            }
+        }
+        size_t same = 0;
+        std::set<int> kinds(drawn[0].begin(), drawn[0].end());
+        for (size_t i = 0; i < drawn[0].size(); ++i) same += drawn[0][i] == drawn[1][i];
+        std::printf("sampler  %zu of %zu tokens equal, %zu different ones\n", same, drawn[0].size(), kinds.size());
+        check("sampler", same == drawn[0].size());
     }
     {
         auto median_ms = [&](auto&& f) {
@@ -214,8 +239,8 @@ int main(int argc, char** argv) {
             return t[7];
         };
         std::vector<int32_t> block(ids.end() - std::min(n, MAX_VERIFY_B), ids.end());
-        for (int B : {1, 2, 4, 6, 8, 12, 16})
-            if (B <= (int) block.size()) std::printf("times    verify B=%-2d %.2f ms\n", B, median_ms([&] { eng.verify_batch(block.data(), B, false); }));
+        for (int B : {1, 2, 4, 8, 16, 17, 24, 32})
+            if (B <= (int) block.size()) std::printf("times    verify B=%-2d %.2f ms\n", B, median_ms([&] { eng.verify_batch(block.data(), B, Logits::Best); }));
         for (int T : {32, 64, 128, 192, 256, 512, 1024, 2048}) {
             std::vector<int> t;
             for (int i = 0; i < T; ++i) t.push_back(ids[(size_t) (i % n)]);
@@ -231,7 +256,7 @@ int main(int argc, char** argv) {
         }
         if (eng.has_dflash()) {
             std::printf("times    draft       %.2f ms\n", median_ms([&] { eng.draft_propose(block[0]); }));
-            eng.verify_batch(block.data(), 4, false);
+            eng.verify_batch(block.data(), 4, Logits::Best);
             std::printf("times    commit 4    %.2f ms\n", median_ms([&] { eng.commit_verify(3); }));
         }
     }

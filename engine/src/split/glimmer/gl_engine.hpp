@@ -35,6 +35,20 @@ struct SampleParams {
     uint64_t seed           = 0;
 };
 
+// What the CPU gets of a pass's logits besides each row's best token.
+enum class Logits {
+    Best,         // nothing more: greedy
+    Candidates,   // the SAMPLE_TOPK best of each row
+    All,
+};
+// What sampling with `sp` needs.
+inline Logits logits_for(const SampleParams& sp) {
+    const bool penalties = sp.repeat_penalty != 1.0f || sp.presence_penalty != 0.0f || sp.frequency_penalty != 0.0f;
+    if (penalties) return Logits::All;
+    if (sp.temperature <= 0.0f) return Logits::Best;
+    return sp.top_k > 0 && sp.top_k <= SAMPLE_TOPK ? Logits::Candidates : Logits::All;
+}
+
 struct VramCardInfo {
     int    dev           = 0;
     size_t free_b        = 0;
@@ -82,10 +96,10 @@ public:
 
     // Run 52-layer TP2 target forward on the plan's rows starting at pos_,
     // capturing taps for all rows without advancing pos_ yet.
-    void verify(const VerifyPlan& plan, bool need_full_logits);
-    void verify_batch(const int32_t* token_ids, int B, bool need_full_logits);   // B main rows
+    void verify(const VerifyPlan& plan, Logits need);
+    void verify_batch(const int32_t* token_ids, int B, Logits need);   // B main rows
 
-    // The target's token behind row `row` of the last verify pass.
+    // The target's token behind row `row` of the last verify pass, which was run with logits_for(sp).
     int verify_sample(int row, const SampleParams& sp, const std::vector<int>& history, std::mt19937_64& rng) const;
 
     // Commit the accepted path of the last verify pass, which ends at row `last`: that row and the main rows before it.
@@ -99,7 +113,8 @@ public:
     const std::vector<int>& history() const { return history_; }
     int verify_argmax(int row) const { return verify_argmax_id_[row]; }
     const float* last_logits() const { return host_logits_; }
-    const float* verify_logits(int row) const { return host_verify_logits_ + (size_t) row * VOCAB; }
+    const float* verify_logits(int row) const {   // of a pass with Logits::All
+        return host_verify_logits_ + (size_t) row * VOCAB; }
 
     std::vector<VramCardInfo> vram_info() const;
 
@@ -144,6 +159,7 @@ private:
     // Small results, host-pinned: the kernels write them in place, without a copy behind them.
     struct HostOut {
         HostCand   argmax[MAX_VERIFY_B];
+        HostCand   cands[MAX_VERIFY_B * SAMPLE_TOPK];
         HostCand   df_topk[DF_DRAFT_K * DF_SEL_TOPK];
         HostCand   df_merged[DF_DRAFT_K * DF_SEL_TOPK];     // card 0: of both cards
         DraftTable draft;                                   // card 0
@@ -182,7 +198,7 @@ private:
     int     job_pos0_       = 0;
     bool    job_logits_     = false;
     bool    job_all_logits_ = false;
-    bool    job_full_copy_  = false;
+    Logits  job_need_       = Logits::Best;
     bool    job_taps_       = false;
     bool    job_raw_emb_    = false;   // host_emb_ holds Q8_0 rows
     bool    job_move_       = false;   // the rows on the way to commit_row_ do not lie side by side
@@ -206,7 +222,7 @@ private:
     bool attend_block(int c, const __half* ck, const __half* cv, int pos0, int T, int kv_len, int n_head, int n_kv, int sw_win,
                       bool causal, const float* gate, const kernels::RowMap& map);
     template <typename Layer> bool can_fuse_ffn(const Layer& l) const;
-    template <typename Layer> void prefetch_ffn(int c, const Layer& l);
+    template <typename Layer> void prefetch_ffn(int c, const Layer& l, bool wide);
     template <typename Layer> void fused_ffn(int c, const Layer& l, int n, int n_ff, int rows, float* out, void* peer = nullptr);
     void project_f16(int c, const __half* x, int ldx, int rows, std::initializer_list<Proj> ps, void* peer = nullptr, bool half_out = false);
     const __half* unpacked(int c, const GlMatrix& m);

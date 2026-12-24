@@ -76,7 +76,7 @@ double product_error(const std::vector<float>& w, const std::vector<float>& x, c
 
 template <class C>
 void run(const char* name, uint32_t type, int block, std::vector<int> scales) {
-    constexpr int BLOCK = 32 * kernels::column_waves<C, 1>, BLOCK2 = 32 * kernels::column_waves<C, 2>, BLOCK_SEND = 32 * kernels::column_waves<C, 1, true>;
+    constexpr int BLOCK = 32 * kernels::column_waves<C, 1>, BLOCK2 = 32 * kernels::column_waves<C, 2>;
     const Weights w = make<C>(type, block, scales, 1), u = make<C>(type, block, scales, 2);
     const Weights v = make<kernels::Q5K>(fnx::T_Q5_K, 176, {0, 2}, 3);
 
@@ -121,37 +121,45 @@ void run(const char* name, uint32_t type, int block, std::vector<int> scales) {
     }
 
     // The rows for the peer card, [tile][token][16 rows], equal the output
-    {
-        uint4* sent = on_card(std::vector<uint4>((size_t) N_OUT / 16 * 32));
-        kernels::k_tiled_wmma<C, 1, 1, true><<<N_OUT / 16, BLOCK_SEND>>>(set, xd, N_IN, 16, sent);
-        check(name, "sending", product_error(w.ref, x, on_host(y0, ny), 16), 1e-3);
-        const auto a = on_host(reinterpret_cast<const uint16_t*>(sent), (size_t) N_OUT * 16);
+    const auto sending = [&](auto tt, int rows, const char* what, const char* what_sent) {
+        constexpr int TT = decltype(tt)::value, BLOCK_N = 32 * kernels::column_waves<C, TT, true>;
+        uint4* sent = on_card(std::vector<uint4>((size_t) N_OUT / 16 * 32 * TT));
+        kernels::k_tiled_wmma<C, TT, 1, true><<<N_OUT / 16, BLOCK_N>>>(set, xd, N_IN, rows, sent);
+        check(name, what, product_error(w.ref, x, on_host(y0, ny), rows), 1e-3);
+        const auto a = on_host(reinterpret_cast<const uint16_t*>(sent), (size_t) N_OUT * 16 * TT);
         const auto y = on_host(y0, ny);
         double worst_sent = 0.0;
-        for (int t = 0; t < 16; ++t)
+        for (int t = 0; t < rows; ++t)
             for (int r = 0; r < N_OUT; ++r) {
                 const float v = y[(size_t) t * N_OUT + r];
-                worst_sent = std::max(worst_sent, (double) std::fabs(v - fp16_to_f32(a[(size_t) (r / 16) * 256 + t * 16 + r % 16])) / std::max(1e-3f, std::fabs(v)));
+                worst_sent = std::max(worst_sent, (double) std::fabs(v - fp16_to_f32(a[(size_t) (r / 16) * 256 * TT + t * 16 + r % 16])) / std::max(1e-3f, std::fabs(v)));
             }
-        check(name, "sent", worst_sent, 1e-3);
-    }
+        check(name, what_sent, worst_sent, 1e-3);
+    };
+    sending(std::integral_constant<int, 1>{}, 16, "sending", "sent");
+    sending(std::integral_constant<int, 2>{}, ROWS, "sending 20", "sent 20");
 
-    __half* h = on_card(std::vector<__half>(ny));
-    kernels::k_tiled_swiglu<C><<<N_OUT / 16, BLOCK>>>(w.tiled, u.tiled, xd, h, N_OUT, N_IN, 16);
-    const auto hh = on_host(reinterpret_cast<const uint16_t*>(h), ny);
-    double err = 0.0, top = 0.0;
-    for (int t = 0; t < 16; ++t)
-        for (int r = 0; r < N_OUT; ++r) {
-            double a = 0.0, b = 0.0;
-            for (int k = 0; k < N_IN; ++k) {
-                a += (double) w.ref[(size_t) r * N_IN + k] * x[(size_t) t * N_IN + k];
-                b += (double) u.ref[(size_t) r * N_IN + k] * x[(size_t) t * N_IN + k];
+    const auto swiglu = [&](auto tt, int rows, const char* what) {
+        constexpr int TT = decltype(tt)::value, BLOCK_N = 32 * kernels::column_waves<C, TT>;
+        __half* h = on_card(std::vector<__half>(ny));
+        kernels::k_tiled_swiglu<C, TT><<<N_OUT / 16, BLOCK_N>>>(w.tiled, u.tiled, xd, h, N_OUT, N_IN, rows);
+        const auto hh = on_host(reinterpret_cast<const uint16_t*>(h), ny);
+        double err = 0.0, top = 0.0;
+        for (int t = 0; t < rows; ++t)
+            for (int r = 0; r < N_OUT; ++r) {
+                double a = 0.0, b = 0.0;
+                for (int k = 0; k < N_IN; ++k) {
+                    a += (double) w.ref[(size_t) r * N_IN + k] * x[(size_t) t * N_IN + k];
+                    b += (double) u.ref[(size_t) r * N_IN + k] * x[(size_t) t * N_IN + k];
+                }
+                const double want = a / (1.0 + std::exp(-a)) * b;
+                top = std::max(top, std::fabs(want));
+                err = std::max(err, std::fabs(want - fp16_to_f32(hh[(size_t) t * N_OUT + r])));
             }
-            const double want = a / (1.0 + std::exp(-a)) * b;
-            top = std::max(top, std::fabs(want));
-            err = std::max(err, std::fabs(want - fp16_to_f32(hh[(size_t) t * N_OUT + r])));
-        }
-    check(name, "swiglu", err / top, 3e-3);
+        check(name, what, err / top, 3e-3);
+    };
+    swiglu(std::integral_constant<int, 1>{}, 16, "swiglu");
+    swiglu(std::integral_constant<int, 2>{}, ROWS, "swiglu 20");
 }
 }  // namespace
 

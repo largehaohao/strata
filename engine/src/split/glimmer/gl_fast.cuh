@@ -81,8 +81,9 @@ __device__ __forceinline__ void p2p_recv(const void* src, int e, float4 (&r)[2])
         r[1] = static_cast<const float4*>(src)[2 * e + 1];
     }
 }
-// Where unit i of a row lies when k_tiled_wmma has sent it.
-__device__ __forceinline__ int sent_unit(int row, int i) { return (i >> 1) * 32 + row * 2 + (i & 1); }
+// Where unit i of a row lies when k_tiled_wmma has sent it in tiles of 16 * TT rows.
+template <int TT>
+__device__ __forceinline__ int sent_unit(int row, int i) { return (i >> 1) * 32 * TT + row * 2 + (i & 1); }
 __device__ __forceinline__ float4 add4(const float4& a, const float4& b) { return make_float4(a.x + b.x, a.y + b.y, a.z + b.z, a.w + b.w); }
 __device__ __forceinline__ float dot4(const float4& a) { return a.x * a.x + a.y * a.y + a.z * a.z + a.w * a.w; }
 
@@ -117,9 +118,9 @@ __global__ void __launch_bounds__(256) k_p2p_allreduce(X* __restrict__ x, int co
 }
 
 // The AllReduce of a small batch together with what follows it (k_residual_post_rmsnorm): a block owns one row, so the sum
-// stays in registers. SENT: k_tiled_wmma has written the branch to the peer already, in tiles, as FP16; the row's flag follows
-// here, once that kernel is done. Grid: rows (<= P2P_BLKS), Block: 256
-template <bool HALF, bool SENT, typename Out>
+// stays in registers. SENT: k_tiled_wmma has written the branch to the peer already, in tiles of 16 * SENT rows, as FP16; the row's
+// flag follows here, once that kernel is done. 0: it has not. Grid: rows (<= P2P_BLKS), Block: 256
+template <bool HALF, int SENT, typename Out>
 __global__ void __launch_bounds__(256) k_p2p_reduce_norm(const float* __restrict__ branch, float* __restrict__ res,
                                                          const float* __restrict__ post_w, const float* __restrict__ next_w,
                                                          Out* __restrict__ out_norm, float post_eps, float next_eps,
@@ -164,7 +165,7 @@ __global__ void __launch_bounds__(256) k_p2p_reduce_norm(const float* __restrict
         if (u >= own) break;
         float4 r[2];
         const int i = tid + u * 256;
-        p2p_recv<HALF>(src, SENT ? sent_unit(row, i) : row * UNITS + i, r);
+        p2p_recv<HALF>(src, SENT ? sent_unit<SENT>(row, i) : row * UNITS + i, r);
         v[u][0] = add4(v[u][0], r[0]);
         v[u][1] = add4(v[u][1], r[1]);
         sq += dot4(v[u][0]) + dot4(v[u][1]);
@@ -240,8 +241,8 @@ __global__ void __launch_bounds__(256) k_p2p_reduce_conv_norm(const float* __res
         if (u >= own) break;
         const int i = tid + u * 256;
         float4 r[2], q[2] = {{0, 0, 0, 0}, {0, 0, 0, 0}};
-        p2p_recv<true>(src, SENT ? sent_unit(row, i) : row * UNITS + i, r);
-        if (row > 0) p2p_recv<true>(src, SENT ? sent_unit(row - 1, i) : (row - 1) * UNITS + i, q);
+        p2p_recv<true>(src, SENT ? sent_unit<1>(row, i) : row * UNITS + i, r);
+        if (row > 0) p2p_recv<true>(src, SENT ? sent_unit<1>(row - 1, i) : (row - 1) * UNITS + i, q);
         const float d0 = dl[i >> 1], d1 = dl[(i >> 1) + DF_CONV_PROJ / 4];      // one value per 16 dims
 #pragma unroll
         for (int j = 0; j < 2; ++j) {
@@ -819,7 +820,7 @@ __device__ __forceinline__ void tile_columns(const uint4* w, int tile0, const __
 // matrix unit, once per 16 * TT tokens, so a pass costs the same for 1 row and for 16. A block owns NT neighbouring tiles of one
 // matrix, which share the loaded x; its waves take equal parts of the columns (in scale groups, as n_in / 256 rarely divides
 // by their number) and add up in LDS.
-// SEND (one matrix, TT = NT = 1): each tile of 16 columns x 16 tokens also goes to the peer as FP16, [tile][token][column], 512
+// SEND (one matrix, NT = 1): each tile of 16 columns x 16 * TT tokens also goes to the peer as FP16, [tile][token][column], 512 * TT
 // bytes in one piece, for k_p2p_reduce_norm.
 // C2: the codec of the matrices marked `other`.
 // Grid: set.tiles[last] / NT, Block: 32 * column_waves<C, TT, SEND>. Every matrix has a multiple of NT tiles.
@@ -838,7 +839,7 @@ __global__ void __launch_bounds__(32 * (SEND ? 24 : 8)) k_tiled_wmma(TiledSet se
     else                                 tile_columns<C, TT, NT, WAVES>(set.w[mat], tile0, x, n_in, T, acc);
 
     __shared__ __align__(16) float s_acc[WAVES][32][8 * TT];
-    __shared__ __align__(16) __half s_send[SEND ? 256 : 8];
+    __shared__ __align__(16) __half s_send[SEND ? 256 * TT : 8];
 #pragma unroll
     for (int j = 0; j < NT; ++j) {                                 // tile by tile, so that the LDS does not limit the blocks per WGP
         if (j > 0) __syncthreads();
@@ -863,10 +864,11 @@ __global__ void __launch_bounds__(32 * (SEND ? 24 : 8)) k_tiled_wmma(TiledSet se
         }
     }
     if constexpr (SEND) {
-        static_assert(TT == 1 && NT == 1);
+        static_assert(NT == 1);
         __syncthreads();
-        if (wave == 0) {
-            if (lane >> 1 < T) peer[(size_t) tile0 * 32 + lane] = *reinterpret_cast<const uint4*>(s_send + lane * 8);
+        if (wave < TT) {
+            const int i = threadIdx.x;
+            if (i >> 1 < T) peer[(size_t) tile0 * 32 * TT + i] = *reinterpret_cast<const uint4*>(s_send + i * 8);
             __threadfence_system();        // the block ends after its write has left the card, so the flag cannot overtake it
         }
     }
@@ -875,31 +877,37 @@ __global__ void __launch_bounds__(32 * (SEND ? 24 : 8)) k_tiled_wmma(TiledSet se
 #endif
 }
 
-// out = silu(Wg x) * (Wu x) as FP16 for up to 16 token rows on tiled weights: k_tiled_wmma for a tile of each matrix, which
-// share the loaded x. Grid: n_out / 16, Block: 32 * column_waves<C, 1>
-template <class C>
+// out = silu(Wg x) * (Wu x) as FP16 for up to 16 * TT token rows on tiled weights: k_tiled_wmma for a tile of each matrix, which
+// share the loaded x. Grid: n_out / 16, Block: 32 * column_waves<C, TT>
+template <class C, int TT>
 __global__ void __launch_bounds__(256) k_tiled_swiglu(const uint4* __restrict__ wg, const uint4* __restrict__ wu, const __half* __restrict__ x,
                                                       __half* __restrict__ out, int n_out, int n_in, int T) {
 #if defined(GL_WMMA_DEVICE)
-    constexpr int WAVES = column_waves<C, 1>;
+    constexpr int WAVES = column_waves<C, TT>;
     const size_t at = (size_t) blockIdx.x * (n_in >> 8) * C::CELL;
     const uint4* wt[2] = {wg + at, wu + at};
-    f8 acc[2][1];
-    tiled_columns<C, 1, 2, WAVES>(wt, x, n_in, T, acc);
+    f8 acc[2][TT];
+    tiled_columns<C, TT, 2, WAVES>(wt, x, n_in, T, acc);
     const int wave = threadIdx.x >> 5, lane = threadIdx.x & 31;
-    __shared__ __align__(16) float s_acc[WAVES][32][16];
+    __shared__ __align__(16) float s_acc[WAVES][32][16 * TT];
 #pragma unroll
-    for (int i = 0; i < 8; ++i) { s_acc[wave][lane][i] = acc[0][0][i]; s_acc[wave][lane][8 + i] = acc[1][0][i]; }
+    for (int t = 0; t < TT; ++t)
+#pragma unroll
+        for (int i = 0; i < 8; ++i) { s_acc[wave][lane][16 * t + i] = acc[0][t][i]; s_acc[wave][lane][16 * t + 8 + i] = acc[1][t][i]; }
     __syncthreads();
     for (int cell = threadIdx.x; cell < 256; cell += 32 * WAVES) {   // one (lane, element) cell at a time, summed over the waves
-        const int l = cell >> 3, e = cell & 7, token = 2 * e + (l >> 4), row = blockIdx.x * 16 + (l & 15);
-        if (token >= T) continue;
-        float g = 0.0f, u = 0.0f;
+        const int l = cell >> 3, e = cell & 7, row = blockIdx.x * 16 + (l & 15);
 #pragma unroll
-        for (int k = 0; k < WAVES; ++k) { g += s_acc[k][l][e]; u += s_acc[k][l][8 + e]; }
-        g *= 1.0f / C::GAIN;
-        u *= 1.0f / C::GAIN;
-        out[(size_t) token * n_out + row] = __float2half(g / (1.0f + expf(-g)) * u);
+        for (int t = 0; t < TT; ++t) {
+            const int token = 16 * t + 2 * e + (l >> 4);
+            if (token >= T) continue;
+            float g = 0.0f, u = 0.0f;
+#pragma unroll
+            for (int k = 0; k < WAVES; ++k) { g += s_acc[k][l][16 * t + e]; u += s_acc[k][l][16 * t + 8 + e]; }
+            g *= 1.0f / C::GAIN;
+            u *= 1.0f / C::GAIN;
+            out[(size_t) token * n_out + row] = __float2half(g / (1.0f + expf(-g)) * u);
+        }
     }
 #else
     __builtin_trap();
@@ -1054,9 +1062,9 @@ __global__ void __launch_bounds__(128) k_prompt_swiglu(const __half* __restrict_
 // WMMA attention. One wave32 owns 16 query rows of one head over one split of the keys and keeps everything in registers.
 // Per tile of 16 keys: S = K Q^T in 8 matrix ops (lane l holds query row l&15 and 8 of the 16 keys, its twin lane l^16 the
 // other 8), the online softmax per row, then O = V^T P in 8 matrix ops. cache_v is stored key-transposed (kv_v_index).
-// NW > 1: a block's waves are the splits; they add up in LDS and leave the finished rows, times sigmoid(gate) if there is a
-// gate, in out_f16.
-// Grid: (n_head, ceil(T / 16), NW > 1 ? 1 : n_splits), Block: 32 * NW
+// NW > 1: a block's waves are NW neighbouring splits, which add up in LDS. A block with all splits leaves the finished rows, times
+// sigmoid(gate) if there is a gate, in out_f16; otherwise k_gqa_split_reduce puts the blocks' parts together.
+// Grid: (n_head, ceil(T / 16), n_splits / NW), Block: 32 * NW
 template <int NW>
 __global__ void __launch_bounds__(32 * NW) k_attention_wmma(const float* __restrict__ q,
                                                        const __half* __restrict__ cache_k,
@@ -1069,7 +1077,7 @@ __global__ void __launch_bounds__(32 * NW) k_attention_wmma(const float* __restr
     const int h    = blockIdx.x;
     const int t0   = blockIdx.y * 16;
     const int lane = threadIdx.x & 31, lo = lane & 15, hi = lane >> 4;
-    const int split = NW > 1 ? threadIdx.x >> 5 : blockIdx.z;
+    const int wv = threadIdx.x >> 5, split = blockIdx.z * NW + wv;
     const int kv_h = h / (n_head / n_kv);
     const int last = min(T, t0 + 16) - 1;
     const bool live = t0 + lo <= last;
@@ -1078,19 +1086,21 @@ __global__ void __launch_bounds__(32 * NW) k_attention_wmma(const float* __restr
     // This row's keys: [k_beg, k_end), and in a tree of drafts those of the pass itself that lie on its path.
     const int k_end = !causal ? kv_len : map.identity ? pos0 + row + 1 : pos0;
     const int k_beg = sw_win > 0 ? max(0, pos0 + map[row] + 1 - sw_win) : 0;
-    const int tile0 = (sw_win > 0 ? max(0, pos0 + t0 + 1 - sw_win) : 0) >> 4;
+    const int tile0 = (sw_win > 0 ? max(0, pos0 + (map.identity ? t0 : 0) + 1 - sw_win) : 0) >> 4;   // in a tree, a late row may stand early
     const int tile1 = ((causal ? pos0 + last + 1 : kv_len) + 15) >> 4;
     const int chunk = (tile1 - tile0 + n_splits - 1) / n_splits;
     const int ta    = tile0 + split * chunk;
     const int tb    = min(tile1, ta + chunk);
 
+    const float qs = scale * 1.44269504f;      // scores are base-2 logarithms from here on
     h16 qf[8];
     const float* qr = q + ((size_t) row * n_head + h) * 128;
 #pragma unroll
     for (int j = 0; j < 8; ++j)
 #pragma unroll
         for (int i = 0; i < 16; i += 4) {
-            const float4 v = *reinterpret_cast<const float4*>(qr + j * 16 + i);
+            float4 v = *reinterpret_cast<const float4*>(qr + j * 16 + i);
+            v.x *= qs; v.y *= qs; v.z *= qs; v.w *= qs;
             qf[j][i] = (_Float16) v.x; qf[j][i + 1] = (_Float16) v.y; qf[j][i + 2] = (_Float16) v.z; qf[j][i + 3] = (_Float16) v.w;
         }
 
@@ -1111,21 +1121,20 @@ __global__ void __launch_bounds__(32 * NW) k_attention_wmma(const float* __restr
         float mx = -1e30f;
 #pragma unroll
         for (int i = 0; i < 8; ++i) {
-            s[i] *= scale;
             const int key = s0 + 2 * i + hi;
             if (edge && (key < k_beg || key >= k_end) && !(key >= pos0 && causal && !map.identity && map.sees(row, key - pos0))) s[i] = -INFINITY;
             mx = fmaxf(mx, s[i]);
         }
         mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, 16));
         const float m_new = fmaxf(m, mx);
-        const float alpha = expf(m - m_new);
+        const float alpha = __builtin_amdgcn_exp2f(m - m_new);
         m = m_new;
 
         uint32_t own[4], pw[8];
         float ps = 0.0f;
 #pragma unroll
         for (int i = 0; i < 4; ++i) {
-            const __half2 p = __floats2half2_rn(expf(s[2 * i] - m), expf(s[2 * i + 1] - m));
+            const __half2 p = __floats2half2_rn(__builtin_amdgcn_exp2f(s[2 * i] - m), __builtin_amdgcn_exp2f(s[2 * i + 1] - m));
             const float2 pf = __half22float2(p);
             ps += pf.x + pf.y;
             __builtin_memcpy(&own[i], &p, 4);
@@ -1152,14 +1161,17 @@ __global__ void __launch_bounds__(32 * NW) k_attention_wmma(const float* __restr
     }
     if constexpr (NW > 1) {
         __shared__ float s_ml[NW][16][2];
-        if (hi == 0) { s_ml[split][lo][0] = m; s_ml[split][lo][1] = l; }
+        if (hi == 0) { s_ml[wv][lo][0] = m; s_ml[wv][lo][1] = l; }
         __syncthreads();
         float top = -1e30f, sum = 0.0f;
 #pragma unroll
         for (int w = 0; w < NW; ++w) top = fmaxf(top, s_ml[w][lo][0]);
 #pragma unroll
-        for (int w = 0; w < NW; ++w) sum += s_ml[w][lo][1] * expf(s_ml[w][lo][0] - top);
-        const float part = sum > 0.0f ? expf(m - top) / sum : 0.0f;
+        for (int w = 0; w < NW; ++w) sum += s_ml[w][lo][1] * __builtin_amdgcn_exp2f(s_ml[w][lo][0] - top);
+        const bool  whole = n_splits == NW;
+        const float part = whole ? (sum > 0.0f ? __builtin_amdgcn_exp2f(m - top) / sum : 0.0f) : __builtin_amdgcn_exp2f(m - top);
+        float* sb = split_buf + (((size_t) row * n_head + h) * (n_splits / NW) + blockIdx.z) * 130;
+        if (!whole && wv == 0 && hi == 0 && live) { sb[128] = top * 0.693147181f; sb[129] = sum; }
         // 16 rows x 128 dims in rounds of 128 / ROUNDS dims, so the waves' parts fit in LDS. A thread sums whole pairs of dims.
         constexpr int ROUNDS = NW / 4, TILES = 8 / ROUNDS, PAIRS = TILES * 128;
         __shared__ __align__(16) float s_o[NW][32][TILES * 8];
@@ -1169,7 +1181,7 @@ __global__ void __launch_bounds__(32 * NW) k_attention_wmma(const float* __restr
 #pragma unroll
             for (int j = 0; j < TILES; ++j)
 #pragma unroll
-                for (int i = 0; i < 8; ++i) s_o[split][lane][j * 8 + i] = o[r * TILES + j][i] * part;
+                for (int i = 0; i < 8; ++i) s_o[wv][lane][j * 8 + i] = o[r * TILES + j][i] * part;
             __syncthreads();
             for (int p = threadIdx.x; p < PAIRS; p += 32 * NW) {
                 const int qrow = p & 15, cell = p >> 4, t = t0 + qrow;
@@ -1177,6 +1189,11 @@ __global__ void __launch_bounds__(32 * NW) k_attention_wmma(const float* __restr
                 float a = 0.0f, b = 0.0f;
 #pragma unroll
                 for (int w = 0; w < NW; ++w) { a += s_o[w][qrow][cell]; b += s_o[w][qrow + 16][cell]; }
+                if (!whole) {
+                    float* to = split_buf + (((size_t) t * n_head + h) * (n_splits / NW) + blockIdx.z) * 130 + (r * TILES + (cell >> 3)) * 16 + 2 * (cell & 7);
+                    to[0] = a; to[1] = b;
+                    continue;
+                }
                 const size_t at = ((size_t) t * n_head + h) * 128 + (r * TILES + (cell >> 3)) * 16 + 2 * (cell & 7);
                 if (gate) {
                     const float2 g = *reinterpret_cast<const float2*>(gate + at);
@@ -1196,7 +1213,7 @@ __global__ void __launch_bounds__(32 * NW) k_attention_wmma(const float* __restr
         dst = out + ((size_t) row * n_head + h) * 128;
     } else {
         dst = split_buf + (((size_t) row * n_head + h) * n_splits + blockIdx.z) * 130;
-        if (hi == 0) { dst[128] = m; dst[129] = l; }
+        if (hi == 0) { dst[128] = m * 0.693147181f; dst[129] = l; }
     }
 #pragma unroll
     for (int j = 0; j < 8; ++j)

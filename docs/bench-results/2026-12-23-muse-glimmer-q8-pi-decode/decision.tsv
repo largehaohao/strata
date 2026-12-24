@@ -1,0 +1,10 @@
+step	change	evidence	result
+0	fix: a prompt chunk of 3073-3075 or 3585-3587 tokens made 5 parts for 4 events and crashed the server	crash reproduced, same request passes after the fix; the baseline below has this fix	kept
+1	sampling candidates (64 per row and card) picked on the card	sample 0.23 -> 0.00 ms, verify 22.75 -> 22.55 ms per step at 56K; 9600 of 9600 seeded draws equal	kept
+2	full-context attention: 16 heads per block	no faster in a single-card benchmark (152 against 150 us)	reverted
+3	full-context attention: 3 blocks of 16 waves per head, base-2 scores, gate in the reduction	57K keys: 147 -> 126 us; verify 22.55 -> 21.5 ms; same error against a float64 reference	kept
+4	tiled key layout, longer waves for the sliding window	at most 13 us per full layer for a new cache format	not taken
+5	drafts from text already in the conversation (SuffixDrafter), merged into the draft tree by a fitted chance; up to 32 rows	log loss on held-out turns 0.427 -> 0.213; tokens per step up on 19 of 23 turns, 3 turns 0.5-2.2% slower	kept
+6	other wave splits for 17-32 rows	30.9-32.3 ms against 30.5 ms per step	reverted
+7	prefetch from the end of the FFN	21.53 against 21.61 ms verify	reverted
+8	HIP runtime settings (kernel arguments and queue in card memory, barriers)	all within 0.05 ms	not taken

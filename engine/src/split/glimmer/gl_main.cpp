@@ -21,6 +21,7 @@
 #include <vector>
 
 #include "gl_config.hpp"
+#include "gl_copy.hpp"
 #include "gl_engine.hpp"
 #include "gl_model.hpp"
 
@@ -225,6 +226,7 @@ int main(int argc, char** argv) {
 
         fnx::gl::GlModel model(args.gguf, devs, args.dflash_gguf);
         fnx::gl::GlEngine engine(model, args.max_ctx, args.kv_mode);
+        fnx::gl::CopySource copies;
 
         std::vector<int> eos = args.eos_ids;
         if (eos.empty()) {
@@ -362,11 +364,13 @@ int main(int argc, char** argv) {
                             finish = "stop";
                         }
 
-                        const bool pure_greedy = (req.sp.temperature <= 0.0f &&
-                                                  req.sp.repeat_penalty == 1.0f &&
-                                                  req.sp.presence_penalty == 0.0f &&
-                                                  req.sp.frequency_penalty == 0.0f);
-                        const int active_n_draft = (req.dflash_n_draft > 0) ? req.dflash_n_draft : args.dflash_n_draft;
+                        // Copied text may go on behind the drafter's last position, unless the drafts were asked to be shorter.
+                        const int asked_draft    = (req.dflash_n_draft > 0) ? req.dflash_n_draft : args.dflash_n_draft;
+                        const int active_n_draft = asked_draft < fnx::gl::DF_DRAFT_K ? asked_draft : fnx::gl::MAX_VERIFY_B - 1;
+                        if (engine.has_dflash()) {
+                            copies.start(req.ids);
+                            copies.add(next_tok);
+                        }
 
                         while (finish == "length" && generated < req.max_new &&
                                !cancel.load(std::memory_order_acquire)) {
@@ -381,8 +385,9 @@ int main(int argc, char** argv) {
                             if (engine.has_dflash() && remain_ctx >= 2 && remain_gen >= 2) {
                                 const auto& drafts = engine.draft_propose(next_tok);
                                 const int max_depth = std::min({active_n_draft, remain_ctx - 1, remain_gen});
-                                const fnx::gl::VerifyPlan plan = fnx::gl::plan_verify(drafts, next_tok, fnx::gl::MAX_VERIFY_B, max_depth, engine.can_verify_alternatives());
-                                engine.verify(plan, !pure_greedy);
+                                const fnx::gl::VerifyPlan plan = fnx::gl::plan_verify(
+                                    drafts, next_tok, fnx::gl::MAX_VERIFY_B, max_depth, engine.can_verify_alternatives(), copies.lookup());
+                                engine.verify(plan, fnx::gl::logits_for(req.sp));
                                 ++spec_steps;
 
                                 // Walk the plan along the target's own tokens. `row` is the last accepted one.
@@ -395,6 +400,7 @@ int main(int argc, char** argv) {
                                     }
                                     const int target_tok = engine.verify_sample(row, req.sp, seen, rng);
                                     seen.push_back(target_tok);
+                                    copies.add(target_tok);
                                     if (plan.has_child(row)) ++drafts_offered;
 
                                     say("T " + std::to_string(target_tok));

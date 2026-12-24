@@ -7,6 +7,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstring>
+#include <functional>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -74,7 +75,8 @@ static_assert(DF_TAP_DIM % NCARD == 0 && (DF_TAP_CARD % 256) == 0, "DF_TAP_CARD 
 // Runtime batch limits
 constexpr int PREFILL_MAX_B  = 1024;              // rows per kernel launch
 constexpr int PREFILL_CHUNK  = 4 * PREFILL_MAX_B; // rows per job: up to four parts, one computes while another is on the bus
-constexpr int MAX_VERIFY_B   = DF_BLOCK_SIZE;     // 16: one tile of the matrix unit; a row more takes a pass 3 ms longer (Q8_0), 6 to 8 ms (Q4_K, IQ4_XS)
+constexpr int SAMPLE_TOPK    = 64;                // candidates per row and card the sampler gets without the whole row
+constexpr int MAX_VERIFY_B   = 32;                // two tiles of the matrix unit
 
 // Canonical model constants
 constexpr float RMS_EPS_DEFAULT       = 1e-5f;
@@ -126,52 +128,96 @@ struct VerifyPlan {
     }
 };
 
-// Picks the rows with the most expected tokens per millisecond. The likeliest path always grows next, so the first n rows are the
-// best n rows, and only their number is left to choose: a pass with its draft takes as long as VERIFY_FIXED_ROWS further rows.
-constexpr float VERIFY_FIXED_ROWS = 160.0f;
+// Milliseconds of a decode step with `rows` rows, draft included: Muse-Glimmer-1.5-30B Q8_0 on two RX 7900 XTX. Only the shape counts.
+// Beyond 16 rows the matrix unit needs a second tile.
+inline float step_ms(int rows) { return rows <= 16 ? 24.0f + 0.06f * (float) rows : 27.0f + 0.165f * (float) (rows - 17); }
+
+// Text that is copied: the token that followed the last tokens (all accepted ones, then path[0 .. n-1]) where they stood before.
+// Returns the length of that match, 0 for none.
+using CopyLookup = std::function<int(const int32_t* path, int n, int32_t* next)>;
+
 // How often a candidate is the target's token: a softmax over the 16 scores and "none of them", whose weight falls with the share
 // of the best candidate and rises where the path before was unsure. Fitted to 53,000 drafts of Muse-Glimmer-1.5-30B Q8_0 with its
 // Q8_0 drafter, in greedy and sampled replies (temperature 1) to other prompts than those it was checked on.
 constexpr float DRAFT_SLOPE = 0.78f, DRAFT_RUNNER_UP = -0.17f, DRAFT_NONE = -3.2f, DRAFT_NONE_PATH = -0.4f, DRAFT_NONE_SHARE = -2.6f;
-inline VerifyPlan plan_verify(const DraftTable& d, int32_t anchor, int max_rows, int max_depth, bool tree) {
+// The same for the token a copy would go on with: log-odds from the drafter's own estimate q and the length of the match. Fitted to
+// 9,400 positions of replies to coding agent prompts, checked on 8,500 of other sessions. ALONE: behind the drafter's last position.
+constexpr float COPY_BASE = 0.546f, COPY_DRAFT = 0.722f, COPY_LENGTH = 0.744f, COPY_UNSEEN = 2.538f;
+constexpr float COPY_ALONE_BASE = -0.6f, COPY_ALONE_LENGTH = 0.95f;
+inline float copy_chance(float q, int match) {
+    const float c = std::min(std::max(q, 1e-4f), 0.9995f);
+    return 1.0f / (1.0f + std::exp(-(COPY_BASE + COPY_DRAFT * std::log(c / (1.0f - c)) + COPY_LENGTH * std::log((float) match) +
+                                     (q < 0.002f ? COPY_UNSEEN : 0.0f))));
+}
+
+// Picks the rows with the most expected tokens per millisecond. The likeliest path always grows next, so the first n rows are the
+// best n rows, and only their number is left to choose. The rows are the drafter's candidates and, with `copy`, the text that is
+// copied; whatever they are, the target's own tokens decide.
+inline VerifyPlan plan_verify(const DraftTable& d, int32_t anchor, int max_rows, int max_depth, bool tree, const CopyLookup& copy = {}) {
     max_rows  = std::max(1, std::min(max_rows, MAX_VERIFY_B));
-    max_depth = std::min(max_depth, DF_DRAFT_K);
-    struct Next { float reach, share; int row, depth, cand; };   // candidate `cand` of position `depth` behind `row`; share: the lowest on the path
+    if (!copy) max_depth = std::min(max_depth, DF_DRAFT_K);
+    // `tok` behind `row`; cand: its place among the drafter's candidates or -1; share: the lowest on the path
+    struct Next { float reach, share; int row, depth, cand; int32_t tok; };
     std::vector<Next> open;
+    VerifyPlan p;
     const auto later = [](const Next& a, const Next& b) { return a.reach < b.reach; };
     const auto expand = [&](int row, int depth, int cand, float reach, float share) {
         if (depth >= max_depth) return;
-        const float* s = d.score[depth][cand];
-        const int  top = (int) (std::max_element(s, s + DF_SEL_TOPK) - s);
-        float p[DF_SEL_TOPK], w[DF_SEL_TOPK], sum_p = 0.0f, sum_w = 0.0f;
-        for (int j = 0; j < DF_SEL_TOPK; ++j) {
-            const bool ok = d.id[depth][j] >= 0;
-            sum_p += p[j] = ok ? std::exp(s[j] - s[top]) : 0.0f;
-            sum_w += w[j] = ok ? std::exp(DRAFT_SLOPE * (s[j] - s[top]) + (j == top ? 0.0f : DRAFT_RUNNER_UP)) : 0.0f;
+        int32_t copied = -1;
+        int     match  = 0;
+        if (copy) {
+            int32_t path[MAX_VERIFY_B];
+            for (int r = row, k = depth; k > 0; r = p.parent[r]) path[--k] = p.token[r];
+            match = copy(path, depth, &copied);
         }
-        if (!(sum_p > 0.0f)) return;
-        sum_w += std::exp(DRAFT_NONE + DRAFT_NONE_PATH * std::log(std::max(share, 1e-4f)) - DRAFT_NONE_SHARE * std::log(sum_p));
-        for (int j = 0; j < DF_SEL_TOPK; ++j) {
-            const float q = reach * w[j] / sum_w;
-            if ((j != top && !tree) || !(q > 1e-4f)) continue;
-            open.push_back({q, std::min(share, p[j] / sum_p), row, depth, j});
+        Next  next[DF_SEL_TOPK + 1];
+        int   n = 0, same = -1;
+        if (depth < DF_DRAFT_K && cand >= 0) {
+            const float* s = d.score[depth][cand];
+            const int  top = (int) (std::max_element(s, s + DF_SEL_TOPK) - s);
+            float e[DF_SEL_TOPK], w[DF_SEL_TOPK], sum_e = 0.0f, sum_w = 0.0f;
+            for (int j = 0; j < DF_SEL_TOPK; ++j) {
+                const bool ok = d.id[depth][j] >= 0;
+                sum_e += e[j] = ok ? std::exp(s[j] - s[top]) : 0.0f;
+                sum_w += w[j] = ok ? std::exp(DRAFT_SLOPE * (s[j] - s[top]) + (j == top ? 0.0f : DRAFT_RUNNER_UP)) : 0.0f;
+            }
+            if (sum_e > 0.0f) {
+                sum_w += std::exp(DRAFT_NONE + DRAFT_NONE_PATH * std::log(std::max(share, 1e-4f)) - DRAFT_NONE_SHARE * std::log(sum_e));
+                for (; n < DF_SEL_TOPK; ++n) {
+                    next[n] = {w[n] / sum_w, std::min(share, e[n] / sum_e), row, depth, n, d.id[depth][n]};
+                    if (match > 0 && next[n].tok == copied) same = n;
+                }
+            }
+        }
+        if (match > 0) {
+            const float q = same >= 0 ? next[same].reach : 0.0f;
+            const float c = n ? copy_chance(q, match) : 1.0f / (1.0f + std::exp(-(COPY_ALONE_BASE + COPY_ALONE_LENGTH * std::log((float) match))));
+            for (int j = 0; j < n; ++j) next[j].reach *= (1.0f - c) / std::max(1e-4f, 1.0f - q);
+            if (same < 0) next[same = n++] = {c, share, row, depth, -1, copied};
+            next[same].reach = c;
+            next[same].share = std::max(next[same].share, std::min(share, c));
+        }
+        const Next* best = std::max_element(next, next + n, later);
+        for (int j = 0; j < n; ++j) {
+            next[j].reach *= reach;
+            if ((&next[j] != best && !tree) || !(next[j].reach > 1e-4f)) continue;
+            open.push_back(next[j]);
             std::push_heap(open.begin(), open.end(), later);
         }
     };
-    VerifyPlan p;
     p.add(0, anchor);
     expand(0, 0, 0, 1.0f, 1.0f);
     float tokens = 1.0f, best = 0.0f;
     int   best_rows = 1;
     for (;;) {
-        const float rate = tokens / (VERIFY_FIXED_ROWS + (float) p.rows);
+        const float rate = tokens / step_ms(p.rows);
         if (rate > best) { best = rate; best_rows = p.rows; }
         if (p.rows == max_rows || open.empty()) break;
         std::pop_heap(open.begin(), open.end(), later);
         const Next n = open.back();
         open.pop_back();
         tokens += n.reach;
-        expand(p.add(n.row, d.id[n.depth][n.cand]), n.depth + 1, n.cand, n.reach, n.share);
+        expand(p.add(n.row, n.tok), n.depth + 1, n.cand, n.reach, n.share);
     }
     p.rows = best_rows;
     return p;

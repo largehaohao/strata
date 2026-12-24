@@ -98,6 +98,31 @@ void test_tp_geometry() {
             CHECK(p.path[r] == (p.path[p.parent[r]] | 1u << r));
         }
         CHECK(plan(open, MAX_VERIFY_B, DF_DRAFT_K, false).chain());
+
+        // Copied text: 1000, 1001, ... The drafter does not know it, or proposes the same tokens.
+        const auto copy = [](int first, int match) {
+            return [=](const int32_t* path, int n, int32_t* next) {
+                for (int i = 0; i < n; ++i) if (path[i] != first + i) return 0;
+                *next = first + n;
+                return match + n;
+            };
+        };
+        const auto with = [&](const DraftTable& t, int rows, int depth, bool tree, const CopyLookup& c) { return plan_verify(t, 7, rows, depth, tree, c); };
+        const auto depth_of = [](const VerifyPlan& v, int first) {
+            int n = 0;
+            for (int r = 0; (r = v.child(r, first + n)) >= 0; ) ++n;
+            return n;
+        };
+        CHECK(depth_of(with(cut, MAX_VERIFY_B, MAX_VERIFY_B - 1, true, copy(1000, 40)), 1000) > 0);
+        CHECK(depth_of(with(sure, MAX_VERIFY_B, MAX_VERIFY_B - 1, true, copy(100, 40)), 100) > DF_DRAFT_K);
+        CHECK(depth_of(with(sure, MAX_VERIFY_B, 4, true, copy(100, 40)), 100) == 4);
+        CHECK(with(sure, MAX_VERIFY_B, MAX_VERIFY_B - 1, false, copy(1000, 40)).chain());
+        // A token both sources propose stands in the pass once.
+        const VerifyPlan both = with(sure, MAX_VERIFY_B, MAX_VERIFY_B - 1, true, copy(100, 40));
+        for (int a = 1; a < both.rows; ++a) for (int b = a + 1; b < both.rows; ++b) CHECK(both.parent[a] != both.parent[b] || both.token[a] != both.token[b]);
+        // No match: the drafter's plan.
+        const VerifyPlan alone = with(open, MAX_VERIFY_B, DF_DRAFT_K, true, [](const int32_t*, int, int32_t*) { return 0; });
+        CHECK(alone.rows == p.rows && std::equal(p.token, p.token + p.rows, alone.token) && std::equal(p.parent, p.parent + p.rows, alone.parent));
     }
 
     // Supported matrix & dequant types
