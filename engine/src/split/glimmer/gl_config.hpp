@@ -77,6 +77,7 @@ constexpr int PREFILL_MAX_B  = 1024;              // rows per kernel launch
 constexpr int PREFILL_CHUNK  = 4 * PREFILL_MAX_B; // rows per job: up to four parts, one computes while another is on the bus
 constexpr int SAMPLE_TOPK    = 64;                // candidates per row and card the sampler gets without the whole row
 constexpr int MAX_VERIFY_B   = 32;                // two tiles of the matrix unit
+constexpr float NO_LOGIT     = -1e30f;            // the best score of a row in which every logit is NaN
 
 // Canonical model constants
 constexpr float RMS_EPS_DEFAULT       = 1e-5f;
@@ -329,6 +330,7 @@ GL_HD uint16_t f32_to_fp16(float x) {
         const int shift = 14 - exp;
         return static_cast<uint16_t>(sign | ((mant + (1u << (shift - 1))) >> shift));
     }
+    if ((u & 0x7FFFFFFFu) > 0x7F800000u) return static_cast<uint16_t>(sign | 0x7E00u);   // NaN stays NaN
     if (exp >= 31) return static_cast<uint16_t>(sign | 0x7BFFu);
     const uint32_t h = (static_cast<uint32_t>(exp) << 10) + ((mant + 0x1000u) >> 13);   // the rounding may carry into the exponent
     return static_cast<uint16_t>(sign | (h < 0x7C00u ? h : 0x7BFFu));

@@ -97,7 +97,7 @@ CliArgs parse_cli(int argc, char** argv) {
             parse_eos_list(need("--eos-ids"), a.eos_ids);
         } else if (k == "--batch" || k == "--lookup" || k == "--draft-vocab" ||
                    k == "--draft-tap" || k == "--spec" || k == "--spec-min-p" ||
-                   k == "--conversation-cache-mib" || k == "--spec-long-ctx" || k == "--vision") {
+                   k == "--conversation-cache-mib" || k == "--spec-long-ctx" || k == "--vision" || k == "--layer-split") {
             if (i + 1 < argc && argv[i + 1][0] != '-') ++i;
         } else if (k == "--help" || k == "-h") {
             std::printf(
@@ -207,6 +207,14 @@ std::string format_pp(int done, int total, double elapsed_ms, int read_tokens) {
     return std::string(buf);
 }
 
+// The runtime cannot be used after a GPU error, and unwinding on it can hang. The server answers this line with a 503 and starts
+// the engine again on the next request.
+[[noreturn]] void exit_gpu_fatal(const char* what) {
+    std::fprintf(stderr, "strata-split-glimmer fatal: %s\n", what);
+    say(std::string("ERR fatal GPU error: ") + what);
+    std::_Exit(3);
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -302,6 +310,11 @@ int main(int argc, char** argv) {
 
                 const std::string req_line = line;
                 gen_thread = std::thread([&, req_line]() {
+                    int    processed       = 0;
+                    int    generated       = 0;
+                    int    drafts_accepted = 0;
+                    int    drafts_offered  = 0;
+                    double prompt_ms       = 0.0;
                     try {
                         const GenReq req = parse_gen(req_line);
                         if (req.ids.empty()) {
@@ -318,7 +331,6 @@ int main(int argc, char** argv) {
                         }
 
                         const auto t0 = std::chrono::steady_clock::now();
-                        int processed = 0;
                         int resumed = -1;
                         const int reused = engine.eval_prompt(
                             req.ids, cancel,
@@ -334,7 +346,7 @@ int main(int argc, char** argv) {
                             },
                             &processed);
                         const auto t1 = std::chrono::steady_clock::now();
-                        const double prompt_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
+                        prompt_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
 
                         if (cancel.load(std::memory_order_acquire) || processed < (int) req.ids.size()) {
                             say(format_done(0, processed, prompt_ms, 0.0, "cancel", reused));
@@ -349,11 +361,8 @@ int main(int argc, char** argv) {
                             : (uint64_t) std::chrono::high_resolution_clock::now().time_since_epoch().count());
 
                         const auto td0 = std::chrono::steady_clock::now();
-                        int generated       = 0;
-                        int drafts_accepted = 0;
-                        int drafts_offered  = 0;
-                        int spec_steps      = 0;
-                        std::string finish  = "length";
+                        int spec_steps     = 0;
+                        std::string finish = "length";
 
                         std::vector<int> seen = req.ids;   // prompt and every token sampled so far (penalties)
                         int next_tok = engine.sample(req.sp, seen, rng);
@@ -450,6 +459,11 @@ int main(int argc, char** argv) {
                         }
                         say(format_done(generated, processed, prompt_ms, decode_ms, finish, reused,
                                         drafts_accepted, drafts_offered));
+                    } catch (const fnx::gl::GpuError& e) {
+                        exit_gpu_fatal(e.what());
+                    } catch (const fnx::gl::NonFiniteError& e) {
+                        std::fprintf(stderr, "[glimmer] %s\n", e.what());
+                        say(format_done(generated, processed, prompt_ms, 0.0, "nonfinite", 0, drafts_accepted, drafts_offered));
                     } catch (const std::exception& e) {
                         say(std::string("ERR ") + e.what());
                     }

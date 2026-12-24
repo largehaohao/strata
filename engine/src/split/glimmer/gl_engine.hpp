@@ -10,6 +10,7 @@
 #include <memory>
 #include <mutex>
 #include <random>
+#include <stdexcept>
 #include <string>
 #include <thread>
 #include <vector>
@@ -48,6 +49,11 @@ inline Logits logits_for(const SampleParams& sp) {
     if (sp.temperature <= 0.0f) return Logits::Best;
     return sp.top_k > 0 && sp.top_k <= SAMPLE_TOPK ? Logits::Candidates : Logits::All;
 }
+
+// A call into the GPU runtime failed or one card stopped answering. The engine cannot be used any more.
+struct GpuError : std::runtime_error { using std::runtime_error::runtime_error; };
+// The target's logits are NaN. The engine has dropped its cached tokens, and the next prompt starts from token 0.
+struct NonFiniteError : std::runtime_error { using std::runtime_error::runtime_error; };
 
 struct VramCardInfo {
     int    dev           = 0;
@@ -211,6 +217,7 @@ private:
     void worker_loop(int c);
     void dispatch_job(JobKind kind);
     void recover();
+    void require_finite(int rows);
     void allreduce(int c, float* d_buf, int n_elems);
     void allreduce_on(int c, cudaStream_t stream, float* d_buf, int n_elems, bool half = false);
     void host_allreduce(int c, float* d_buf, int n_elems);

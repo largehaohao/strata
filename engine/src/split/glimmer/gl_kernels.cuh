@@ -1174,7 +1174,7 @@ __global__ void k_argmax_local(const float* __restrict__ logits,
     const int warp = tid >> 5;
     const float* lr = logits + (size_t) row * vocab_card;
 
-    float best_v = -1e30f;
+    float best_v = NO_LOGIT;
     int32_t best_i = 0;
     const int n4 = vocab_card / 4;
     for (int i = tid; i < n4; i += 256) {

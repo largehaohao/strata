@@ -25,8 +25,8 @@ namespace {
 
 inline void gl_ck(cudaError_t err, const char* what) {
     if (err != cudaSuccess) {
-        throw std::runtime_error(std::string("strata-split-glimmer: ") + what + ": " +
-                                 cudaGetErrorString(err));
+        throw GpuError(std::string("strata-split-glimmer: ") + what + ": " +
+                       cudaGetErrorString(err));
     }
 }
 
@@ -348,10 +348,6 @@ GlEngine::GlEngine(GlModel& model, int max_ctx, KvMode kv_mode)
         gl_ck(cudaHostAlloc(&host_out_[c], sizeof(HostOut), cudaHostAllocDefault), "cudaHostAlloc(host_out)");
         *host_out_[c] = {};
 #if defined(FNX_HIP)
-        const kernels::ErrWord err_word{0, &host_out_[c]->err};
-        gl_ck(cudaMemcpy(s.d_err, &err_word, sizeof(err_word), cudaMemcpyHostToDevice), "cudaMemcpy(err)");
-#endif
-#if defined(FNX_HIP)
         if (peer_on_) {
             const size_t fl = (size_t) 2 * kernels::P2P_BLKS * sizeof(uint64_t);
             gl_ck(hipExtMallocWithFlags((void**) &s.p2p_buf, 2 * P2P_SLOT_BYTES, hipDeviceMallocFinegrained), "peer buffer");
@@ -383,7 +379,11 @@ GlEngine::GlEngine(GlModel& model, int max_ctx, KvMode kv_mode)
             s.df_gate   = reinterpret_cast<float*>(wb + o_df_gate);
         }
 
-        if (s.wmma) tile_weights(c);
+        if (s.wmma) tile_weights(c);    // overwrites ws_pool
+#if defined(FNX_HIP)
+        const kernels::ErrWord err_word{0, &host_out_[c]->err};
+        gl_ck(cudaMemcpy(s.d_err, &err_word, sizeof(err_word), cudaMemcpyHostToDevice), "cudaMemcpy(err)");
+#endif
 
         std::fprintf(stderr, "[glimmer] card %d: kv=%.1f MiB (%s), df_kv=%.1f MiB, ws=%.1f MiB\n",
                      c, s.kv_pool_b / 1048576.0,
@@ -418,6 +418,7 @@ void GlEngine::cleanup() noexcept {
     for (int c = 0; c < NCARD; ++c) {
         if (cs_[c]) {
             cudaSetDevice(cs_[c]->dev);
+            for (cudaStream_t st : {cs_[c]->bus, cs_[c]->prep, cs_[c]->stream}) if (st) cudaStreamSynchronize(st);   // the last job may still run
             if (cs_[c]->stream)     { cudaStreamDestroy(cs_[c]->stream); cs_[c]->stream = nullptr; }
             if (cs_[c]->bus)        { cudaStreamDestroy(cs_[c]->bus);    cs_[c]->bus = nullptr; }
             if (cs_[c]->prep)       { cudaStreamDestroy(cs_[c]->prep);   cs_[c]->prep = nullptr; }
@@ -452,6 +453,7 @@ void GlEngine::reset() {
     pos_ = 0;
     df_pos_ = 0;
     history_.clear();
+    job_branched_ = job_move_ = false;      // a job that failed has left them set
 }
 
 void GlEngine::worker_loop(int c) {
@@ -509,6 +511,23 @@ void GlEngine::dispatch_job(JobKind kind) {
         recover();
         std::rethrow_exception(e);
     }
+    if (kind == JobKind::TargetForward && job_logits_) require_finite(job_all_logits_ ? job_B_ : 1);
+}
+
+// Every logit of a row is NaN once its hidden state holds one. The KV caches hold it too then. Forgetting the tokens is not enough:
+// attention reads whole tiles of keys, and a NaN in a masked row still reaches the sum. So the caches are cleared.
+void GlEngine::require_finite(int rows) {
+    bool finite = true;
+    for (const HostOut* h : host_out_)
+        for (int r = 0; r < rows; ++r) finite = finite && h->argmax[r].score > NO_LOGIT;
+    if (finite) return;
+    for (auto& s : cs_) {
+        gl_ck(cudaSetDevice(s->dev), "cudaSetDevice");
+        gl_ck(cudaMemsetAsync(s->kv_pool, 0, s->kv_pool_b, s->stream), "clear KV");
+        if (s->df_kv_pool) gl_ck(cudaMemsetAsync(s->df_kv_pool, 0, s->df_kv_pool_b, s->stream), "clear drafter KV");
+    }
+    reset();
+    throw NonFiniteError("strata-split-glimmer: the logits are not finite");
 }
 
 // After a failed job: let both cards run dry, realign the AllReduce counters and forget the cached tokens (a layer may hold
@@ -531,7 +550,7 @@ void GlEngine::recover() {
 // Every job whose results the CPU reads ends here.
 void GlEngine::finish_job(int c) {
     gl_ck(cudaStreamSynchronize(cs_[c]->stream), "sync");
-    if (*static_cast<volatile uint32_t*>(&host_out_[c]->err)) throw std::runtime_error("strata-split-glimmer: card " + std::to_string(c) + " waited 10 s for the other card");
+    if (*static_cast<volatile uint32_t*>(&host_out_[c]->err)) throw GpuError("strata-split-glimmer: card " + std::to_string(c) + " waited 10 s for the other card");
 }
 
 void GlEngine::allreduce(int c, float* d_buf, int n_elems) { allreduce_on(c, cs_[c]->stream, d_buf, n_elems); }
@@ -579,7 +598,7 @@ void with_codec(uint32_t t, F&& f) {
 }
 #endif
 
-// Rearrange this card's matrices for the matrix kernels, through a scratch buffer on the card.
+// Rearrange this card's matrices for the matrix kernels, through the work buffers, which hold nothing yet.
 void GlEngine::tile_weights(int c) {
 #if defined(FNX_HIP)
     auto& s = *cs_[c];
@@ -593,8 +612,9 @@ void GlEngine::tile_weights(int c) {
     for (const DfLayerW& l : cw.df_layers) { group({&l.wq, &l.wk, &l.wv}); group({&l.wffn_gate, &l.wffn_up}); }
     size_t biggest = 0;
     for (const GlMatrix* m : model_.matrices(c)) biggest = std::max(biggest, m->bytes);
-    void* tmp = nullptr;
-    gl_ck(cudaMalloc(&tmp, biggest), "cudaMalloc(tile scratch)");
+    void* own = nullptr;
+    if (biggest > s.ws_pool_b) gl_ck(cudaMalloc(&own, biggest), "cudaMalloc(tile scratch)");
+    void* tmp = own ? own : s.ws_pool;
     for (GlMatrix* m : model_.matrices(c)) {
         const bool quant = has_codec(m->ggml_type), bf16 = m->ggml_type == fnx::T_BF16, f16 = m->ggml_type == fnx::T_F16;
         if (m->tiled || std::find(mixed.begin(), mixed.end(), m) != mixed.end() || !(quant || bf16 || f16) || m->n_out % 16 != 0 || m->n_in % 256 != 0) continue;
@@ -611,7 +631,7 @@ void GlEngine::tile_weights(int c) {
         m->tiled = true;
     }
     gl_ck(cudaStreamSynchronize(s.stream), "tile sync");
-    gl_ck(cudaFree(tmp), "cudaFree(tile scratch)");
+    if (own) gl_ck(cudaFree(own), "cudaFree(tile scratch)");
 #else
     (void) c;
 #endif

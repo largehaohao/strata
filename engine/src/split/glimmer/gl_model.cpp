@@ -207,6 +207,7 @@ void GlModel::parse_dflash_arch(const fnx::Gguf& g) {
         df_arch_.rope_base = (float) g.num("dflash.rope.freq_base");
     if (g.has("dflash.logit_scale"))
         df_arch_.logit_scale = (float) g.num("dflash.logit_scale");
+    if (df_arch_.logit_scale == 0.0f) df_arch_.logit_scale = 1.0f;   // 0 means not set, as in llama.cpp
     if (g.has("dflash.final_logit_softcapping"))
         df_arch_.logit_softcap = (float) g.num("dflash.final_logit_softcapping");
     if (g.has("tokenizer.ggml.mask_token_id"))

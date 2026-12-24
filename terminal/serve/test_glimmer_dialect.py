@@ -2,8 +2,11 @@
 from __future__ import annotations
 
 import sys
+import tempfile
+import threading
 import unittest
 from pathlib import Path
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
@@ -23,6 +26,16 @@ TOOLS = [{"name": "write_file", "parameters": {"type": "object", "properties": {
 def call(name, **params):
     body = "".join(f'<atem:parameter name="{k}">{v}</atem:parameter>\n' for k, v in params.items())
     return f'<|start|>assistant to={name}<|message|><atem:function_calls>\n<atem:invoke name="{name}">\n{body}</atem:invoke>\n</atem:function_calls>'
+
+
+# An engine that answers a request with the top_k it was sent.
+FAKE = '''import sys
+print("READY 4096 stop", flush=True)
+for line in sys.stdin:
+    if line.startswith("GEN "):
+        print("T", next(f[6:] for f in line.split() if f.startswith("top_k=")), flush=True)
+        print("DONE 1 3 1 1 stop 0 0 0", flush=True)
+'''
 
 
 def parse(raw, step=3, tools=TOOLS, reason="stop", stream_tools=False):
@@ -100,6 +113,20 @@ class GlimmerTests(unittest.TestCase):
         self.assertEqual(G.template_kwargs({"enable_thinking": False}), {"reasoning_effort": "low", "bos_token": G.BOS_STR})
         self.assertEqual(http_api.model_card_sampling("muse-glimmer", thinking=True), G.SAMPLING_DEFAULT)
         self.assertIn("top_k=200", server.StrataEngine.sampling_keys({"top_k": 200}, glimmer=True))
+
+    def test_a_request_reaches_the_engine_with_its_own_top_k(self):
+        real = server.subprocess.Popen
+        with tempfile.TemporaryDirectory() as tmp:
+            script = Path(tmp) / "engine.py"
+            script.write_text(FAKE, encoding="utf-8")
+            for exe, wide in (("strata-split-glimmer-2", [0, 40, 128]), ("strata-split-nemochonk-2", [0, 40, 128]), ("strata", [64, 40, 64])):
+                with mock.patch.object(server.subprocess, "Popen", lambda cmd, **kw: real([sys.executable, str(script)], **kw)):
+                    eng = server.StrataEngine(exe, [])
+                try:
+                    got = [t for k in (0, 40, 128) for t in eng.generate([1, 2, 3], 1, {"top_k": k}, threading.Event())]
+                finally:
+                    eng.close()
+                self.assertEqual(got, wide, exe)
 
     def test_forced_call_opens_the_reply(self):
         opening = G.force_text("<tool_call>\n<function=ls>\n")
