@@ -203,6 +203,10 @@ int main(int argc, char** argv) {
         std::vector<int> wide{0};
         for (int r = 1; r < MAX_VERIFY_B; ++r) wide.push_back(r < 8 ? r - 1 : (r * 5 + 3) % r);
         for (int cut : {17, 23, 30}) if (cut + 1 < n) tree(cut, wide, {5, 7, 11, 14, 15}, 15);
+        // The matrix unit's second tile: rows 16 .. 31 with parents among themselves, and a commit that closes gaps up to the last row
+        std::vector<int> deep{0};
+        for (int r = 1; r < MAX_VERIFY_B; ++r) deep.push_back(r % 4 ? r - 1 : r - 2);
+        for (int cut : {17, 23, 30}) if (cut + 1 < n) tree(cut, deep, {15, 16, 19, 20, 27, 31}, 31);
     }
     if (n > MAX_VERIFY_B) {
         // What the sampler draws from the cards' candidates is what it draws from all logits.

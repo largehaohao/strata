@@ -330,7 +330,8 @@ GL_HD uint16_t f32_to_fp16(float x) {
         return static_cast<uint16_t>(sign | ((mant + (1u << (shift - 1))) >> shift));
     }
     if (exp >= 31) return static_cast<uint16_t>(sign | 0x7BFFu);
-    return static_cast<uint16_t>(sign | (static_cast<uint32_t>(exp) << 10) | ((mant + 0x1000u) >> 13));
+    const uint32_t h = (static_cast<uint32_t>(exp) << 10) + ((mant + 0x1000u) >> 13);   // the rounding may carry into the exponent
+    return static_cast<uint16_t>(sign | (h < 0x7C00u ? h : 0x7BFFu));
 }
 
 // Target architecture metadata loaded from GGUF

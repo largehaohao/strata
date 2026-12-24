@@ -152,6 +152,11 @@ void test_fp16_bf16() {
         const uint16_t h = f32_to_fp16(v);
         CHECK_NEAR(fp16_to_f32(h), v, 1e-3f);
     }
+    // Just below a power of two, the rounding carries into the exponent
+    CHECK(f32_to_fp16(1.9999f) == 0x4000u);
+    CHECK(f32_to_fp16(-7.9999f) == 0xC800u);
+    CHECK(f32_to_fp16(3.9999f) == 0x4400u);
+    CHECK(f32_to_fp16(65530.0f) == 0x7BFFu);     // the largest finite value, as for everything above it
     // BF16: 0x3F80 = 1.0f, 0xC000 = -2.0f
     CHECK_NEAR(bf16_to_f32(0x3F80u), 1.0f, 1e-6f);
     CHECK_NEAR(bf16_to_f32(0xC000u), -2.0f, 1e-6f);

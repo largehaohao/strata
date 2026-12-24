@@ -1088,7 +1088,7 @@ k_topk16_local(const float* __restrict__ logits,
                 }
             }
             s_win_tid = wt;
-            s_res[k]  = DraftCand{w.score, (w.id >= 0) ? (vocab_offset + w.id) : 0};
+            s_res[k]  = DraftCand{w.score, (w.id >= 0) ? (vocab_offset + w.id) : -1};
         }
         __syncthreads();
         if (tid == s_win_tid && ptr < 16) ++ptr;

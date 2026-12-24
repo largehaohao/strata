@@ -1208,8 +1208,8 @@ void GlEngine::run_target_forward(int c) {
             store_kv(parts[i], NL - 1);
         }
         if (job_logits_) {
-            const __half* last = s.x_f16 + (size_t) (parts[n_parts - 1].rows - 1) * N;
-            gl_ck(cudaMemcpyAsync(s.x_f16, last, (size_t) N * sizeof(__half), cudaMemcpyDeviceToDevice, s.stream), "last row");
+            const int last = parts[n_parts - 1].rows - 1;
+            if (last > 0) gl_ck(cudaMemcpyAsync(s.x_f16, s.x_f16 + (size_t) last * N, (size_t) N * sizeof(__half), cudaMemcpyDeviceToDevice, s.stream), "last row");
             parts[0] = {0, T - 1, 1};
             n_parts  = 1;
             attention_stage(parts[0], NL - 1, true);
