@@ -126,7 +126,7 @@ public:
     void register_draft_tokens(const int* toks, int n);
     void set_mtp_stop_margin(float margin);
 
-    std::vector<VramCardInfo> vram_info() const;
+    std::vector<VramCardInfo> vram_info(bool live_query = true) const;
 
     struct CardState;
 #ifdef FNX_NC_FAULT_INJECT
@@ -150,6 +150,9 @@ private:
     DraftDraw* mtp_draw_ = nullptr;   // during mtp_draft()
 
     std::unique_ptr<CardState> cs_[NCARD];
+    mutable std::atomic<size_t> cached_vram_free_[NCARD]{};
+    mutable std::atomic<size_t> cached_vram_total_[NCARD]{};
+    void refresh_vram_cache() const;
 
     // Host-pinned & P2P AllReduce staging (chunked by AR_CHUNK = 512 tokens; FP16 doubles chunk size in same bytes)
     static constexpr int AR_CHUNK     = 512 * (N + MOE_LATENT);
@@ -188,6 +191,9 @@ private:
             }
             while (phase.load(std::memory_order_acquire) == p) {
                 if (aborted.load(std::memory_order_acquire)) return false;
+#if defined(__x86_64__) || defined(_M_X64)
+                __builtin_ia32_pause();
+#endif
             }
             return !aborted.load(std::memory_order_acquire);
         }
@@ -283,8 +289,9 @@ private:
     void run_mtp_kv_only_batch_body(int c);
     void run_mtp_kv_only_batch_card(int c, int B_sync, int mtp_p0, bool sync_stream = true);
     void run_mtp_forward_batch_card(int c, const int32_t* d_toks, const float* d_h_in,
-                                    int B, int mtp_p0, float* d_h_out, bool clear_ar_err = true);
-    void run_mtp_prefill_chunk_card(int c, const int32_t* tokens, int B, int pos0);
+                                    int B, int mtp_p0, float* d_h_out, bool clear_ar_err = true,
+                                    int* shared_ar_call = nullptr);
+    void run_mtp_prefill_chunk_card(int c, const int32_t* tokens, int B, int pos0, int* shared_ar_call = nullptr);
     void run_mtp_draft_card(int c);
     void run_mtp_sync_verify_card(int c, bool sync_stream = true);
     void run_mtp_sync_one_card(int c);
@@ -298,7 +305,7 @@ private:
     void shrink_lent(int c, size_t max_bytes);
     // Prefix cache saves run on another thread; wait_prefix_save() before anything that uses the cache or unmaps KV.
     static constexpr int SAVE_PAGES = 64;       // pages copied at once
-    struct KvSeg { const uint8_t* base; size_t page_bytes; };
+    struct KvSeg { const uint8_t* base; size_t page_bytes; size_t row_bytes; bool mtp_shift; };
     void wait_prefix_save() const;
     void start_prefix_save(const int* tokens, int p_start_tok, int p_end_tok, int ckpt_tok, bool from_pass);
     std::vector<KvSeg> kv_page_segments(int c) const;   // one card's part of a cached page, in the page's byte order

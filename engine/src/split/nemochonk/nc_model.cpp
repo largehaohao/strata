@@ -592,12 +592,45 @@ void NcModel::load_card(int c, fnx::Stager& g, int max_ctx, fnx::Stager* mtp_g) 
     // Compute exact VRAM budget AFTER all static weights are allocated (Split-Q8 KV + Indexer K + Unified Arena)
     size_t free_b = 0, total_b = 0;
     ck(cudaMemGetInfo(&free_b, &total_b), "cudaMemGetInfo");
-    const size_t kv_est_bytes = (size_t) arch_.n_attn_layers * (size_t) max_ctx *
-                                ((size_t) (2 * HD + IDX_DIM) + (size_t) (2 * (HD / 32) + (IDX_DIM / 32)) * sizeof(uint16_t));
-    const size_t gdp_est_bytes = (size_t) arch_.n_gdp_layers *
+    const size_t kv_per_layer_raw[6] = {
+        (size_t) max_ctx * HD,
+        (size_t) max_ctx * (HD / 32) * sizeof(uint16_t),
+        (size_t) max_ctx * HD,
+        (size_t) max_ctx * (HD / 32) * sizeof(uint16_t),
+        (size_t) max_ctx * IDX_DIM,
+        (size_t) max_ctx * (IDX_DIM / 32) * sizeof(uint16_t),
+    };
+#if defined(__HIP_PLATFORM_AMD__) || defined(FNX_HIP)
+    const bool est_elastic_kv = (env_long("FNX_ELASTIC_KV", 1) != 0);
+#else
+    const bool est_elastic_kv = false;
+#endif
+    size_t kv_layer_est = 0;
+    for (size_t b : kv_per_layer_raw) {
+        if (est_elastic_kv) {
+            constexpr size_t G = (size_t) 2 << 20;
+            kv_layer_est += (b + G - 1) / G * G;
+        } else {
+            kv_layer_est += b;
+        }
+    }
+    const size_t kv_est_bytes = (size_t) arch_.n_attn_layers * kv_layer_est;
+    // Live + verify/checkpoint backup GDP state + per-step verify replay saves (qkv, alpha, beta)
+    const size_t gdp_state_one = (size_t) arch_.n_gdp_layers *
                                  ((size_t) 3 * GDP_C_CARD + (size_t) GDP_H_CARD * GDP_D * GDP_V) * sizeof(float);
-    size_t scratch_est_bytes = (size_t) 324 << 20;  // 308 MiB (136 MiB arena, in-place GDP, IDX_SUB_B=64) + 16 MiB idx page envelopes
-    if (env_long("FNX_PREFILL_PAIR", nc_fast_paths() ? 1 : 0) != 0) scratch_est_bytes += (size_t) 340 << 20;  // the second pass of a paired prefill
+    const size_t gdp_save_bytes = (size_t) arch_.n_gdp_layers * (size_t) MAX_VERIFY_B *
+                                  ((size_t) GDP_C_CARD + (size_t) GDP_H_CARD * (1 + GDP_R)) * sizeof(float);
+    const size_t gdp_est_bytes = 2 * gdp_state_one + gdp_save_bytes;
+    const size_t idx_pages = ((size_t) max_ctx + IDX_ENV_PAGE - 1) / IDX_ENV_PAGE;
+    const size_t layout_a_est = ((size_t) 87 << 20) + (size_t) MAX_VERIFY_B * idx_pages * sizeof(float)
+                                + (size_t) IDX_SUB_B * (size_t) max_ctx * sizeof(float);
+    const size_t arena_branch_est = std::max<size_t>((size_t) 136 << 20,
+                                                     (layout_a_est + (((size_t) 1 << 20) - 1)) & ~(((size_t) 1 << 20) - 1));
+    // Per-lane fixed allocations: streams(72) + cur(24) + shortcut(24) + upd(30) + act_xq/xd(7) + x_f16(24) + p2p(15) + misc/blas(18)
+    const size_t lane_est_bytes = arena_branch_est + ((size_t) 214 << 20);
+    const size_t idx_env_est = (size_t) arch_.n_attn_layers * 2 * idx_pages * IDX_DIM * sizeof(uint16_t);
+    size_t scratch_est_bytes = lane_est_bytes + idx_env_est + ((size_t) 10 << 20);
+    if (env_long("FNX_PREFILL_PAIR", nc_fast_paths() ? 1 : 0) != 0) scratch_est_bytes += lane_est_bytes;
     const size_t reserve_mib  = (size_t) std::max<long>(128, env_long("FNX_EXPERT_RESERVE_MIB", 256));
     const size_t base_reserve_b = kv_est_bytes + gdp_est_bytes + scratch_est_bytes + (reserve_mib << 20);
     size_t mtp_reserve_b = 0;
@@ -606,7 +639,14 @@ void NcModel::load_card(int c, fnx::Stager& g, int max_ctx, fnx::Stager* mtp_g) 
         const size_t mtp_kv_est = (size_t) max_ctx *
                                   ((size_t) (2 * HD + IDX_DIM) + (size_t) (2 * (HD / 32) + (IDX_DIM / 32)) * sizeof(uint16_t));
         const size_t mtp_static_est  = (size_t) 64 << 20;
-        const size_t mtp_scratch_est = (size_t) 4 << 20;
+        size_t mtp_scratch_est = (size_t) 4 << 20;
+        if (NCARD == 2 && c == 1 && env_long("FNX_MTP_SPLIT_HEAD", 0) != 0) {
+            const long dv = std::max<long>(0, std::min<long>(VOCAB, env_long("FNX_MTP_DRAFT_VOCAB", 32768)));
+            if (dv <= VOCAB_CARD) {
+                const size_t moved_rows = (size_t) (dv / 64 * 32);
+                mtp_scratch_est += moved_rows * ((size_t) N + (size_t) (N / 32) * sizeof(uint16_t));
+            }
+        }
         const size_t base_with_mtp = base_reserve_b + mtp_kv_est + mtp_static_est + mtp_scratch_est;
         const size_t avail_for_mtp = (free_b > base_with_mtp) ? (free_b - base_with_mtp) : 0;
         const int max_mtp_slots = (int) std::min<size_t>((size_t) NEXP, avail_for_mtp / EXP_SLOT_BYTES);

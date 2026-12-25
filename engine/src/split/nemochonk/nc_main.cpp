@@ -378,6 +378,7 @@ int main(int argc, char** argv) {
         std::vector<int> session_drafter_hist;
 
         std::atomic<bool> cancel{false};
+        std::atomic<bool> gen_active{false};
         std::thread gen_thread;
         auto join_gen = [&]() {
             if (gen_thread.joinable()) gen_thread.join();
@@ -426,8 +427,8 @@ int main(int argc, char** argv) {
                     pending_pred = std::move(pred);   // all of it or, after a bad token, nothing
                 });
             } else if (line == "VRAM" || line.rfind("VRAM ", 0) == 0) {
-                // Non-blocking telemetry: NcExpertCache hit/miss/swap counters are atomic and safe to read during GEN
-                auto info = engine.vram_info();
+                // Non-blocking telemetry: avoid live cudaMemGetInfo during active GEN/graph capture
+                auto info = engine.vram_info(!gen_active.load(std::memory_order_acquire));
                 uint64_t total_slots = 0, total_hits = 0, total_miss = 0, total_swaps = 0;
                 uint64_t min_free_mib = UINT64_MAX;
                 std::ostringstream cards;
@@ -460,9 +461,14 @@ int main(int argc, char** argv) {
                 cancel.store(true, std::memory_order_release);
                 join_gen();
                 cancel.store(false, std::memory_order_release);
+                gen_active.store(true, std::memory_order_release);
 
                 const std::string req_line = line;
                 gen_thread = std::thread([&, req_line]() {
+                    struct GenActiveGuard {
+                        std::atomic<bool>& flag;
+                        ~GenActiveGuard() { flag.store(false, std::memory_order_release); }
+                    } active_guard{gen_active};
                     try {
                         std::vector<int> pred = std::move(pending_pred);   // of this request only, also when it fails or stops early
                         pending_pred.clear();
@@ -550,8 +556,8 @@ int main(int argc, char** argv) {
                         auto* v3 = (allow_spec && session_v3) ? &(*session_v3) : nullptr;
                         auto* bigram = (look && session_bigram) ? &(*session_bigram) : nullptr;
                         auto* sfx = (look && args.spec_policy) ? &session_sfx : nullptr;
-                        auto commit_drafter_tok = [&](int tok) {
-                            if (engine.has_mtp() && args.mtp_draft_vocab > 0) engine.register_draft_tokens(&tok, 1);
+                        auto commit_drafter_tok = [&](int tok, bool register_mtp = true) {
+                            if (register_mtp && engine.has_mtp() && args.mtp_draft_vocab > 0) engine.register_draft_tokens(&tok, 1);
                             if (pred_cursor.active()) pred_cursor.note_token(tok);
                             if (look) {
                                 if (v3) v3->append_committed(&tok, 1, fnx::nc::VOCAB);
@@ -735,6 +741,8 @@ int main(int argc, char** argv) {
                                 int n_matched_kv = 0;
                                 int next_x       = -1;
                                 bool done_now    = false;
+                                int round_toks[fnx::nc::MAX_VERIFY_B];
+                                int n_round_toks = 0;
                                 for (int i = 0; i < K; ++i) {
                                     const int row_hist_len = base_hist_len + 1 + i;
                                     bool ok = false;
@@ -748,7 +756,8 @@ int main(int argc, char** argv) {
                                     }
                                     say("T " + std::to_string(target));
                                     generated++;
-                                    commit_drafter_tok(target);
+                                    round_toks[n_round_toks++] = target;
+                                    commit_drafter_tok(target, false);
                                     if (ok) {
                                         accepted++;
                                         // Never keep EOS or the final max_new token in KV/GDP/MTP state
@@ -785,7 +794,8 @@ int main(int argc, char** argv) {
                                         : engine.verify_sample_step(K, -1, req.sp, row_hist_len, rng, dummy_ok);
                                     say("T " + std::to_string(bonus));
                                     generated++;
-                                    commit_drafter_tok(bonus);
+                                    round_toks[n_round_toks++] = bonus;
+                                    commit_drafter_tok(bonus, false);
                                     if (is_eos(bonus)) {
                                         finish = "stop";
                                         done_now = true;
@@ -795,6 +805,10 @@ int main(int argc, char** argv) {
                                     } else {
                                         next_x = bonus;
                                     }
+                                }
+
+                                if (n_round_toks > 0 && engine.has_mtp() && args.mtp_draft_vocab > 0) {
+                                    engine.register_draft_tokens(round_toks, n_round_toks);
                                 }
 
                                 drafts_offered  += K;

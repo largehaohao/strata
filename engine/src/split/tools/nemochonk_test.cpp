@@ -907,6 +907,271 @@ void test_experts_by_prior() {
     }
 }
 
+void test_prefix_cache_subtree_and_mtp_shift() {
+    auto chk = [](bool c, const char* msg) {
+        if (!c) {
+            std::fprintf(stderr, "  [FAIL] %s\n", msg);
+            std::exit(1);
+        }
+    };
+
+    // 1. Cascading subtree eviction: evicting an ancestor evicts all unreachable descendants & checkpoints.
+    {
+        NcPrefixCache c(4 * 1024 + 2 * 512);  // fits 4 pages + 2 checkpoints = 5120 B
+        std::vector<int32_t> toks(256);
+        std::iota(toks.begin(), toks.end(), 1000);
+        auto h = NcPrefixCache::compute_page_hashes(toks.data(), 256);
+        // Insert root-to-leaf deliberately so p0 is oldest in LRU (triggers ancestor eviction first)
+        for (int p = 0; p < 4; ++p) {
+            const uint64_t parent = (p == 0) ? NcPrefixCache::ROOT_HASH : h[(size_t) (p - 1)];
+            c.put_page(h[(size_t) p], parent, toks.data() + (size_t) p * NcPrefixCache::PAGE_TOKS,
+                       std::vector<uint8_t>(1024, (uint8_t) p));
+        }
+        c.put_checkpoint(h[2], 192, std::vector<uint8_t>(512, 0x11));
+        c.put_checkpoint(h[3], 256, std::vector<uint8_t>(512, 0x22));
+        chk(c.num_pages() == 4 && c.num_checkpoints() == 2 && c.used_bytes() == 5120,
+            "initial tree state mismatch");
+        // Insert a 1024 B unrelated root page -> forces eviction of LRU page h[0], cascading h[1..3] and both ckpts.
+        std::vector<int32_t> other(64, 9999);
+        auto ho = NcPrefixCache::compute_page_hashes(other.data(), 64);
+        c.put_page(ho[0], NcPrefixCache::ROOT_HASH, other.data(), std::vector<uint8_t>(1024, 0xEE));
+        chk(!c.has_page(h[0]) && !c.has_page(h[1]) && !c.has_page(h[2]) && !c.has_page(h[3]),
+            "ancestor eviction failed to cascade to descendants");
+        chk(!c.has_checkpoint(h[2]) && !c.has_checkpoint(h[3]),
+            "ancestor eviction failed to cascade to descendant checkpoints");
+        chk(c.num_pages() == 1 && c.num_checkpoints() == 0 && c.used_bytes() == 1024,
+            "post-cascade byte accounting mismatch");
+    }
+
+    // 2. Token verification rejects a colliding hash with different token payloads.
+    {
+        NcPrefixCache c(16384);
+        std::vector<int32_t> a(128, 7), b(128, 8);
+        auto ha = NcPrefixCache::compute_page_hashes(a.data(), 128);
+        c.put_page(ha[0], NcPrefixCache::ROOT_HASH, a.data(), std::vector<uint8_t>(512, 1));
+        chk(c.has_page(ha[0], a.data()), "exact token match should pass has_page");
+        chk(!c.has_page(ha[0], b.data()), "mismatched tokens at same hash must fail has_page");
+    }
+
+    // 3. Shifted MTP KV page layout (page 0 holds [0..62] at slots [1..63]; page p>=1 holds [64*p-1 .. 64*p+62]):
+    //    Verify save/restore across multi-page slices and cross-branch turn switching leaves zero contamination.
+    {
+        constexpr int P = NcPrefixCache::PAGE_TOKS;
+        constexpr int SAVE_PAGES = 64;
+        constexpr int ROW_B = 4;  // 1 int32 tag per row
+        constexpr int PAGE_B = P * ROW_B;
+
+        auto pack_slices = [&](const std::vector<int32_t>& gpu_mtp, int n_pages) {
+            std::vector<std::vector<uint8_t>> pages((size_t) n_pages);
+            for (int p0 = 0; p0 < n_pages; p0 += SAVE_PAGES) {
+                const int ns = std::min(SAVE_PAGES, n_pages - p0);
+                std::vector<uint8_t> staging((size_t) ns * PAGE_B, 0xCC);
+                if (p0 == 0) {
+                    std::memset(staging.data(), 0, ROW_B);
+                    std::memcpy(staging.data() + ROW_B, gpu_mtp.data(), (size_t) (ns * P - 1) * ROW_B);
+                } else {
+                    std::memcpy(staging.data(), gpu_mtp.data() + (size_t) (p0 * P - 1), (size_t) ns * PAGE_B);
+                }
+                for (int rel = 0; rel < ns; ++rel) {
+                    pages[(size_t) (p0 + rel)].assign(staging.begin() + (ptrdiff_t) (rel * PAGE_B),
+                                                      staging.begin() + (ptrdiff_t) ((rel + 1) * PAGE_B));
+                }
+            }
+            return pages;
+        };
+        auto unpack_slices = [&](const std::vector<std::vector<uint8_t>>& pages, int n_pages) {
+            std::vector<int32_t> gpu_mtp((size_t) (n_pages * P), -1);
+            for (int p0 = 0; p0 < n_pages; p0 += SAVE_PAGES) {
+                const int ns = std::min(SAVE_PAGES, n_pages - p0);
+                std::vector<uint8_t> staging((size_t) ns * PAGE_B);
+                for (int rel = 0; rel < ns; ++rel) {
+                    std::memcpy(staging.data() + (size_t) rel * PAGE_B, pages[(size_t) (p0 + rel)].data(), PAGE_B);
+                }
+                if (p0 == 0) {
+                    std::memcpy(gpu_mtp.data(), staging.data() + ROW_B, (size_t) (ns * P - 1) * ROW_B);
+                } else {
+                    std::memcpy(gpu_mtp.data() + (size_t) (p0 * P - 1), staging.data(), (size_t) ns * PAGE_B);
+                }
+            }
+            return gpu_mtp;
+        };
+
+        // Branch A: [P0, A1] (128 tokens -> MTP rows 0..126; row 63 depends on A1[0])
+        std::vector<int32_t> mtp_a(128, -999);
+        for (int r = 0; r < 63; ++r) mtp_a[(size_t) r] = 1000 + r;        // depends on P0 only
+        for (int r = 63; r < 127; ++r) mtp_a[(size_t) r] = 20000 + r;     // depends on A1
+        auto pages_a = pack_slices(mtp_a, 2);
+
+        // Branch B: [P0, B1] (128 tokens -> reuses pages_a[0] for P0, packs new pages_b[1] for B1)
+        std::vector<int32_t> mtp_b(128, -999);
+        for (int r = 0; r < 63; ++r) mtp_b[(size_t) r] = 1000 + r;
+        for (int r = 63; r < 127; ++r) mtp_b[(size_t) r] = 30000 + r;     // depends on B1
+        auto pages_b = pack_slices(mtp_b, 2);
+        // Simulate Turn C restoring shared Page 0 from Branch A + Page 1 from Branch B
+        std::vector<std::vector<uint8_t>> restored_pages = {pages_a[0], pages_b[1]};
+        auto restored = unpack_slices(restored_pages, 2);
+        for (int r = 0; r < 63; ++r) chk(restored[(size_t) r] == 1000 + r, "MTP row in P0 corrupted");
+        for (int r = 63; r < 127; ++r) chk(restored[(size_t) r] == 30000 + r, "MTP row 63..126 contaminated by Branch A");
+
+        // Multi-slice boundary test (> SAVE_PAGES = 64 -> 66 pages = 4224 tokens)
+        const int n_big = 66;
+        std::vector<int32_t> mtp_big((size_t) (n_big * P), -1);
+        for (int r = 0; r < n_big * P - 1; ++r) mtp_big[(size_t) r] = 70000 + r;
+        auto big_pages = pack_slices(mtp_big, n_big);
+        auto big_restored = unpack_slices(big_pages, n_big);
+        for (int r = 0; r < n_big * P - 1; ++r) {
+            chk(big_restored[(size_t) r] == 70000 + r, "multi-slice shifted MTP save/restore mismatch");
+        }
+    }
+    std::printf("  [PASS] Prefix cache cascading subtree eviction, token verification, and shifted MTP KV layout\n");
+}
+
+void test_cpu_mxfp4_multi_and_safety() {
+    auto chk = [](bool c, const char* msg) {
+        if (!c) {
+            std::fprintf(stderr, "  [FAIL] %s\n", msg);
+            std::exit(1);
+        }
+    };
+    std::mt19937 rng(2026);
+    std::uniform_int_distribution<int> byte_d(0, 255);
+    std::uniform_int_distribution<int> e8_d(122, 130);
+    std::uniform_int_distribution<int> q8_d(-127, 127);
+
+    // Build 2 synthetic expert slabs in host pool
+    std::vector<uint8_t> pool(2 * EXP_SLOT_BYTES, 0);
+    for (int s = 0; s < 2; ++s) {
+        uint8_t* slot = pool.data() + (size_t) s * EXP_SLOT_BYTES;
+        uint8_t* up = slot;
+        uint8_t* dn = slot + EXP_UP_BYTES;
+        for (size_t i = 0; i < EXP_UP_QS_BYTES; ++i) up[i] = (uint8_t) byte_d(rng);
+        for (size_t i = EXP_UP_QS_BYTES; i < EXP_UP_BYTES; ++i) up[i] = (uint8_t) e8_d(rng);
+        for (size_t i = 0; i < EXP_DN_QS_BYTES; ++i) dn[i] = (uint8_t) byte_d(rng);
+        for (size_t i = EXP_DN_QS_BYTES; i < EXP_DN_BYTES; ++i) dn[i] = (uint8_t) e8_d(rng);
+    }
+
+    auto mb = std::make_unique<CpuMoeMailbox>();
+    std::memset(mb.get(), 0, sizeof(CpuMoeMailbox));
+    mb->batch_b = 4;
+    for (int t = 0; t < 4; ++t) {
+        for (int i = 0; i < MOE_LATENT; ++i) mb->lat_xq[(size_t) t * MOE_LATENT + i] = (int8_t) q8_d(rng);
+        for (int b = 0; b < EXP_UP_NB; ++b) mb->lat_xd[(size_t) t * EXP_UP_NB + b] = 0.005f + 0.001f * (float) ((t + b) & 7);
+    }
+
+    // Exercise glen > 1 (3 misses on slot 0, 2 misses on slot 1) plus 2 invalid/wraparound offsets
+    mb->n_miss = 7;
+    const uint64_t offs[7] = {
+        0,
+        EXP_SLOT_BYTES,
+        0,
+        0,
+        EXP_SLOT_BYTES,
+        UINT64_MAX - 16ULL,              // would overflow off + EXP_SLOT_BYTES!
+        pool.size() - EXP_SLOT_BYTES + 1 // 1 byte past valid end
+    };
+    const int pairs[7] = {0 * TOPK + 1, 1 * TOPK + 0, 2 * TOPK + 3, 3 * TOPK + 2, 3 * TOPK + 5, 0 * TOPK + 4, 1 * TOPK + 7};
+    const float ws[7]  = {0.35f, 0.25f, 0.50f, 0.15f, 0.60f, 0.90f, 0.80f};
+    for (int mi = 0; mi < 7; ++mi) {
+        mb->miss_off[mi] = offs[mi];
+        mb->miss_pair[mi] = pairs[mi];
+        mb->miss_w[mi] = ws[mi];
+        // Pre-fill out_y with sentinel garbage to prove invalid offsets get zeroed rather than retaining stale data
+        for (int r = 0; r < MOE_LATENT; ++r) mb->out_y[(size_t) mi * MOE_LATENT + r] = 12345.0f;
+    }
+
+    CpuMoeWorker worker;
+    worker.start(mb.get(), pool.data(), pool.size(), 4);
+    worker.set_active(true);
+    __atomic_store_n(&mb->req_seq, 1ULL, __ATOMIC_RELEASE);
+    while (__atomic_load_n(&mb->done_seq, __ATOMIC_ACQUIRE) < 1ULL) std::this_thread::yield();
+    worker.set_active(false);
+    worker.stop();
+
+    // Cross-check every valid miss against scalar compute_mxfp4_expert_cpu(..., false)
+    std::vector<uint8_t> hu(FF_EXP_CARD);
+    std::vector<float> hd(EXP_DN_NB), ref(MOE_LATENT), simd_single(MOE_LATENT);
+    float max_err = 0.0f;
+    for (int mi = 0; mi < 5; ++mi) {
+        const int tok = pairs[mi] / TOPK;
+        const uint8_t* slot = pool.data() + offs[mi];
+        compute_mxfp4_expert_cpu(slot, slot + EXP_UP_BYTES,
+                                 mb->lat_xq + (size_t) tok * MOE_LATENT,
+                                 mb->lat_xd + (size_t) tok * EXP_UP_NB,
+                                 ws[mi], ref.data(), hu.data(), hd.data(), false);
+        compute_mxfp4_expert_cpu(slot, slot + EXP_UP_BYTES,
+                                 mb->lat_xq + (size_t) tok * MOE_LATENT,
+                                 mb->lat_xd + (size_t) tok * EXP_UP_NB,
+                                 ws[mi], simd_single.data(), hu.data(), hd.data(), true);
+        for (int r = 0; r < MOE_LATENT; ++r) {
+            max_err = std::max(max_err, std::fabs(mb->out_y[(size_t) mi * MOE_LATENT + r] - ref[(size_t) r]));
+            max_err = std::max(max_err, std::fabs(simd_single[(size_t) r] - ref[(size_t) r]));
+        }
+    }
+    chk(max_err < 1e-4f, "CPU MoE multi-token/SIMD parity mismatch vs scalar");
+    // Verify invalid / uint64-wraparound offsets were cleanly zeroed (not stale 12345.0f)
+    for (int mi = 5; mi < 7; ++mi) {
+        for (int r = 0; r < MOE_LATENT; ++r) {
+            chk(mb->out_y[(size_t) mi * MOE_LATENT + r] == 0.0f, "invalid offset left stale out_y");
+        }
+    }
+    std::printf("  [PASS] CPU MoE multi-token weight reuse, AVX2/SIMD parity (max_err=%.2e), and overflow-safe zeroing\n", max_err);
+}
+
+void test_draft_depth_bounds_and_prefill_clamping() {
+    // 1. NcDraftDepth guards against n_drafts <= 0 and out-of-range B > MAX_T
+    NcDraftDepth dd;
+    dd.record_draft(5.0, 0);
+    dd.record_draft(5.0, -3);
+    std::vector<float> huge_q(32, 0.8f);
+    dd.record_round(10.0, 12.0, 5, huge_q, 4, 4, 2);
+    double reach = 1.0;
+    assert(std::isfinite(dd.reach_of({0.8f})));
+    (void) dd.stop_after(0.8f, reach);
+    assert(std::isfinite(reach));
+
+    // 2. Exhaustively verify paired prefill B2 clamping across chunk sizes and start positions
+    constexpr int P = NcPrefixCache::PAGE_TOKS;
+    constexpr int PAIR_MIN = 256;
+    for (int chunk : {512, 1024, 2048}) {
+        for (int reused : {0, 64, 1000, 1020, 1024, 2040, 2046, 2048, 4094}) {
+            for (int add : {1, 2, 3, 65, 257, 1025, 1050, 2050, 2350, 4150}) {
+                const int total = reused + add;
+                const int align_stop = (total > P) ? (((total - 1) / P) * P) : 0;
+                int pos = reused;
+                int i = reused;
+                int steps = 0;
+                while (i < total) {
+                    int B = std::min(chunk, total - i);
+                    if (pos < IDX_TOP_K && pos + B > IDX_TOP_K) B = IDX_TOP_K - pos;
+                    int B2 = 0;
+                    const int rest = total - (i + B);
+                    if (rest >= PAIR_MIN && B >= PAIR_MIN && (i + B) % 8192 != 0) {
+                        B2 = std::min(chunk, rest);
+                        if (pos + B < IDX_TOP_K && pos + B + B2 > IDX_TOP_K) B2 = IDX_TOP_K - (pos + B);
+                        if (B2 < PAIR_MIN) B2 = 0;
+                    }
+                    int& B_last = (B2 > 0) ? B2 : B;
+                    const int p_last = pos + (B2 > 0 ? B : 0);
+                    int ckpt_off = (align_stop > p_last && p_last + B_last > align_stop) ? (align_stop - p_last) : 0;
+                    if (ckpt_off > 0 && ckpt_off < 3) {
+                        if (B2 > 0) B2 = 0;
+                        else B = ckpt_off;
+                        ckpt_off = 0;
+                    }
+                    assert(B >= 1 && B <= PREFILL_MAX_B);
+                    assert(B2 == 0 || (B >= 32 && B2 >= 32 && B2 >= PAIR_MIN && B2 <= PREFILL_MAX_B));
+                    assert(ckpt_off == 0 || (ckpt_off >= 3 && ckpt_off < ((B2 > 0) ? B2 : B)));
+                    i += B + B2;
+                    pos += B + B2;
+                    assert(++steps < 64);
+                }
+                assert(pos == total);
+            }
+        }
+    }
+    std::printf("  [PASS] NcDraftDepth bounds & paired prefill B2 clamping invariants\n");
+}
+
 }  // namespace
 
 int main() {
@@ -925,10 +1190,13 @@ int main() {
     test_cpu_mxfp4_avx512_vnni();
     test_cpu_worker_let_go();
     test_prefix_cache();
+    test_prefix_cache_subtree_and_mtp_shift();
+    test_cpu_mxfp4_multi_and_safety();
     test_sample_params_default_greedy();
     test_sampler_distribution();
     test_drawn_drafts();
     test_draft_depth();
+    test_draft_depth_bounds_and_prefill_clamping();
     test_experts_by_prior();
     std::printf("All split_nemochonk_test checks passed!\n");
     return 0;
