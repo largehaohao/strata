@@ -1,5 +1,5 @@
 // 64-token Radix Prefix Cache for NemoChonk dual-GPU engine.
-// Stores Q8_0 KV + Indexer pages and BF16-compressed GDP/HC recurrent checkpoints in host RAM (LRU CoW).
+// Stores Q8_0 KV + Indexer pages and FP32 GDP/HC recurrent checkpoints in host RAM (LRU CoW).
 // Enables < 20 ms multi-turn TTFT on shared 64K-256K prefixes.
 #pragma once
 
@@ -14,22 +14,6 @@
 #include <vector>
 
 namespace fnx::nc {
-
-// Fast IEEE F32 <-> BF16 helpers (round-to-nearest-even) for ~2x smaller GDP state checkpoints.
-inline uint16_t nc_f32_to_bf16(float x) {
-    uint32_t u = 0;
-    std::memcpy(&u, &x, 4);
-    const uint32_t lsb = (u >> 16) & 1u;
-    u += 0x7FFFu + lsb;
-    return (uint16_t) (u >> 16);
-}
-
-inline float nc_bf16_to_f32(uint16_t b) {
-    const uint32_t u = ((uint32_t) b) << 16;
-    float f = 0.0f;
-    std::memcpy(&f, &u, 4);
-    return f;
-}
 
 class NcPrefixCache {
 public:
@@ -46,7 +30,7 @@ public:
     struct Checkpoint {
         uint64_t hash = 0;
         int n_tokens = 0;
-        // BF16-compressed GDP recurrent states + FP32 conv states + HC streams (per card).
+        // FP32 GDP recurrent states, conv states and HC streams (per card): a restored turn continues from the exact state.
         // Exact size depends on n_gdp_layers and whether MTP state is included.
         std::vector<uint8_t> state_bytes;
         uint64_t last_used = 0;

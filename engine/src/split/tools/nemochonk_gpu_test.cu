@@ -2473,6 +2473,41 @@ void test_dual_gpu_mtp() {
                         ctx_len, draft_ms);
         }
     }
+
+    // 3. FNX_MTP_SPLIT_HEAD: with half of the shortlist on card 1, the draft is still the best token of the whole vocabulary
+    {
+        SyntheticFixture fx(4000, 0, 1024);
+        fx.model->init_test_mtp();
+        setenv("FNX_MTP_SPLIT_HEAD", "1", 1);
+        NcEngine eng(*fx.model, 1024);
+        unsetenv("FNX_MTP_SPLIT_HEAD");
+        std::atomic<bool> cancel{false};
+        eng.eval_prompt(varied_prompt(64), cancel, nullptr, nullptr);
+        const int anchors = 160;
+        std::vector<int> full, split;
+        auto draft_all = [&](int base, std::vector<int>& out) {
+            eng.set_mtp_draft_vocab(base);
+            std::vector<int> d;
+            for (int a = 0; a < anchors; ++a) {
+                eng.mtp_draft(100 + a * 811, 1, d);
+                out.push_back(d[0]);
+            }
+        };
+        draft_all(0, full);
+        draft_all(VOCAB_CARD, split);
+        int lower = 0, moved = 0, wrong = 0;
+        for (int a = 0; a < anchors; ++a) {
+            if (full[(size_t) a] >= VOCAB_CARD) continue;   // not in the shortlist
+            (full[(size_t) a] < VOCAB_CARD / 2 ? lower : moved)++;
+            wrong += split[(size_t) a] != full[(size_t) a];
+        }
+        std::printf("  split draft head: %d tokens from card 0, %d from the rows moved to card 1, %d wrong\n", lower, moved, wrong);
+        if (wrong != 0 || lower == 0 || moved == 0) {
+            std::fprintf(stderr, "  [FAIL] split draft head\n");
+            std::exit(1);
+        }
+        std::printf("  [PASS] Split MTP draft head\n");
+    }
 }
 
 void test_phase2_kernels() {
@@ -3010,14 +3045,15 @@ void test_checkpoint_inside_a_pass() {
         const size_t n_gdp = (size_t) fx.model->arch().n_gdp_layers;
         const size_t conv = n_gdp * 3 * GDP_C_CARD, state = n_gdp * GDP_H_CARD * GDP_D * GDP_V;
         const uint8_t* src = hit.checkpoint->state_bytes.data();
-        assert(hit.checkpoint->state_bytes.size() == NCARD * (conv * 4 + state * 2 + N * 4));
+        assert(hit.checkpoint->state_bytes.size() == NCARD * (conv + state + N) * 4);
         Parts out;
         for (int c = 0; c < NCARD; ++c) {
             const float* f = reinterpret_cast<const float*>(src);
             out[0].insert(out[0].end(), f, f + conv);
             src += conv * 4;
-            for (size_t i = 0; i < state; ++i) out[1].push_back(nc_bf16_to_f32(reinterpret_cast<const uint16_t*>(src)[i]));
-            src += state * 2;
+            f = reinterpret_cast<const float*>(src);
+            out[1].insert(out[1].end(), f, f + state);
+            src += state * 4;
             f = reinterpret_cast<const float*>(src);
             out[2].insert(out[2].end(), f, f + N);
             src += N * 4;
@@ -3192,7 +3228,216 @@ void test_recovery_after_a_one_card_error(int rounds) {   // about 10 s a round:
     std::printf("  [PASS] The engine works again after an error on one card\n");
 }
 
+// Both cards run the same model state and only split the work, so after a prefill pass they must hold the same bits. A sum that
+// differs in the last place makes them pick different experts later. The logit checks above are too coarse to see it.
+void test_cards_agree_after_prefill() {
+    int ndev = 0;
+    CK(cudaGetDeviceCount(&ndev));
+    if (ndev < 2) {
+        std::printf("  [SKIP] card agreement requires 2 GPUs\n");
+        return;
+    }
+    constexpr int MAX_CTX = 4096;
+    SyntheticFixture fx(9000, 0, MAX_CTX);
+    const std::vector<float> no_bias(NEXP, 0.0f);   // the fixture's bias sends every token to the same ten experts
+    for (int c = 0; c < NCARD; ++c) {
+        fx.model->card(c).ecache.promote_on = false;
+        CK(cudaSetDevice(c));
+        for (int l = 0; l < NL; ++l) {
+            if (fx.arch.layers[l].ffn_exp <= 0) continue;
+            CK(cudaMemcpy(fx.model->card(c).L[l].exp_probs_b, no_bias.data(), NEXP * sizeof(float), cudaMemcpyHostToDevice));
+        }
+    }
+    setenv("FNX_PREFIX_CACHE", "0", 1);
+    NcEngine eng(*fx.model, MAX_CTX);
+    unsetenv("FNX_PREFIX_CACHE");
+    std::vector<int> p(2112);
+    std::mt19937 rng(5);
+    for (int& v : p) v = 1 + (int) (rng() % 200000);
+
+    for (int B : {5, 64, 256, 2048}) {
+        eng.reset();
+        eng.forward_batch(p.data(), B, false);
+        if (test_streams(eng, 0, B) != test_streams(eng, 1, B)) {
+            std::fprintf(stderr, "  [FAIL] the cards hold different streams after a pass of %d tokens\n", B);
+            std::exit(1);
+        }
+    }
+    std::printf("  [PASS] Both cards hold identical streams after a prefill pass (B=5, 64, 256, 2048)\n");
+
+    // The indexer weights of one token do not depend on how many tokens share its pass.
+    std::vector<float> w[2];
+    for (int k = 0; k < 2; ++k) {
+        eng.reset();
+        eng.forward_batch(p.data(), 2048, false);
+        g_test_idx_w.assign((size_t) fx.arch.n_attn_layers * IDX_HEADS, 0.0f);
+        eng.forward_batch(p.data() + 2048, k == 0 ? 1 : 16, false);
+        w[k] = g_test_idx_w;
+        g_test_idx_w.clear();
+    }
+    double err = 0, sq = 0;
+    for (size_t i = 0; i < w[0].size(); ++i) {
+        err += ((double) w[0][i] - w[1][i]) * ((double) w[0][i] - w[1][i]);
+        sq += (double) w[1][i] * w[1][i];
+    }
+    const double rel = std::sqrt(err / sq);
+    if (!(rel < 0.1)) {
+        std::fprintf(stderr, "  [FAIL] indexer weights of a one-token pass differ from a 16-token pass: rel rms %.3g\n", rel);
+        std::exit(1);
+    }
+    std::printf("  [PASS] Indexer weights of a one-token pass match a 16-token pass (rel rms %.2g)\n", rel);
+}
+
+// The two failures a request must survive or report: no memory for the prefix cache, and CPU experts that never answer.
+void test_cache_save_and_cpu_stall() {   // about 10 s: the card waits that long for the CPU
+    int ndev = 0;
+    CK(cudaGetDeviceCount(&ndev));
+    if (ndev < 2) {
+        std::printf("  [SKIP] cache save and CPU stall require 2 GPUs\n");
+        return;
+    }
+    constexpr int MAX_CTX = 512;
+    SyntheticFixture fx(9000, 0, MAX_CTX);
+    for (int c = 0; c < NCARD; ++c) fx.model->card(c).ecache.promote_on = false;
+    setenv("FNX_PREFIX_CACHE_MIB", "256", 1);
+    NcEngine eng(*fx.model, MAX_CTX);
+    unsetenv("FNX_PREFIX_CACHE_MIB");
+    std::vector<int> p(100);
+    for (int i = 0; i < 100; ++i) p[(size_t) i] = 1 + (i * 13) % 5000;
+    std::atomic<bool> cancel{false};
+    auto score = [&]() {
+        eng.reset();
+        eng.clear_prefix_cache();
+        eng.eval_prompt(p, cancel, nullptr, nullptr);
+        const float* lg = eng.forward_one(9, true);
+        return std::vector<float>(lg, lg + VOCAB);
+    };
+    const std::vector<float> want = score();
+
+    g_fault_prefix_save.store(true);
+    check_logits("a prompt whose cache save failed", score().data(), want.data());
+    assert(!g_fault_prefix_save.load());
+    std::printf("  [PASS] A failed prefix cache save does not fail the request\n");
+
+    score();
+    const uint64_t done = eng.cpu_experts_done();
+    g_fault_cpu_stall.store(true);
+    bool threw = false;
+    try {
+        eng.forward_one(11, true);
+    } catch (const std::exception&) {
+        threw = true;
+    }
+    if (!threw || done == 0) {
+        std::fprintf(stderr, "  [FAIL] CPU experts that never answer: threw=%d, experts done before=%llu\n", (int) threw, (unsigned long long) done);
+        std::exit(1);
+    }
+    check_logits("after the CPU experts stalled", score().data(), want.data());
+    std::printf("  [PASS] CPU experts that never answer end in an error, and the next request works\n");
+}
+
 }  // namespace
+
+// FNX_KV_LEND: experts in memory the KV cache does not use yet. The answers stay the same, the KV gets its memory back, and a new conversation lends again.
+void test_kv_lending(bool bench) {
+    constexpr int MAX_CTX = 262144;
+    int ndev = 0;
+    CK(cudaGetDeviceCount(&ndev));
+    if (ndev < 2) {
+        std::printf("  [SKIP] KV lending needs 2 GPUs\n");
+        return;
+    }
+    SyntheticFixture fx(bench ? 11766 : 6000, 0, MAX_CTX);
+    setenv("FNX_PREFIX_CACHE", "0", 1);
+    setenv("FNX_ECACHE_CHECK", "1", 1);
+    auto now_ms = []() {
+        return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now().time_since_epoch()).count();
+    };
+    auto prompt_of = [](int n, int salt) {
+        std::vector<int> p((size_t) n);
+        for (int i = 0; i < n; ++i) p[(size_t) i] = 1 + (int) (((uint32_t) i * 2654435761u + (uint32_t) salt * 977u) % 100000u);
+        return p;
+    };
+    struct Run {
+        std::vector<float> logits;
+        std::vector<int> lent;
+        uint64_t misses = 0;
+        double decode_ms = 0, prefill_s = 0;
+    };
+    auto run = [&](const char* lend) {
+        setenv("FNX_KV_LEND", lend, 1);
+        Run r;
+        NcEngine eng(*fx.model, MAX_CTX);
+        std::atomic<bool> cancel{false};
+        auto note = [&](const float* l) {
+            if (l) r.logits.insert(r.logits.end(), l, l + VOCAB);
+            r.lent.push_back(std::min(eng.lent_experts(0), eng.lent_experts(1)));
+            for (int c = 0; c < NCARD; ++c) {
+                const NcExpertCache& ec = fx.model->card(c).ecache;
+                NcModel::check_ecache_invariants(ec);
+                CK(cudaSetDevice(c));
+                std::vector<char> got(EXP_SLOT_BYTES);
+                for (size_t ls = 0; ls < ec.lent_to_exp.size(); ls += 7) {   // a lent slot is an exact copy of its expert
+                    const int ge = ec.lent_to_exp[ls];
+                    if (ge < 0) continue;
+                    CK(cudaMemcpy(got.data(), ec.lent_pool + ls * EXP_SLOT_BYTES, EXP_SLOT_BYTES, cudaMemcpyDeviceToHost));
+                    if (std::memcmp(got.data(), ec.h_pool + (size_t) ec.exp_to_hslot[(size_t) ge] * EXP_SLOT_BYTES, EXP_SLOT_BYTES) != 0) {
+                        std::fprintf(stderr, "  [FAIL] lent slot %zu does not hold expert %d\n", ls, ge);
+                        std::exit(1);
+                    }
+                }
+            }
+        };
+        note(nullptr);
+        const uint64_t misses0 = fx.model->card(0).ecache.misses.load();
+        for (int n : bench ? std::vector<int>{4096} : std::vector<int>{600, 17000, 700}) {
+            const std::vector<int> p = prompt_of(n, n);
+            const double t0 = now_ms();
+            eng.eval_prompt(p, cancel, nullptr, nullptr);
+            r.prefill_s += (now_ms() - t0) / 1000.0;
+            const int steps = bench ? 400 : 12;
+            double t1 = now_ms();
+            for (int i = 0; i < steps; ++i) {
+                const float* l = eng.forward_one(5 + (i * 37) % 5000, true);
+                if (bench && i == 99) t1 = now_ms();
+                if (!bench && i == steps - 1) note(l);
+            }
+            r.decode_ms = (now_ms() - t1) / (steps - (bench ? 100 : 0));
+        }
+        if (bench) note(nullptr);
+        r.misses = fx.model->card(0).ecache.misses.load() - misses0;
+        return r;
+    };
+    if (bench) {
+        for (const char* m : {"0", "1", "0", "1"}) {
+            const Run r = run(m);
+            std::printf("  lend=%s: %d experts lent at the end, prefill %.0f tok/s, decode %.2f ms/token, %llu decode misses\n",
+                        m, r.lent.back(), 4096 / r.prefill_s, r.decode_ms, (unsigned long long) r.misses);
+        }
+    } else {
+        setenv("FNX_CPU_EXPERTS", "0", 1);
+        setenv("FNX_PREFILL_MAX_SWAPS", "0", 1);   // no swaps: the experts outside the pool are used from the host or from lent memory
+        for (int c = 0; c < NCARD; ++c) fx.model->card(c).ecache.promote_thresh = 65535;
+        const Run off = run("0"), on = run("1");
+        unsetenv("FNX_PREFILL_MAX_SWAPS");
+        unsetenv("FNX_CPU_EXPERTS");
+        std::printf("  lent experts: start %d, 600 tokens %d, 17000 tokens %d, new conversation %d\n", on.lent[0], on.lent[1], on.lent[2], on.lent[3]);
+        for (size_t k = 0; k < 3; ++k) check_logits("KV lending", on.logits.data() + k * VOCAB, off.logits.data() + k * VOCAB);
+        std::printf("  experts not in VRAM while decoding: %llu without lending, %llu with it\n", (unsigned long long) off.misses, (unsigned long long) on.misses);
+        if (on.misses >= off.misses) {
+            std::fprintf(stderr, "  [FAIL] the lent experts were not used\n");
+            std::exit(1);
+        }
+        if (!(on.lent[0] > 0 && on.lent[2] > 0 && on.lent[2] < on.lent[0] && on.lent[3] > on.lent[2]) || off.lent[0] != 0) {
+            std::fprintf(stderr, "  [FAIL] lent slots do not follow the KV length\n");
+            std::exit(1);
+        }
+        std::printf("  [PASS] KV lending: same answers, memory given back and lent again\n");
+    }
+    unsetenv("FNX_KV_LEND");
+    unsetenv("FNX_ECACHE_CHECK");
+    unsetenv("FNX_PREFIX_CACHE");
+}
 
 int main(int argc, char** argv) {
     bool do_bench = false;
@@ -3202,6 +3447,18 @@ int main(int argc, char** argv) {
         if (std::string(argv[i]) == "--mtp-only") mtp_only = true;
         if (std::string(argv[i]) == "--recovery-only") {
             test_recovery_after_a_one_card_error(2);
+            return 0;
+        }
+        if (std::string(argv[i]) == "--cards-agree-only") {
+            test_cards_agree_after_prefill();
+            return 0;
+        }
+        if (std::string(argv[i]) == "--stall-only") {
+            test_cache_save_and_cpu_stall();
+            return 0;
+        }
+        if (std::string(argv[i]) == "--lend-only" || std::string(argv[i]) == "--lend-bench") {
+            test_kv_lending(std::string(argv[i]) == "--lend-bench");
             return 0;
         }
         if (std::string(argv[i]) == "--checkpoint-only") {
@@ -3228,6 +3485,9 @@ int main(int argc, char** argv) {
         test_phase4_prefix_cache_parity();
         test_checkpoint_inside_a_pass();
         test_recovery_after_a_one_card_error(1);
+        test_cards_agree_after_prefill();
+        test_cache_save_and_cpu_stall();
+        test_kv_lending(false);
     }
     std::printf("All split_nemochonk_gpu_test kernel parity checks passed!\n");
     return 0;

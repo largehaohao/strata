@@ -815,7 +815,8 @@ static __global__ void k_q8s_gemv_argmax_indexed_part_sudot4(
     int n_rows,
     float*          __restrict__ part_val,
     int32_t*        __restrict__ part_id,
-    float*          __restrict__ part_val2 = nullptr) {
+    float*          __restrict__ part_val2 = nullptr,
+    int32_t id_off = 0) {                // d_rows == nullptr: rows 0..n_rows-1; id_off is added to the ids
     const int warp = threadIdx.x >> 5;
     const int lane = threadIdx.x & 31;
     const int pos0 = (blockIdx.x * 8 + warp) * ROWS_W;
@@ -826,7 +827,7 @@ static __global__ void k_q8s_gemv_argmax_indexed_part_sudot4(
     #pragma unroll
     for (int r = 0; r < ROWS_W; ++r) {
         const int p = pos0 + r;
-        const int row = (p < n_rows) ? d_rows[p] : -1;
+        const int row = (p < n_rows) ? (d_rows ? d_rows[p] : p) : -1;
         rows[r] = row;
         if (row >= 0) any_valid = true;
     }
@@ -861,7 +862,7 @@ static __global__ void k_q8s_gemv_argmax_indexed_part_sudot4(
             if (row < 0) continue;
             const float sum = nc_warp_sum(acc[r]);
             if (lane == 0) {
-                nc_top2_update(wv, wi, wv2, sum, row);
+                nc_top2_update(wv, wi, wv2, sum, row + id_off);
             }
         }
     }
@@ -5103,6 +5104,12 @@ static __global__ void k_p2p_allreduce_f32_moe_latent_q8_batch_bblk(
     }
 }
 
+static __device__ __forceinline__ float4 nc_round_f16(const float4& v) {
+    const float2 a = __half22float2(__floats2half2_rn(v.x, v.y));
+    const float2 b = __half22float2(__floats2half2_rn(v.z, v.w));
+    return make_float4(a.x, a.y, b.x, b.y);
+}
+
 // Packed __half2 P2P Push AllReduce (Prefill B >= 8: halves PCIe payload, 16B uint4 writes)
 static __global__ void k_p2p_allreduce_f16(
     float* __restrict__ x,
@@ -5185,8 +5192,10 @@ static __global__ void k_p2p_allreduce_f16(
             const float2 vp1 = __half22float2(rh1);
             const float2 vp2 = __half22float2(rh2);
             const float2 vp3 = __half22float2(rh3);
-            const float4 vs0 = x4[e * 2 + 0];
-            const float4 vs1 = x4[e * 2 + 1];
+            // Both cards add the two rounded halves, so they get the same sum. With the own half unrounded they drift apart
+            // and pick different experts.
+            const float4 vs0 = nc_round_f16(x4[e * 2 + 0]);
+            const float4 vs1 = nc_round_f16(x4[e * 2 + 1]);
             x4[e * 2 + 0] = (card == 0)
                 ? make_float4(vs0.x + vp0.x, vs0.y + vp0.y, vs0.z + vp1.x, vs0.w + vp1.y)
                 : make_float4(vp0.x + vs0.x, vp0.y + vs0.y, vp1.x + vs0.z, vp1.y + vs0.w);
@@ -5240,7 +5249,7 @@ static __global__ void k_p2p_allreduce_f16(
         __half2 rh;
         __builtin_memcpy(&rh, &rb, 4);
         const float2 vp = __half22float2(rh);
-        const float2 vs = x2[e];
+        const float2 vs = __half22float2(__floats2half2_rn(x2[e].x, x2[e].y));
         x2[e] = (card == 0) ? make_float2(vs.x + vp.x, vs.y + vp.y) : make_float2(vp.x + vs.x, vp.y + vs.y);
     }
 }
@@ -11535,7 +11544,8 @@ static __global__ void k_cpu_moe_wait_accum(
     const CpuMoeMailbox* __restrict__ mb,
     const uint64_t*      __restrict__ d_cpu_seq,
     const int32_t*       __restrict__ d_last_n_miss,
-    float*               __restrict__ part_dn) {  // [B_VAL * TOPK, MOE_LATENT]
+    float*               __restrict__ part_dn,    // [B_VAL * TOPK, MOE_LATENT]
+    uint32_t*            __restrict__ d_err) {    // bit 1: the CPU experts did not answer; bit 0 ends the pass's exchanges
     const int tid = threadIdx.x;
     __shared__ int s_n_miss;
     if (tid == 0) {
@@ -11544,7 +11554,15 @@ static __global__ void k_cpu_moe_wait_accum(
         if (n_miss > 0) {
             const uint64_t want = *d_cpu_seq;
 #if defined(__HIP_PLATFORM_AMD__) || defined(FNX_HIP)
-            while (__hip_atomic_load(&mb->done_seq, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM) < want) {}
+            const long long t0 = wall_clock64();
+            while (__hip_atomic_load(&mb->done_seq, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM) < want) {
+                // An earlier error already failed this pass, so its later layers need not wait 10 s each.
+                if ((*reinterpret_cast<const volatile uint32_t*>(d_err) & 1u) || wall_clock64() - t0 > 1000000000LL) {
+                    atomicCAS(d_err, 0u, 3u);
+                    s_n_miss = 0;
+                    break;
+                }
+            }
 #else
             while (*reinterpret_cast<const volatile uint64_t*>(&mb->done_seq) < want) {}
 #endif

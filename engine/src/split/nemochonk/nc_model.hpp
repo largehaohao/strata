@@ -108,6 +108,14 @@ struct NcExpertCache {
     std::vector<uint16_t> exp_hits;      // [total_experts] recent hit counter for hysteresis promotion
     uint64_t              step_counter = 0;
 
+    // Lent slots: VRAM that is reserved for the KV cache but not used by it yet holds read-only copies of host experts.
+    // The host copy stays valid, so giving a slot back only points its expert at the host again.
+    char* lent_pool = nullptr;           // virtual range of the engine's; its first lent_to_exp.size() slots are backed
+    std::vector<int>      lent_to_exp;   // [lent slots]: global expert index or -1
+    std::vector<int>      exp_to_lent;   // [total_experts]: lent slot or -1; empty when nothing is ever lent
+    std::atomic<int>      n_lent_used{0};
+    int lent_slot(int ge) const { return exp_to_lent.empty() ? -1 : exp_to_lent[(size_t) ge]; }
+
     // Pinned host mirrors of per-layer device pointer tables
     const char** h_ep_up     = nullptr;  // pinned [total_experts]
     const char** h_ep_dn     = nullptr;  // pinned [total_experts]
@@ -199,6 +207,10 @@ public:
     // End-of-prefill batch promotion of hottest host experts based on per-expert activation histogram [n_moe * NEXP]
     void promote_hot_from_prefill(int c, const uint32_t* pf_hist, void* stream);
 
+    // Lent slots of card c. The card must be idle for resize_lent. fill_lent copies the most used host experts into the empty ones.
+    void resize_lent(int c, int n_slots);
+    void fill_lent(int c, void* stream);
+
     // Record prefill cache telemetry without swapping/stalling
     void record_prefill_hits(int c, int moe_idx, const int32_t* topk_ids, int k);
 
@@ -220,8 +232,8 @@ private:
 
     void cleanup_resources() noexcept;
     void parse_arch(const fnx::Gguf& g);
-    void load_card(int c, const fnx::Gguf& g, int max_ctx, const fnx::Gguf* mtp_g);
-    void load_mtp_card(int c, const fnx::Gguf& mg, int mtp_vram_slots);
+    void load_card(int c, fnx::Stager& g, int max_ctx, fnx::Stager* mtp_g);
+    void load_mtp_card(int c, fnx::Stager& mg, int mtp_vram_slots);
 };
 
 }  // namespace fnx::nc

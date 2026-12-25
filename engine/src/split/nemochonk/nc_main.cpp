@@ -250,6 +250,7 @@ struct GenReq {
     bool prefill_only = false;
     fnx::nc::SampleParams sp;
     std::vector<int> ids;
+    std::vector<int> pred;   // the text the client expects the reply to contain (predict=), a draft source only
 };
 
 void parse_id_token(const std::string& tok, std::vector<int>& out) {
@@ -294,6 +295,7 @@ GenReq parse_gen(const std::string& line) {
             else if (k == "penalty_last_n" || k == "repeat_last_n" || k == "rep_last_n") r.sp.repeat_last_n = std::stoi(v);
             else if (k == "seed") r.sp.seed = std::stoull(v);
             else if (k == "prefill") r.prefill_only = (v != "0" && v != "false");
+            else if (k == "predict") parse_id_token(v, r.pred);
             // Ignore unknown optional keys (e.g., keep=, ckpt=, hold=) gracefully
         } else {
             parse_id_token(tok, r.ids);
@@ -453,7 +455,10 @@ int main(int argc, char** argv) {
                 const std::string req_line = line;
                 gen_thread = std::thread([&, req_line]() {
                     try {
+                        std::vector<int> pred = std::move(pending_pred);   // of this request only, also when it fails or stops early
+                        pending_pred.clear();
                         const GenReq req = parse_gen(req_line);
+                        if (!req.pred.empty()) pred = req.pred;
                         if (req.ids.empty()) {
                             say("ERR empty prompt");
                             return;
@@ -528,12 +533,7 @@ int main(int argc, char** argv) {
                         } else {
                             session_drafter_hist.clear();
                         }
-                        if (!pending_pred.empty()) {
-                            pred_cursor.set_prediction(pending_pred);
-                            pending_pred.clear();
-                        } else {
-                            pred_cursor.clear();
-                        }
+                        pred_cursor.set_prediction(pred);
                         const size_t gen_hist_start = req.ids.size();
                         auto* v3 = (allow_spec && session_v3) ? &(*session_v3) : nullptr;
                         auto* bigram = (allow_spec && session_bigram) ? &(*session_bigram) : nullptr;

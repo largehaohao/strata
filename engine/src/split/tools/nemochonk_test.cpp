@@ -20,6 +20,7 @@
 #include "nc_cpu_mxfp4.hpp"
 #include "nc_engine.hpp"
 #include "nc_prefix_cache.hpp"
+#include "nc_routing_prior.hpp"
 #include "nc_sampler.hpp"
 #include "nc_spec_policy.hpp"
 
@@ -577,10 +578,6 @@ void test_prefix_cache() {
     auto miss = cache.lookup(p3.data(), (int) p3.size());
     chk(miss.matched_tokens == 0, "diverged prefix must miss");
 
-    // BF16 round-trip check
-    const float vals[3] = {0.0f, 1.25f, -3.5f};
-    for (float v : vals) chk(std::fabs(nc_bf16_to_f32(nc_f32_to_bf16(v)) - v) < 0.02f, "bf16 roundtrip failed");
-
     // Old checkpoints must be evicted when stale instead of starving active KV pages down to Page 0
     {
         NcPrefixCache c2(16384);  // 16 KiB budget
@@ -704,6 +701,21 @@ void test_sampler_distribution() {
     assert(smp.sample(none.data(), V, greedy, nullptr, 0, rng, 5, acc) == 0 && !acc);
 }
 
+void test_experts_by_prior() {
+    const int total = PRIOR_MOE_LAYERS * NEXP;
+    for (int n : {0, 1, 11766, total}) {
+        const std::vector<uint8_t> pick = experts_by_prior(n);
+        assert((int) pick.size() == total);
+        assert(std::accumulate(pick.begin(), pick.end(), 0) == n);   // the loader fills exactly this many VRAM slots
+        int lowest_in = 65536, highest_out = -1;
+        for (int ge = 0; ge < total; ++ge) {
+            if (pick[(size_t) ge]) lowest_in = std::min(lowest_in, (int) ROUTING_PRIOR[ge]);
+            else highest_out = std::max(highest_out, (int) ROUTING_PRIOR[ge]);
+        }
+        assert(lowest_in >= highest_out);
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -723,6 +735,7 @@ int main() {
     test_prefix_cache();
     test_sample_params_default_greedy();
     test_sampler_distribution();
+    test_experts_by_prior();
     std::printf("All split_nemochonk_test checks passed!\n");
     return 0;
 }

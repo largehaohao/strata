@@ -1,10 +1,14 @@
 // NemoChonk-Nano-95B-A7B dual-GPU GGUF loader & Bidirectional Swap-Pool MXFP4 ExpertCache.
 #include "nc_model.hpp"
+#include "nc_routing_prior.hpp"
 
 #include <algorithm>
+#include <atomic>
+#include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <memory>
 #include <mutex>
 #include <stdexcept>
 #include <thread>
@@ -19,6 +23,18 @@ void ck(cudaError_t e, const char* what) {
     if (e != cudaSuccess) {
         throw std::runtime_error(std::string("nemochonk: ") + what + ": " + cudaGetErrorString(e));
     }
+}
+
+// fn(0) .. fn(n - 1) on this card's share of the CPU's threads. fn must not throw.
+template <class F>
+void parallel_for(int n, F fn) {
+    const int threads = std::min(n, std::max(1, std::min(8, (int) std::thread::hardware_concurrency() / NCARD)));
+    std::atomic<int> next{0};
+    auto work = [&] { for (int i; (i = next.fetch_add(1)) < n;) fn(i); };
+    std::vector<std::thread> th;
+    for (int t = 1; t < threads; ++t) th.emplace_back(work);
+    work();
+    for (auto& t : th) t.join();
 }
 
 void* dev_alloc(NcCardW& cw, size_t bytes) {
@@ -111,24 +127,27 @@ Q8Split upload_q8_split_buf(NcCardW& cw, const uint8_t* raw, int n_rows, int n_c
     const size_t d_bytes = (size_t) n_rows * (size_t) nb * sizeof(uint16_t);
     const size_t raw_rb  = (size_t) nb * Q8_0_BLOCK_SIZE;
 
-    std::vector<int8_t> hq(q_bytes);
-    std::vector<uint16_t> hd((size_t) n_rows * (size_t) nb);
-    for (int r = 0; r < n_rows; ++r) {
-        const uint8_t* src_row = raw + (size_t) r * raw_rb;
-        int8_t* dst_q = hq.data() + (size_t) r * (size_t) n_cols;
-        uint16_t* dst_d = hd.data() + (size_t) r * (size_t) nb;
-        for (int b = 0; b < nb; ++b) {
-            const uint8_t* blk = src_row + (size_t) b * Q8_0_BLOCK_SIZE;
-            std::memcpy(&dst_d[b], blk, sizeof(uint16_t));
-            std::memcpy(dst_q + (size_t) b * 32, blk + 2, 32);
+    const std::unique_ptr<int8_t[]> hq(new int8_t[q_bytes]);
+    const std::unique_ptr<uint16_t[]> hd(new uint16_t[(size_t) n_rows * (size_t) nb]);
+    const int part = std::max(1, (int) (((size_t) 1 << 20) / (size_t) n_cols));   // rows of about 1 MiB
+    parallel_for((n_rows + part - 1) / part, [&](int i) {
+        for (int r = i * part; r < std::min(n_rows, (i + 1) * part); ++r) {
+            const uint8_t* src_row = raw + (size_t) r * raw_rb;
+            int8_t* dst_q = hq.get() + (size_t) r * (size_t) n_cols;
+            uint16_t* dst_d = hd.get() + (size_t) r * (size_t) nb;
+            for (int b = 0; b < nb; ++b) {
+                const uint8_t* blk = src_row + (size_t) b * Q8_0_BLOCK_SIZE;
+                std::memcpy(&dst_d[b], blk, sizeof(uint16_t));
+                std::memcpy(dst_q + (size_t) b * 32, blk + 2, 32);
+            }
         }
-    }
+    });
 
     Q8Split out;
     int8_t* dq = static_cast<int8_t*>(dev_alloc(cw, q_bytes));
     uint16_t* dd = static_cast<uint16_t*>(dev_alloc(cw, d_bytes));
-    ck(cudaMemcpy(dq, hq.data(), q_bytes, cudaMemcpyHostToDevice), name);
-    ck(cudaMemcpy(dd, hd.data(), d_bytes, cudaMemcpyHostToDevice), name);
+    ck(cudaMemcpy(dq, hq.get(), q_bytes, cudaMemcpyHostToDevice), name);
+    ck(cudaMemcpy(dd, hd.get(), d_bytes, cudaMemcpyHostToDevice), name);
     out.q = dq;
     out.d = dd;
     return out;
@@ -274,6 +293,103 @@ void repack_mxfp4_expert_split(
     }
 }
 
+// One MoE layer's routed experts in the file, and this card's part of each in the engine's layout
+struct ExpertSource {
+    const fnx::Tensor& up;
+    const fnx::Tensor& dn;
+    int card;
+
+    ExpertSource(const fnx::Tensor& up_, const fnx::Tensor& dn_, int card_) : up(up_), dn(dn_), card(card_) {
+        if (up.type != fnx::T_MXFP4 || dn.type != fnx::T_MXFP4) {
+            throw std::runtime_error("nemochonk: expected MXFP4 routed experts in " + up.name);
+        }
+        if (up.ne[0] != MOE_LATENT || up.ne[1] != FF_EXP || up.ne[2] != NEXP ||
+            dn.ne[0] != FF_EXP || dn.ne[1] != MOE_LATENT || dn.ne[2] != NEXP) {
+            throw std::runtime_error("nemochonk: unexpected routed expert tensor shape in " + up.name);
+        }
+    }
+    void repack(int e, char* dst_slot) const {
+        const size_t dn_row_bytes = (size_t) (FF_EXP / QK_MXFP4_NC) * MXFP4_BLOCK_SIZE;
+        const size_t first_row = (size_t) e * FF_EXP + (size_t) card * FF_EXP_CARD;
+        repack_mxfp4_expert_split(up.data + first_row * EXP_UP_ROW_BYTES, dn.data + (size_t) e * MOE_LATENT * dn_row_bytes,
+                                  dn_row_bytes, (size_t) (card * FF_EXP_CARD / QK_MXFP4_NC) * MXFP4_BLOCK_SIZE, dst_slot);
+    }
+};
+
+// Writes experts into consecutive slots. VRAM slots go through two pinned buffers: one is repacked while the other is on its way.
+class ExpertPlacer {
+public:
+    ExpertPlacer() {
+        try {
+            for (Buf& b : buf_) {
+                ck(cudaHostAlloc((void**) &b.p, (size_t) BATCH * EXP_SLOT_BYTES, cudaHostAllocDefault), "cudaHostAlloc(expert staging)");
+                ck(cudaStreamCreate(&b.s), "cudaStreamCreate(expert staging)");
+            }
+        } catch (...) {
+            release();
+            throw;
+        }
+    }
+    ~ExpertPlacer() { release(); }
+    ExpertPlacer(const ExpertPlacer&) = delete;
+    ExpertPlacer& operator=(const ExpertPlacer&) = delete;
+
+    void to_host(const ExpertSource& src, const std::vector<int>& experts, char* slots) {
+        parallel_for((int) experts.size(), [&](int i) { src.repack(experts[(size_t) i], slots + (size_t) i * EXP_SLOT_BYTES); });
+    }
+    // src is no longer read once this returns; the slots are filled after finish()
+    void to_vram(const ExpertSource& src, const std::vector<int>& experts, char* slots) {
+        for (size_t at = 0; at < experts.size(); at += BATCH) {
+            const int n = (int) std::min<size_t>(BATCH, experts.size() - at);
+            Buf& b = buf_[turn_ ^= 1];
+            ck(cudaStreamSynchronize(b.s), "expert upload");
+            parallel_for(n, [&](int i) { src.repack(experts[at + (size_t) i], b.p + (size_t) i * EXP_SLOT_BYTES); });
+            ck(cudaMemcpyAsync(slots + at * EXP_SLOT_BYTES, b.p, (size_t) n * EXP_SLOT_BYTES, cudaMemcpyHostToDevice, b.s), "expert upload");
+        }
+    }
+    void finish() {
+        for (Buf& b : buf_) ck(cudaStreamSynchronize(b.s), "expert upload");
+    }
+
+private:
+    static constexpr int BATCH = 32;   // 51 MiB
+    struct Buf {
+        char* p = nullptr;
+        cudaStream_t s = nullptr;
+    };
+    Buf buf_[2];
+    int turn_ = 0;
+    void release() noexcept {
+        for (Buf& b : buf_) {
+            if (b.s) { (void) cudaStreamSynchronize(b.s); (void) cudaStreamDestroy(b.s); }
+            if (b.p) (void) cudaFreeHost(b.p);
+        }
+    }
+};
+
+// The model file's tensors in the order load_card uses them
+constexpr int HEAD_GROUP = 0;                                              // the embedding and the output head
+constexpr int layer_group(int l) { return 1 + l; }                         // layer l without its routed experts
+constexpr int expert_group(int moe_idx) { return 1 + NL + moe_idx; }
+
+std::vector<fnx::Stager::Group> model_groups(const fnx::Gguf& g, const NcArch& arch) {
+    std::vector<fnx::Stager::Group> gs((size_t) expert_group(arch.n_moe_layers));
+    gs[HEAD_GROUP].names = {"token_embd.weight", "output_norm.weight", "output.weight", "hc_head_read.weight"};
+    for (const auto& kv : g.tensors()) {
+        int l = -1, n = 0;
+        if (std::sscanf(kv.first.c_str(), "blk.%d.%n", &l, &n) != 1 || n == 0 || l < 0 || l >= NL) continue;
+        const bool experts = arch.layers[l].ffn_exp > 0 && kv.first.find("_exps.") != std::string::npos;
+        gs[(size_t) (experts ? expert_group(arch.layers[l].moe_idx) : layer_group(l))].names.push_back(kv.first);
+    }
+    return gs;
+}
+
+std::vector<fnx::Stager::Group> mtp_groups(const fnx::Gguf& g) {
+    std::vector<fnx::Stager::Group> gs(2);
+    for (const auto& kv : g.tensors()) gs[kv.first.find("_exps.") != std::string::npos ? 1 : 0].names.push_back(kv.first);
+    return gs;
+}
+
 long env_long(const char* name, long def) {
     const char* v = std::getenv(name);
     if (!v || !*v) return def;
@@ -318,6 +434,19 @@ void NcModel::check_ecache_invariants(const NcExpertCache& ec) {
     }
     if (v_seen != ec.n_vram_slots || v_seen + h_seen != ec.total_experts) {
         throw std::runtime_error("nemochonk: invariant violated: expert slot count mismatch");
+    }
+    int lent_seen = 0;
+    for (int ge = 0; ge < ec.total_experts; ++ge) {
+        const int ls = ec.lent_slot(ge);
+        if (ls < 0) continue;
+        if (ls >= (int) ec.lent_to_exp.size() || ec.lent_to_exp[(size_t) ls] != ge || ec.exp_to_hslot[(size_t) ge] < 0 ||
+            ec.h_ep_up[ge] != ec.lent_pool + (size_t) ls * EXP_SLOT_BYTES) {
+            throw std::runtime_error("nemochonk: invariant violated: bad lent slot for expert " + std::to_string(ge));
+        }
+        ++lent_seen;
+    }
+    if (lent_seen != ec.n_lent_used.load()) {
+        throw std::runtime_error("nemochonk: invariant violated: lent slot count mismatch");
     }
 }
 
@@ -377,14 +506,18 @@ void NcModel::parse_arch(const fnx::Gguf& g) {
                  NL, arch_.n_attn_layers, arch_.n_gdp_layers, arch_.n_moe_layers, bos_id_, eos_id_);
 }
 
-void NcModel::load_card(int c, const fnx::Gguf& g, int max_ctx, const fnx::Gguf* mtp_g) {
+void NcModel::load_card(int c, fnx::Stager& g, int max_ctx, fnx::Stager* mtp_g) {
     NcCardW& cw = cards_[c];
     ck(cudaSetDevice(cw.dev), "cudaSetDevice");
 
-    // 1. Global head weights
-    cw.output_norm  = upload_f32(cw, g.t("output_norm.weight"));
-    cw.output_w     = upload_q8_rows(cw, g.t("output.weight"), c * VOCAB_CARD, VOCAB_CARD);
-    cw.hc_head_read = read_hc_vec3(g.t("hc_head_read.weight"));
+    // 1. Global head weights, and this card's share of copying the token embedding to host memory
+    const fnx::Tensor& embd = g.t(HEAD_GROUP, "token_embd.weight");
+    const size_t embd_0 = embd.nbytes / NCARD * (size_t) c, embd_1 = c == NCARD - 1 ? embd.nbytes : embd.nbytes / NCARD * (size_t) (c + 1);
+    std::memcpy(embd_host_ + embd_0, embd.data + embd_0, embd_1 - embd_0);
+    cw.output_norm  = upload_f32(cw, g.t(HEAD_GROUP, "output_norm.weight"));
+    cw.output_w     = upload_q8_rows(cw, g.t(HEAD_GROUP, "output.weight"), c * VOCAB_CARD, VOCAB_CARD);
+    cw.hc_head_read = read_hc_vec3(g.t(HEAD_GROUP, "hc_head_read.weight"));
+    g.done(HEAD_GROUP);
 
     // 2. Per-layer dense/attention/GDP/router/shared weights (Split-Q8_0)
     for (int l = 0; l < NL; ++l) {
@@ -392,59 +525,60 @@ void NcModel::load_card(int c, const fnx::Gguf& g, int max_ctx, const fnx::Gguf*
         NcLayerW& lw = cw.L[l];
         const NcLayerMeta& lm = arch_.layers[l];
 
-        lw.attn_norm     = upload_f32(cw, g.t(p + "attn_norm.weight"));
-        lw.hc_attn_read  = read_hc_vec3(g.t(p + "hc_attn_read.weight"));
-        lw.hc_attn_write = read_hc_vec3(g.t(p + "hc_attn_write.weight"));
-        lw.hc_attn_mix   = read_hc_mix9(g.t(p + "hc_attn_mix.weight"));
+        lw.attn_norm     = upload_f32(cw, g.t(layer_group(l), p + "attn_norm.weight"));
+        lw.hc_attn_read  = read_hc_vec3(g.t(layer_group(l), p + "hc_attn_read.weight"));
+        lw.hc_attn_write = read_hc_vec3(g.t(layer_group(l), p + "hc_attn_write.weight"));
+        lw.hc_attn_mix   = read_hc_mix9(g.t(layer_group(l), p + "hc_attn_mix.weight"));
 
         if (lm.is_attn) {
-            lw.mqa_wq = upload_q8_rows(cw, g.t(p + "attn_q.weight"), c * N_HEAD_CARD * HD, N_HEAD_CARD * HD);
-            lw.mqa_wk = upload_q8_rows(cw, g.t(p + "attn_k.weight"), 0, HD);
-            lw.mqa_wv = upload_q8_rows(cw, g.t(p + "attn_v.weight"), 0, HD);
-            lw.mqa_wo = upload_q8_cols(cw, g.t(p + "attn_output.weight"), c * N_HEAD_CARD * HD, N_HEAD_CARD * HD);
+            lw.mqa_wq = upload_q8_rows(cw, g.t(layer_group(l), p + "attn_q.weight"), c * N_HEAD_CARD * HD, N_HEAD_CARD * HD);
+            lw.mqa_wk = upload_q8_rows(cw, g.t(layer_group(l), p + "attn_k.weight"), 0, HD);
+            lw.mqa_wv = upload_q8_rows(cw, g.t(layer_group(l), p + "attn_v.weight"), 0, HD);
+            lw.mqa_wo = upload_q8_cols(cw, g.t(layer_group(l), p + "attn_output.weight"), c * N_HEAD_CARD * HD, N_HEAD_CARD * HD);
 
-            lw.idx_q_norm   = upload_f32(cw, g.t(p + "indexer.q_norm.weight"));
-            lw.idx_q_norm_b = upload_f32(cw, g.t(p + "indexer.q_norm.bias"));
-            lw.idx_k_norm   = upload_f32(cw, g.t(p + "indexer.k_norm.weight"));
-            lw.idx_k_norm_b = upload_f32(cw, g.t(p + "indexer.k_norm.bias"));
-            lw.idx_wq_b     = upload_q8_rows(cw, g.t(p + "indexer.attn_q_b.weight"), 0, IDX_HEADS * IDX_DIM);
-            lw.idx_wk       = upload_q8_rows(cw, g.t(p + "indexer.attn_k.weight"), 0, IDX_DIM);
-            lw.idx_proj     = upload_q8_rows(cw, g.t(p + "indexer.proj.weight"), 0, IDX_HEADS);
+            lw.idx_q_norm   = upload_f32(cw, g.t(layer_group(l), p + "indexer.q_norm.weight"));
+            lw.idx_q_norm_b = upload_f32(cw, g.t(layer_group(l), p + "indexer.q_norm.bias"));
+            lw.idx_k_norm   = upload_f32(cw, g.t(layer_group(l), p + "indexer.k_norm.weight"));
+            lw.idx_k_norm_b = upload_f32(cw, g.t(layer_group(l), p + "indexer.k_norm.bias"));
+            lw.idx_wq_b     = upload_q8_rows(cw, g.t(layer_group(l), p + "indexer.attn_q_b.weight"), 0, IDX_HEADS * IDX_DIM);
+            lw.idx_wk       = upload_q8_rows(cw, g.t(layer_group(l), p + "indexer.attn_k.weight"), 0, IDX_DIM);
+            lw.idx_proj     = upload_q8_rows(cw, g.t(layer_group(l), p + "indexer.proj.weight"), 0, IDX_HEADS);
         } else {
-            lw.gdp_wq       = upload_q8_rows(cw, g.t(p + "attn_q.weight"), c * GDP_H_CARD * GDP_D, GDP_H_CARD * GDP_D);
-            lw.gdp_wk       = upload_q8_gdp_stepped(cw, g.t(p + "attn_k.weight"), c, GDP_D);
-            lw.gdp_wv       = upload_q8_gdp_stepped(cw, g.t(p + "attn_v.weight"), c, GDP_V);
-            lw.gdp_wg       = upload_q8_rows(cw, g.t(p + "attn_gate.weight"), c * GDP_H_CARD * GDP_V, GDP_H_CARD * GDP_V);
-            lw.gdp_wo       = upload_q8_cols(cw, g.t(p + "attn_output.weight"), c * GDP_H_CARD * GDP_V, GDP_H_CARD * GDP_V);
-            lw.gdp_alpha    = upload_q8_rows(cw, g.t(p + "ssm_alpha.weight"), c * GDP_H_CARD, GDP_H_CARD);
-            lw.gdp_beta     = upload_q8_gdp_stepped(cw, g.t(p + "ssm_beta.weight"), c, 1);
-            lw.gdp_conv1d   = upload_gdp_conv1d(cw, g.t(p + "ssm_conv1d.weight"), c);
-            lw.gdp_ssm_a    = upload_f32(cw, g.t(p + "ssm_a.weight"), (size_t) c * GDP_H_CARD, GDP_H_CARD);
-            lw.gdp_dt_b     = upload_f32(cw, g.t(p + "ssm_dt.bias"), (size_t) c * GDP_H_CARD, GDP_H_CARD);
-            lw.gdp_ssm_norm = upload_f32(cw, g.t(p + "ssm_norm.weight"), (size_t) c * GDP_H_CARD * GDP_V, GDP_H_CARD * GDP_V);
+            lw.gdp_wq       = upload_q8_rows(cw, g.t(layer_group(l), p + "attn_q.weight"), c * GDP_H_CARD * GDP_D, GDP_H_CARD * GDP_D);
+            lw.gdp_wk       = upload_q8_gdp_stepped(cw, g.t(layer_group(l), p + "attn_k.weight"), c, GDP_D);
+            lw.gdp_wv       = upload_q8_gdp_stepped(cw, g.t(layer_group(l), p + "attn_v.weight"), c, GDP_V);
+            lw.gdp_wg       = upload_q8_rows(cw, g.t(layer_group(l), p + "attn_gate.weight"), c * GDP_H_CARD * GDP_V, GDP_H_CARD * GDP_V);
+            lw.gdp_wo       = upload_q8_cols(cw, g.t(layer_group(l), p + "attn_output.weight"), c * GDP_H_CARD * GDP_V, GDP_H_CARD * GDP_V);
+            lw.gdp_alpha    = upload_q8_rows(cw, g.t(layer_group(l), p + "ssm_alpha.weight"), c * GDP_H_CARD, GDP_H_CARD);
+            lw.gdp_beta     = upload_q8_gdp_stepped(cw, g.t(layer_group(l), p + "ssm_beta.weight"), c, 1);
+            lw.gdp_conv1d   = upload_gdp_conv1d(cw, g.t(layer_group(l), p + "ssm_conv1d.weight"), c);
+            lw.gdp_ssm_a    = upload_f32(cw, g.t(layer_group(l), p + "ssm_a.weight"), (size_t) c * GDP_H_CARD, GDP_H_CARD);
+            lw.gdp_dt_b     = upload_f32(cw, g.t(layer_group(l), p + "ssm_dt.bias"), (size_t) c * GDP_H_CARD, GDP_H_CARD);
+            lw.gdp_ssm_norm = upload_f32(cw, g.t(layer_group(l), p + "ssm_norm.weight"), (size_t) c * GDP_H_CARD * GDP_V, GDP_H_CARD * GDP_V);
         }
 
         if (lm.ffn_dense > 0 || lm.ffn_exp > 0) {
-            lw.ffn_norm     = upload_f32(cw, g.t(p + "ffn_norm.weight"));
-            lw.hc_ffn_read  = read_hc_vec3(g.t(p + "hc_ffn_read.weight"));
-            lw.hc_ffn_write = read_hc_vec3(g.t(p + "hc_ffn_write.weight"));
-            lw.hc_ffn_mix   = read_hc_mix9(g.t(p + "hc_ffn_mix.weight"));
+            lw.ffn_norm     = upload_f32(cw, g.t(layer_group(l), p + "ffn_norm.weight"));
+            lw.hc_ffn_read  = read_hc_vec3(g.t(layer_group(l), p + "hc_ffn_read.weight"));
+            lw.hc_ffn_write = read_hc_vec3(g.t(layer_group(l), p + "hc_ffn_write.weight"));
+            lw.hc_ffn_mix   = read_hc_mix9(g.t(layer_group(l), p + "hc_ffn_mix.weight"));
         }
 
         if (lm.ffn_dense > 0) {
-            lw.ffn_up   = upload_q8_rows(cw, g.t(p + "ffn_up.weight"), c * FF_DENSE_CARD, FF_DENSE_CARD);
-            lw.ffn_down = upload_q8_cols(cw, g.t(p + "ffn_down.weight"), c * FF_DENSE_CARD, FF_DENSE_CARD);
+            lw.ffn_up   = upload_q8_rows(cw, g.t(layer_group(l), p + "ffn_up.weight"), c * FF_DENSE_CARD, FF_DENSE_CARD);
+            lw.ffn_down = upload_q8_cols(cw, g.t(layer_group(l), p + "ffn_down.weight"), c * FF_DENSE_CARD, FF_DENSE_CARD);
         } else if (lm.ffn_exp > 0) {
-            lw.hc_moe_read      = read_hc_vec3(g.t(p + "hc_moe_read.weight"));
-            lw.ffn_pre_exp_norm = upload_f32(cw, g.t(p + "ffn_pre_exp_norm.weight"));
-            lw.ffn_routed_norm  = upload_f32(cw, g.t(p + "ffn_routed_norm.weight"));
-            lw.ffn_gate_inp     = upload_f32_as_f16(cw, g.t(p + "ffn_gate_inp.weight"), (size_t) NEXP * N);
-            lw.exp_probs_b      = upload_f32(cw, g.t(p + "exp_probs_b.bias"));
-            lw.ffn_latent_down  = upload_q8_rows(cw, g.t(p + "ffn_latent_down.weight"), 0, MOE_LATENT);
-            lw.ffn_latent_up    = upload_q8_rows(cw, g.t(p + "ffn_latent_up.weight"), 0, N);
-            lw.ffn_up_shexp     = upload_q8_rows(cw, g.t(p + "ffn_up_shexp.weight"), c * FF_SH_CARD, FF_SH_CARD);
-            lw.ffn_down_shexp   = upload_q8_cols(cw, g.t(p + "ffn_down_shexp.weight"), c * FF_SH_CARD, FF_SH_CARD);
+            lw.hc_moe_read      = read_hc_vec3(g.t(layer_group(l), p + "hc_moe_read.weight"));
+            lw.ffn_pre_exp_norm = upload_f32(cw, g.t(layer_group(l), p + "ffn_pre_exp_norm.weight"));
+            lw.ffn_routed_norm  = upload_f32(cw, g.t(layer_group(l), p + "ffn_routed_norm.weight"));
+            lw.ffn_gate_inp     = upload_f32_as_f16(cw, g.t(layer_group(l), p + "ffn_gate_inp.weight"), (size_t) NEXP * N);
+            lw.exp_probs_b      = upload_f32(cw, g.t(layer_group(l), p + "exp_probs_b.bias"));
+            lw.ffn_latent_down  = upload_q8_rows(cw, g.t(layer_group(l), p + "ffn_latent_down.weight"), 0, MOE_LATENT);
+            lw.ffn_latent_up    = upload_q8_rows(cw, g.t(layer_group(l), p + "ffn_latent_up.weight"), 0, N);
+            lw.ffn_up_shexp     = upload_q8_rows(cw, g.t(layer_group(l), p + "ffn_up_shexp.weight"), c * FF_SH_CARD, FF_SH_CARD);
+            lw.ffn_down_shexp   = upload_q8_cols(cw, g.t(layer_group(l), p + "ffn_down_shexp.weight"), c * FF_SH_CARD, FF_SH_CARD);
         }
+        g.done(layer_group(l));
     }
 
     // 3. Bidirectional Swap-Pool for Split-MXFP4 routed experts (stays well within AMD TTM GTT cap!)
@@ -523,66 +657,44 @@ void NcModel::load_card(int c, const fnx::Gguf& g, int max_ctx, const fnx::Gguf*
     ck(cudaHostAlloc((void**) &ec.h_ep_up, tbl_bytes, cudaHostAllocPortable), "cudaHostAlloc(h_ep_up)");
     ck(cudaHostAlloc((void**) &ec.h_ep_dn, tbl_bytes, cudaHostAllocPortable), "cudaHostAlloc(h_ep_dn)");
 
-    // Reusable 1.6 MiB pinned staging buffer for direct Split-MXFP4 upload into VRAM or spill pool.
     // Distribute VRAM slots EVENLY across all MoE layers so no layer is 100% spilled!
-    char* stage = nullptr;
-    ck(cudaHostAlloc((void**) &stage, EXP_SLOT_BYTES, cudaHostAllocDefault), "cudaHostAlloc(stage)");
     const int base_per_l = (arch_.n_moe_layers > 0) ? (ec.n_vram_slots / arch_.n_moe_layers) : 0;
     const int rem_l      = (arch_.n_moe_layers > 0) ? (ec.n_vram_slots % arch_.n_moe_layers) : 0;
+    const bool by_prior = env_long("FNX_EXPERT_PRIOR", 0) != 0 && arch_.n_moe_layers == PRIOR_MOE_LAYERS;
+    const std::vector<uint8_t> prior_pick = by_prior ? experts_by_prior(ec.n_vram_slots) : std::vector<uint8_t>();
     int v_cur = 0, h_cur = 0;
-    try {
-        for (int l = 0; l < NL; ++l) {
-            const NcLayerMeta& lm = arch_.layers[l];
-            if (lm.ffn_exp <= 0) continue;
-            const std::string p = "blk." + std::to_string(l) + ".";
-            const fnx::Tensor& t_up = g.t(p + "ffn_up_exps.weight");
-            const fnx::Tensor& t_dn = g.t(p + "ffn_down_exps.weight");
-            if (t_up.type != fnx::T_MXFP4 || t_dn.type != fnx::T_MXFP4) {
-                throw std::runtime_error("nemochonk: expected MXFP4 routed experts in " + p);
+    ExpertPlacer placer;
+    for (int l = 0; l < NL; ++l) {
+        const NcLayerMeta& lm = arch_.layers[l];
+        if (lm.ffn_exp <= 0) continue;
+        const std::string p = "blk." + std::to_string(l) + ".";
+        const int group = expert_group(lm.moe_idx);
+        const ExpertSource src(g.t(group, p + "ffn_up_exps.weight"), g.t(group, p + "ffn_down_exps.weight"), c);
+        const int v_lim = base_per_l + (lm.moe_idx < rem_l ? 1 : 0);
+        const int v0 = v_cur, h0 = h_cur;
+        std::vector<int> in_vram, in_host;
+        for (int e = 0; e < NEXP; ++e) {
+            const int ge = lm.moe_idx * NEXP + e;
+            if ((by_prior ? prior_pick[(size_t) ge] != 0 : e < v_lim) && v_cur < ec.n_vram_slots) {
+                const int vs = v_cur++;
+                in_vram.push_back(e);
+                ec.exp_to_vslot[(size_t) ge] = vs;
+                ec.slot_to_exp[(size_t) vs] = ge;
+                ec.slot_ref[(size_t) vs] = 1;
+                ec.h_ep_up[ge] = ec.d_pool + (size_t) vs * EXP_SLOT_BYTES;
+            } else {
+                const int hs = h_cur++;
+                in_host.push_back(e);
+                ec.exp_to_hslot[(size_t) ge] = hs;
+                ec.h_ep_up[ge] = ec.h_pool_dev + (size_t) hs * EXP_SLOT_BYTES;
             }
-            if (t_up.ne[0] != MOE_LATENT || t_up.ne[1] != FF_EXP || t_up.ne[2] != NEXP ||
-                t_dn.ne[0] != FF_EXP || t_dn.ne[1] != MOE_LATENT || t_dn.ne[2] != NEXP) {
-                throw std::runtime_error("nemochonk: unexpected routed expert tensor shape in " + p);
-            }
-
-            const size_t full_up_exp_bytes = (size_t) FF_EXP * EXP_UP_ROW_BYTES;
-            const size_t full_dn_row_bytes = (size_t) (FF_EXP / QK_MXFP4_NC) * MXFP4_BLOCK_SIZE;
-            const size_t full_dn_exp_bytes = (size_t) MOE_LATENT * full_dn_row_bytes;
-            const size_t dn_col_byte_off   = (size_t) (c * FF_EXP_CARD / QK_MXFP4_NC) * MXFP4_BLOCK_SIZE;
-            const int v_lim = base_per_l + (lm.moe_idx < rem_l ? 1 : 0);
-
-            for (int e = 0; e < NEXP; ++e) {
-                const int ge = lm.moe_idx * NEXP + e;
-                const uint8_t* src_up = t_up.data + (size_t) e * full_up_exp_bytes
-                                                  + (size_t) (c * FF_EXP_CARD) * EXP_UP_ROW_BYTES;
-                const uint8_t* src_dn = t_dn.data + (size_t) e * full_dn_exp_bytes;
-
-                if (e < v_lim && v_cur < ec.n_vram_slots) {
-                    const int vs = v_cur++;
-                    repack_mxfp4_expert_split(src_up, src_dn, full_dn_row_bytes, dn_col_byte_off, stage);
-                    char* d_slot = ec.d_pool + (size_t) vs * EXP_SLOT_BYTES;
-                    ck(cudaMemcpy(d_slot, stage, EXP_SLOT_BYTES, cudaMemcpyHostToDevice), "ecache preload");
-                    ec.exp_to_vslot[(size_t) ge] = vs;
-                    ec.slot_to_exp[(size_t) vs] = ge;
-                    ec.slot_ref[(size_t) vs] = 1;
-                    ec.h_ep_up[ge] = d_slot;
-                    ec.h_ep_dn[ge] = d_slot + EXP_UP_BYTES;
-                } else {
-                    const int hs = h_cur++;
-                    char* h_slot = ec.h_pool + (size_t) hs * EXP_SLOT_BYTES;
-                    repack_mxfp4_expert_split(src_up, src_dn, full_dn_row_bytes, dn_col_byte_off, h_slot);
-                    ec.exp_to_hslot[(size_t) ge] = hs;
-                    char* h_dev = ec.h_pool_dev + (size_t) hs * EXP_SLOT_BYTES;
-                    ec.h_ep_up[ge] = h_dev;
-                    ec.h_ep_dn[ge] = h_dev + EXP_UP_BYTES;
-                }
-            }
+            ec.h_ep_dn[ge] = ec.h_ep_up[ge] + EXP_UP_BYTES;
         }
-    } catch (...) {
-        (void) cudaFreeHost(stage);
-        throw;
+        placer.to_host(src, in_host, ec.h_pool + (size_t) h0 * EXP_SLOT_BYTES);
+        placer.to_vram(src, in_vram, ec.d_pool + (size_t) v0 * EXP_SLOT_BYTES);
+        g.done(group);
     }
-    (void) cudaFreeHost(stage);
+    placer.finish();
 
     ec.d_ep_up_all = static_cast<const char**>(dev_alloc(cw, tbl_bytes));
     ec.d_ep_dn_all = static_cast<const char**>(dev_alloc(cw, tbl_bytes));
@@ -613,7 +725,7 @@ void NcModel::load_card(int c, const fnx::Gguf& g, int max_ctx, const fnx::Gguf*
                  hpool_noncoherent ? "noncoherent-cached" : "coherent-mapped");
 }
 
-void NcModel::load_mtp_card(int c, const fnx::Gguf& mg, int mtp_vram_slots) {
+void NcModel::load_mtp_card(int c, fnx::Stager& mg, int mtp_vram_slots) {
     if constexpr (NCARD != 2) {
         throw std::runtime_error("nemochonk-mtp: native MTP currently requires NCARD == 2");
     }
@@ -622,46 +734,41 @@ void NcModel::load_mtp_card(int c, const fnx::Gguf& mg, int mtp_vram_slots) {
     mw.loaded = true;
     mw.ep_vram_slots = std::max(0, std::min(NEXP, mtp_vram_slots));
 
-    const fnx::Tensor& t_lin = mg.t("mtp.linear.weight");
+    const fnx::Tensor& t_lin = mg.t(0, "mtp.linear.weight");
     if (t_lin.ne[0] != 2 * N || t_lin.ne[1] != N) {
         throw std::runtime_error("nemochonk-mtp: unexpected mtp.linear.weight shape");
     }
 
-    mw.norm_e      = upload_f32(cw, mg.t("mtp.norm_e.weight"));
-    mw.norm_h      = upload_f32(cw, mg.t("mtp.norm_h.weight"));
-    mw.norm_out    = upload_f32(cw, mg.t("mtp.norm.weight"));
+    mw.norm_e      = upload_f32(cw, mg.t(0, "mtp.norm_e.weight"));
+    mw.norm_h      = upload_f32(cw, mg.t(0, "mtp.norm_h.weight"));
+    mw.norm_out    = upload_f32(cw, mg.t(0, "mtp.norm.weight"));
     mw.linear_half = upload_q8_cols(cw, t_lin, c * N, N);
 
-    mw.attn_norm    = upload_f32(cw, mg.t("mtp.0.attn_norm.weight"));
-    mw.mqa_wq       = upload_q8_rows(cw, mg.t("mtp.0.attn_q.weight"), c * N_HEAD_CARD * HD, N_HEAD_CARD * HD);
-    mw.mqa_wk       = upload_q8_rows(cw, mg.t("mtp.0.attn_k.weight"), 0, HD);
-    mw.mqa_wv       = upload_q8_rows(cw, mg.t("mtp.0.attn_v.weight"), 0, HD);
-    mw.mqa_wo       = upload_q8_cols(cw, mg.t("mtp.0.attn_output.weight"), c * N_HEAD_CARD * HD, N_HEAD_CARD * HD);
-    mw.idx_q_norm   = upload_f32(cw, mg.t("mtp.0.indexer_q_norm.weight"));
-    mw.idx_q_norm_b = upload_f32(cw, mg.t("mtp.0.indexer_q_norm.bias"));
-    mw.idx_k_norm   = upload_f32(cw, mg.t("mtp.0.indexer_k_norm.weight"));
-    mw.idx_k_norm_b = upload_f32(cw, mg.t("mtp.0.indexer_k_norm.bias"));
-    mw.idx_wq_b     = upload_q8_rows(cw, mg.t("mtp.0.indexer_wq_b.weight"), 0, IDX_HEADS * IDX_DIM);
-    mw.idx_wk       = upload_q8_rows(cw, mg.t("mtp.0.indexer_wk.weight"), 0, IDX_DIM);
-    mw.idx_proj     = upload_q8_rows(cw, mg.t("mtp.0.indexer_proj.weight"), 0, IDX_HEADS);
+    mw.attn_norm    = upload_f32(cw, mg.t(0, "mtp.0.attn_norm.weight"));
+    mw.mqa_wq       = upload_q8_rows(cw, mg.t(0, "mtp.0.attn_q.weight"), c * N_HEAD_CARD * HD, N_HEAD_CARD * HD);
+    mw.mqa_wk       = upload_q8_rows(cw, mg.t(0, "mtp.0.attn_k.weight"), 0, HD);
+    mw.mqa_wv       = upload_q8_rows(cw, mg.t(0, "mtp.0.attn_v.weight"), 0, HD);
+    mw.mqa_wo       = upload_q8_cols(cw, mg.t(0, "mtp.0.attn_output.weight"), c * N_HEAD_CARD * HD, N_HEAD_CARD * HD);
+    mw.idx_q_norm   = upload_f32(cw, mg.t(0, "mtp.0.indexer_q_norm.weight"));
+    mw.idx_q_norm_b = upload_f32(cw, mg.t(0, "mtp.0.indexer_q_norm.bias"));
+    mw.idx_k_norm   = upload_f32(cw, mg.t(0, "mtp.0.indexer_k_norm.weight"));
+    mw.idx_k_norm_b = upload_f32(cw, mg.t(0, "mtp.0.indexer_k_norm.bias"));
+    mw.idx_wq_b     = upload_q8_rows(cw, mg.t(0, "mtp.0.indexer_wq_b.weight"), 0, IDX_HEADS * IDX_DIM);
+    mw.idx_wk       = upload_q8_rows(cw, mg.t(0, "mtp.0.indexer_wk.weight"), 0, IDX_DIM);
+    mw.idx_proj     = upload_q8_rows(cw, mg.t(0, "mtp.0.indexer_proj.weight"), 0, IDX_HEADS);
 
-    mw.ffn_norm         = upload_f32(cw, mg.t("mtp.0.ffn_norm.weight"));
-    mw.ffn_pre_exp_norm = upload_f32(cw, mg.t("mtp.0.ffn_pre_exp_norm.weight"));
-    mw.ffn_routed_norm  = upload_f32(cw, mg.t("mtp.0.ffn_routed_norm.weight"));
-    mw.ffn_gate_inp     = upload_f32_as_f16(cw, mg.t("mtp.0.ffn_gate_inp.weight"), (size_t) NEXP * N);
-    mw.exp_probs_b      = upload_f32(cw, mg.t("mtp.0.exp_probs_b.bias"));
-    mw.ffn_latent_down  = upload_q8_rows(cw, mg.t("mtp.0.ffn_latent_down.weight"), 0, MOE_LATENT);
-    mw.ffn_latent_up    = upload_q8_rows(cw, mg.t("mtp.0.ffn_latent_up.weight"), 0, N);
-    mw.ffn_up_shexp     = upload_q8_rows(cw, mg.t("mtp.0.ffn_up_shexp.weight"), c * FF_SH_CARD, FF_SH_CARD);
-    mw.ffn_down_shexp   = upload_q8_cols(cw, mg.t("mtp.0.ffn_down_shexp.weight"), c * FF_SH_CARD, FF_SH_CARD);
+    mw.ffn_norm         = upload_f32(cw, mg.t(0, "mtp.0.ffn_norm.weight"));
+    mw.ffn_pre_exp_norm = upload_f32(cw, mg.t(0, "mtp.0.ffn_pre_exp_norm.weight"));
+    mw.ffn_routed_norm  = upload_f32(cw, mg.t(0, "mtp.0.ffn_routed_norm.weight"));
+    mw.ffn_gate_inp     = upload_f32_as_f16(cw, mg.t(0, "mtp.0.ffn_gate_inp.weight"), (size_t) NEXP * N);
+    mw.exp_probs_b      = upload_f32(cw, mg.t(0, "mtp.0.exp_probs_b.bias"));
+    mw.ffn_latent_down  = upload_q8_rows(cw, mg.t(0, "mtp.0.ffn_latent_down.weight"), 0, MOE_LATENT);
+    mw.ffn_latent_up    = upload_q8_rows(cw, mg.t(0, "mtp.0.ffn_latent_up.weight"), 0, N);
+    mw.ffn_up_shexp     = upload_q8_rows(cw, mg.t(0, "mtp.0.ffn_up_shexp.weight"), c * FF_SH_CARD, FF_SH_CARD);
+    mw.ffn_down_shexp   = upload_q8_cols(cw, mg.t(0, "mtp.0.ffn_down_shexp.weight"), c * FF_SH_CARD, FF_SH_CARD);
 
-    const fnx::Tensor& t_up = mg.t("mtp.0.ffn_up_exps.weight");
-    const fnx::Tensor& t_dn = mg.t("mtp.0.ffn_down_exps.weight");
-    if (t_up.type != fnx::T_MXFP4 || t_dn.type != fnx::T_MXFP4 ||
-        t_up.ne[0] != MOE_LATENT || t_up.ne[1] != FF_EXP || t_up.ne[2] != NEXP ||
-        t_dn.ne[0] != FF_EXP || t_dn.ne[1] != MOE_LATENT || t_dn.ne[2] != NEXP) {
-        throw std::runtime_error("nemochonk: unexpected MTP routed expert tensor shape/type");
-    }
+    mg.done(0);
+    const ExpertSource src(mg.t(1, "mtp.0.ffn_up_exps.weight"), mg.t(1, "mtp.0.ffn_down_exps.weight"), c);
 
     const int h_cnt = NEXP - mw.ep_vram_slots;
     if (mw.ep_vram_slots > 0) {
@@ -682,40 +789,19 @@ void NcModel::load_mtp_card(int c, const fnx::Gguf& mg, int mtp_vram_slots) {
     }
 
     std::vector<const char*> h_up(NEXP), h_dn(NEXP);
-    char* stage = nullptr;
-    if (mw.ep_vram_slots > 0) {
-        ck(cudaHostAlloc((void**) &stage, EXP_SLOT_BYTES, cudaHostAllocDefault), "cudaHostAlloc(mtp_stage)");
+    std::vector<int> in_vram, in_host;
+    for (int e = 0; e < NEXP; ++e) {
+        const bool v = e < mw.ep_vram_slots;
+        (v ? in_vram : in_host).push_back(e);
+        h_up[(size_t) e] = v ? mw.ep_vpool + (size_t) e * EXP_SLOT_BYTES
+                             : mw.ep_hpool_dev + (size_t) (e - mw.ep_vram_slots) * EXP_SLOT_BYTES;
+        h_dn[(size_t) e] = h_up[(size_t) e] + EXP_UP_BYTES;
     }
-    const size_t full_up_exp_bytes = (size_t) FF_EXP * EXP_UP_ROW_BYTES;
-    const size_t full_dn_row_bytes = (size_t) (FF_EXP / QK_MXFP4_NC) * MXFP4_BLOCK_SIZE;
-    const size_t full_dn_exp_bytes = (size_t) MOE_LATENT * full_dn_row_bytes;
-    const size_t dn_col_byte_off   = (size_t) (c * FF_EXP_CARD / QK_MXFP4_NC) * MXFP4_BLOCK_SIZE;
-
-    try {
-        for (int e = 0; e < NEXP; ++e) {
-            const uint8_t* src_up = t_up.data + (size_t) e * full_up_exp_bytes
-                                              + (size_t) (c * FF_EXP_CARD) * EXP_UP_ROW_BYTES;
-            const uint8_t* src_dn = t_dn.data + (size_t) e * full_dn_exp_bytes;
-            if (e < mw.ep_vram_slots) {
-                repack_mxfp4_expert_split(src_up, src_dn, full_dn_row_bytes, dn_col_byte_off, stage);
-                char* d_slot = mw.ep_vpool + (size_t) e * EXP_SLOT_BYTES;
-                ck(cudaMemcpy(d_slot, stage, EXP_SLOT_BYTES, cudaMemcpyHostToDevice), "mtp vram exp");
-                h_up[(size_t) e] = d_slot;
-                h_dn[(size_t) e] = d_slot + EXP_UP_BYTES;
-            } else {
-                const int hs = e - mw.ep_vram_slots;
-                char* h_slot = mw.ep_hpool + (size_t) hs * EXP_SLOT_BYTES;
-                repack_mxfp4_expert_split(src_up, src_dn, full_dn_row_bytes, dn_col_byte_off, h_slot);
-                char* h_dev = mw.ep_hpool_dev + (size_t) hs * EXP_SLOT_BYTES;
-                h_up[(size_t) e] = h_dev;
-                h_dn[(size_t) e] = h_dev + EXP_UP_BYTES;
-            }
-        }
-    } catch (...) {
-        if (stage) (void) cudaFreeHost(stage);
-        throw;
-    }
-    if (stage) (void) cudaFreeHost(stage);
+    ExpertPlacer placer;
+    placer.to_host(src, in_host, mw.ep_hpool);
+    placer.to_vram(src, in_vram, mw.ep_vpool);
+    placer.finish();
+    mg.done(1);
 
     const size_t tbl_bytes = (size_t) NEXP * sizeof(const char*);
     mw.d_ep_up = static_cast<const char**>(dev_alloc(cw, tbl_bytes));
@@ -769,7 +855,6 @@ NcModel::NcModel(const std::string& gguf_path, const int devs[NCARD], int max_ct
         }
         ck(cudaSetDevice(devs[0]), "cudaSetDevice(0)");
         ck(cudaHostAlloc((void**) &embd_host_, embd.nbytes, cudaHostAllocMapped | cudaHostAllocPortable), "cudaHostAlloc(token_embd)");
-        std::memcpy(embd_host_, embd.data, embd.nbytes);
 
         for (int c = 0; c < NCARD; ++c) {
             cards_[c].dev = devs[c];
@@ -779,22 +864,33 @@ NcModel::NcModel(const std::string& gguf_path, const int devs[NCARD], int max_ct
             embd_dev_ptr_[c] = static_cast<const uint8_t*>(dp);
         }
 
-        // Load both cards in parallel (mutex protects exception capture)
+        // Load both cards in parallel (mutex protects exception capture). Both take their parts from the same read of the file.
+        const auto t0 = std::chrono::steady_clock::now();
+        fnx::Stager stage(g, model_groups(g, arch_), NCARD, 2);
+        std::unique_ptr<fnx::Stager> mtp_stage;
+        if (mtp_g) mtp_stage = std::make_unique<fnx::Stager>(*mtp_g, mtp_groups(*mtp_g), NCARD, 1);
         std::vector<std::thread> ths;
         std::mutex err_mu;
         std::exception_ptr err;
         for (int c = 0; c < NCARD; ++c) {
             ths.emplace_back([&, c]() {
                 try {
-                    load_card(c, g, max_ctx, mtp_g.get());
+                    load_card(c, stage, max_ctx, mtp_stage.get());
                 } catch (...) {
-                    std::lock_guard<std::mutex> lk(err_mu);
-                    if (!err) err = std::current_exception();
+                    {
+                        std::lock_guard<std::mutex> lk(err_mu);
+                        if (!err) err = std::current_exception();
+                    }
+                    stage.abort("another card failed");   // or it would wait for this card's done()
+                    if (mtp_stage) mtp_stage->abort("another card failed");
                 }
             });
         }
         for (auto& th : ths) th.join();
         if (err) std::rethrow_exception(err);
+        std::fprintf(stderr, "nemochonk: weights placed in %.1f s (%.1f GB from the disk, %.1f GB from the page cache, %.1f s of reading)\n",
+                     std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count(),
+                     (double) stage.disk_bytes() / 1e9, (double) stage.cache_bytes() / 1e9, stage.read_seconds());
     } catch (...) {
         cleanup_resources();
         throw;
@@ -953,6 +1049,8 @@ void NcModel::record_prefill_hits(int c, int moe_idx, const int32_t* topk_ids, i
         if (vs >= 0) {
             ec.slot_ref[(size_t) vs] = 1;
             ++h;
+        } else if (ec.lent_slot(ge) >= 0) {
+            ++h;
         } else {
             ++m;
         }
@@ -1000,6 +1098,9 @@ void NcModel::finish_decode_step(int c, const int32_t* step_topk, void* stream_v
             if (vs >= 0) {
                 ec.slot_ref[(size_t) vs] = 2;  // protect from eviction in this step
                 if (n_pinned < MAX_STEP_SLOTS) pinned_slots[n_pinned++] = vs;
+                if (ec.exp_hits[(size_t) ge] < 65000) ec.exp_hits[(size_t) ge]++;
+                ++step_hits;
+            } else if (ec.lent_slot(ge) >= 0) {
                 if (ec.exp_hits[(size_t) ge] < 65000) ec.exp_hits[(size_t) ge]++;
                 ++step_hits;
             } else {
@@ -1107,12 +1208,72 @@ void NcModel::finish_decode_step(int c, const int32_t* step_topk, void* stream_v
     }
 }
 
+void NcModel::resize_lent(int c, int n_slots) {
+    NcExpertCache& ec = cards_[c].ecache;
+    int given_back = 0;
+    for (size_t ls = (size_t) std::max(0, n_slots); ls < ec.lent_to_exp.size(); ++ls) {
+        const int ge = ec.lent_to_exp[ls];
+        if (ge < 0) continue;
+        char* h_dev = ec.h_pool_dev + (size_t) ec.exp_to_hslot[(size_t) ge] * EXP_SLOT_BYTES;
+        ec.exp_to_lent[(size_t) ge] = -1;
+        ec.h_ep_up[ge] = h_dev;
+        ec.h_ep_dn[ge] = h_dev + EXP_UP_BYTES;
+        ++given_back;
+    }
+    ec.lent_to_exp.resize((size_t) std::max(0, n_slots), -1);
+    if (given_back == 0) return;
+    ec.n_lent_used.fetch_sub(given_back);
+    const size_t tbl_bytes = (size_t) ec.total_experts * sizeof(const char*);
+    ck(cudaMemcpy(ec.d_ep_up_all, ec.h_ep_up, tbl_bytes, cudaMemcpyHostToDevice), "lent ptrs up");
+    ck(cudaMemcpy(ec.d_ep_dn_all, ec.h_ep_dn, tbl_bytes, cudaMemcpyHostToDevice), "lent ptrs dn");
+}
+
+void NcModel::fill_lent(int c, void* stream_void) {
+    NcExpertCache& ec = cards_[c].ecache;
+    std::vector<int> empty, cands;
+    for (size_t ls = 0; ls < ec.lent_to_exp.size(); ++ls) {
+        if (ec.lent_to_exp[ls] < 0) empty.push_back((int) ls);
+    }
+    if (empty.empty()) return;
+    for (int ge = 0; ge < ec.total_experts; ++ge) {
+        if (ec.exp_to_hslot[(size_t) ge] >= 0 && ec.lent_slot(ge) < 0) cands.push_back(ge);
+    }
+    const bool prior = arch_.n_moe_layers == PRIOR_MOE_LAYERS;
+    const size_t n = std::min(empty.size(), cands.size());
+    std::partial_sort(cands.begin(), cands.begin() + (ptrdiff_t) n, cands.end(), [&](int a, int b) {
+        if (ec.exp_hits[(size_t) a] != ec.exp_hits[(size_t) b]) return ec.exp_hits[(size_t) a] > ec.exp_hits[(size_t) b];
+        if (prior && ROUTING_PRIOR[a] != ROUTING_PRIOR[b]) return ROUTING_PRIOR[a] > ROUTING_PRIOR[b];
+        return a < b;
+    });
+    cudaStream_t st = static_cast<cudaStream_t>(stream_void);
+    for (size_t i = 0; i < n; ++i) {   // the most used ones first: the KV cache takes the last slots back first
+        const int ge = cands[i], ls = empty[i];
+        char* d_slot = ec.lent_pool + (size_t) ls * EXP_SLOT_BYTES;
+        ck(cudaMemcpyAsync(d_slot, ec.h_pool + (size_t) ec.exp_to_hslot[(size_t) ge] * EXP_SLOT_BYTES, EXP_SLOT_BYTES,
+                           cudaMemcpyHostToDevice, st), "lent slot H2D");
+        ec.lent_to_exp[(size_t) ls] = ge;
+        ec.exp_to_lent[(size_t) ge] = ls;
+        ec.h_ep_up[ge] = d_slot;
+        ec.h_ep_dn[ge] = d_slot + EXP_UP_BYTES;
+    }
+    ec.n_lent_used.fetch_add((int) n);
+    const size_t tbl_bytes = (size_t) ec.total_experts * sizeof(const char*);
+    ck(cudaMemcpyAsync(ec.d_ep_up_all, ec.h_ep_up, tbl_bytes, cudaMemcpyHostToDevice, st), "lent ptrs up");
+    ck(cudaMemcpyAsync(ec.d_ep_dn_all, ec.h_ep_dn, tbl_bytes, cudaMemcpyHostToDevice, st), "lent ptrs dn");
+    ck(cudaStreamSynchronize(st), "lent fill sync");
+}
+
 void NcModel::promote_hot_from_prefill(int c, const uint32_t* pf_hist, void* stream_void) {
     NcExpertCache& ec = cards_[c].ecache;
     if (!pf_hist || ec.total_experts <= 0 || ec.n_vram_slots <= 0 ||
         ec.n_vram_slots >= ec.total_experts || ec.free_hslot < 0 || !ec.promote_on) {
         return;
     }
+    for (int ge = 0; ge < ec.total_experts; ++ge) {
+        const uint32_t nv = (uint32_t) ec.exp_hits[(size_t) ge] + std::min<uint32_t>(pf_hist[ge], 64u);
+        ec.exp_hits[(size_t) ge] = (uint16_t) std::min<uint32_t>(nv, 65000u);
+    }
+    fill_lent(c, stream_void);
     const int max_pf_swaps = (int) std::max<long>(0, env_long("FNX_PREFILL_MAX_SWAPS", 2048));
     if (max_pf_swaps == 0) return;
     const uint32_t min_pf_hits = (uint32_t) std::max<long>(2, env_long("FNX_PREFILL_MIN_HITS", 2));
@@ -1124,13 +1285,8 @@ void NcModel::promote_hot_from_prefill(int c, const uint32_t* pf_hist, void* str
     v_cands.reserve((size_t) ec.n_vram_slots);
 
     for (int ge = 0; ge < ec.total_experts; ++ge) {
-        const uint32_t add = std::min<uint32_t>(pf_hist[ge], 64u);
-        if (add > 0) {
-            const uint32_t nv = (uint32_t) ec.exp_hits[(size_t) ge] + add;
-            ec.exp_hits[(size_t) ge] = (uint16_t) std::min<uint32_t>(nv, 65000u);
-        }
         if (ec.exp_to_hslot[(size_t) ge] >= 0) {
-            if (pf_hist[ge] >= min_pf_hits) h_cands.push_back(ge);
+            if (pf_hist[ge] >= min_pf_hits && ec.lent_slot(ge) < 0) h_cands.push_back(ge);
         } else if (ec.exp_to_vslot[(size_t) ge] >= 0) {
             v_cands.push_back(ge);
         }

@@ -2,6 +2,7 @@
 #include "nc_engine.hpp"
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <cmath>
 #include <cstdio>
@@ -40,6 +41,12 @@ inline void cpu_pause() {
 #if defined(__x86_64__) || defined(_M_X64)
     __builtin_ia32_pause();
 #endif
+}
+
+std::string card_error_text(uint32_t bits) {
+    const std::string tail = " (error bits=" + std::to_string(bits) + ")";
+    if (bits & 2u) return "nemochonk: the CPU experts did not answer the GPU in time" + tail;
+    return "nemochonk: peer allreduce failed: the other card did not answer in time" + tail;
 }
 
 int env_int_clamped(const char* name, int def, int lo, int hi) {
@@ -202,6 +209,8 @@ struct NcEngine::CardState {
     std::vector<int8_t*>   k_idx_cache_q;
     std::vector<uint16_t*> k_idx_cache_d;
     std::vector<ElasticBuf> kv_elastic;
+    Q8Split draft_moved{};   // card 1: a copy of the shortlist rows it computes for card 0
+    ElasticBuf lent_buf;   // backs NcExpertCache::lent_pool; lent_buf + kv_elastic never map more than the full KV
 
     // Phase 3: Lock-free coherent mailbox + AVX-512 VNNI CPU expert worker pool
     CpuMoeMailbox* h_cpu_mb      = nullptr;
@@ -319,6 +328,7 @@ NcEngine::NcEngine(NcModel& model, int max_ctx) : model_(model), max_ctx_(max_ct
         throw std::runtime_error("nemochonk: max_ctx must be positive");
     }
     prefill_chunk_ = env_int_clamped("FNX_PREFILL_CHUNK", PREFILL_MAX_B, 1, PREFILL_MAX_B);
+    mtp_split_head_ = NCARD == 2 && env_int_clamped("FNX_MTP_SPLIT_HEAD", 0, 0, 1) != 0;
     verify_prof_   = (env_int_clamped("FNX_VERIFY_PROF", 0, 0, 1) != 0);
     two_stage_idx_ = (env_int_clamped("FNX_IDX_TWO_STAGE", 0, 0, 1) != 0);
     moe_pf_i8_     = (env_int_clamped("FNX_MOE_PF_I8", 0, 0, 1) != 0);
@@ -338,6 +348,8 @@ NcEngine::NcEngine(NcModel& model, int max_ctx) : model_(model), max_ctx_(max_ct
                 if (!ElasticBuf::supported(model_.card(c).dev)) { all_ok = false; break; }
             }
             elastic_kv_ = all_ok;
+            kv_lend_ = all_ok && env_int_clamped("FNX_KV_LEND", 0, 0, 1) != 0;
+            kv_lend_reserve_b_ = (size_t) env_int_clamped("FNX_KV_LEND_RESERVE_MIB", 256, 0, 8192) << 20;
         }
     }
 #endif
@@ -360,7 +372,7 @@ NcEngine::NcEngine(NcModel& model, int max_ctx) : model_(model), max_ctx_(max_ct
         std::string why;
         const PeerDecision pd = peer_decide(std::getenv("FNX_PEER"), PEER_DEFAULT_ON,
                                             [&](std::string& w) { return peer_enable_and_probe(devs, w); });
-        peer_on_ = pd.use;
+        peer_on_ = pd.use && NCARD == 2;  // the push kernels exchange between exactly two cards; more use host memory
         if (!pd.line.empty()) std::fprintf(stderr, "nemochonk: %s\n", pd.line.c_str());
     }
 #endif
@@ -689,6 +701,18 @@ NcEngine::NcEngine(NcModel& model, int max_ctx) : model_(model), max_ctx_(max_ct
         workers_[c] = std::thread(&NcEngine::worker_loop, this, c);
     }
     reset();
+    for (int c = 0; kv_lend_ && c < NCARD; ++c) {
+        CardState& st = *cs_[c];
+        NcExpertCache& ec = model_.card(c).ecache;
+        if (!st.lent_buf.reserve(st.dev, kv_bytes_for(max_ctx_))) continue;
+        ck(cudaSetDevice(st.dev), "cudaSetDevice(lend)");
+        ec.lent_pool = reinterpret_cast<char*>(st.lent_buf.base());
+        ec.exp_to_lent.assign((size_t) ec.total_experts, -1);
+        grow_lent(c);
+        model_.fill_lent(c, st.stream);
+        std::fprintf(stderr, "nemochonk: card %d lends unused KV memory to %d more experts (%.2f GiB)\n",
+                     c, ec.n_lent_used.load(), (double) st.lent_buf.mapped_bytes() / (1024.0 * 1024.0 * 1024.0));
+    }
 }
 
 NcEngine::~NcEngine() {
@@ -703,6 +727,17 @@ NcEngine::~NcEngine() {
     for (int c = 0; c < NCARD; ++c) {
         if (workers_[c].joinable()) workers_[c].join();
     }
+    for (int c = 0; c < NCARD; ++c) {   // the model outlives this engine and must not point into its lent memory
+        NcExpertCache& ec = model_.card(c).ecache;
+        if (!cs_[c]->lent_buf.valid()) continue;
+        try {
+            shrink_lent(c, 0);
+        } catch (const std::exception& e) {
+            std::fprintf(stderr, "nemochonk: card %d: returning the lent memory failed: %s\n", c, e.what());
+        }
+        ec.exp_to_lent.clear();
+        ec.lent_pool = nullptr;
+    }
     for (int c = 0; c < NCARD; ++c) {
         if (ar_in_[c]) (void) cudaFreeHost(ar_in_[c]);
     }
@@ -713,6 +748,9 @@ NcEngine::~NcEngine() {
 
 #ifdef FNX_NC_FAULT_INJECT
 std::atomic<bool> g_fault_card1_forward{false};
+std::atomic<bool> g_fault_prefix_save{false};
+std::atomic<bool> g_fault_cpu_stall{false};
+std::vector<float> g_test_idx_w;
 #endif
 
 void NcEngine::worker_loop(int c) {
@@ -781,6 +819,7 @@ void NcEngine::worker_loop(int c) {
                     const size_t hb = (size_t) model_.arch().n_moe_layers * NEXP * sizeof(uint32_t);
                     ck(cudaMemcpyAsync(st.h_pf_hist, st.moe_pf_hist, hb, cudaMemcpyDeviceToHost, st.stream), "pf_hist D2H");
                     ck(cudaStreamSynchronize(st.stream), "pf_hist sync");
+                    if (kv_lend_) grow_lent(c);
                     model_.promote_hot_from_prefill(c, st.h_pf_hist, st.stream);
                     ck(cudaMemsetAsync(st.moe_pf_hist, 0, hb, st.stream), "zero pf_hist");
                     ck(cudaStreamSynchronize(st.stream), "pf promote sync");
@@ -1283,7 +1322,7 @@ void NcEngine::run_forward_decode_body(int c, bool long_ctx, bool need_logits) {
                 k_mxfp4_moe_down_q8_decode_10<<<dim3((unsigned) ((MOE_LATENT + 7) / 8), TOPK), 128, 0, s>>>(
                     lw.d_ep_dn, topk_id_ptr, st.d_topk_w, st.moe_h_xq, st.moe_h_xd, st.moe_dn_part, hpd + EXP_UP_BYTES, hpb);
                 k_cpu_moe_wait_accum<<<1, 256, 0, s>>>(
-                    st.d_cpu_mb, st.d_cpu_seq, st.d_cpu_n_miss, st.moe_dn_part);
+                    st.d_cpu_mb, st.d_cpu_seq, st.d_cpu_n_miss, st.moe_dn_part, st.d_ar_err);
             } else {
                 k_mxfp4_moe_up_relu2_q8_out_decode<<<dim3((unsigned) (FF_EXP_CARD / 32), TOPK), 256, 0, s>>>(
                     lw.d_ep_up, topk_id_ptr, st.moe_lat_xq, st.moe_lat_xd, st.moe_h_xq, st.moe_h_xd);
@@ -1633,7 +1672,7 @@ void NcEngine::run_forward_verify_body(int c, bool long_ctx, bool full_logits) {
                 k_mxfp4_moe_down_q8_batch_10<B_VAL><<<dim3((unsigned) (MOE_LATENT / 8), (unsigned) (B_VAL * TOPK)), 128, 0, s>>>(
                     lw.d_ep_dn, st.d_topk_id, st.d_topk_w, st.moe_h_xq, st.moe_h_xd, v_part_dn, hpd + EXP_UP_BYTES, hpb);
                 k_cpu_moe_wait_accum<<<1, 256, 0, s>>>(
-                    st.d_cpu_mb, st.d_cpu_seq, st.d_cpu_n_miss, v_part_dn);
+                    st.d_cpu_mb, st.d_cpu_seq, st.d_cpu_n_miss, v_part_dn, st.d_ar_err);
             } else {
                 k_mxfp4_moe_up_relu2_q8_out_batch<B_VAL><<<dim3((unsigned) (FF_EXP_CARD / 32), (unsigned) (B_VAL * TOPK)), 256, 0, s>>>(
                     lw.d_ep_up, st.d_topk_id, st.moe_lat_xq, st.moe_lat_xd, st.moe_h_xq, st.moe_h_xd);
@@ -1763,7 +1802,7 @@ void NcEngine::run_forward_card(int c, const int32_t* tokens, int B, int pos0, b
             const uint32_t eb = *st.h_ar_err;
             std::fprintf(stderr, "nemochonk: card %d peer allreduce error bits=0x%x (call_id=%u, B=%d, pos0=%d)\n",
                          c, eb, (eb >> 8) ? ((eb >> 8) - 1u) : 0u, 1, pos0);
-            throw std::runtime_error("nemochonk: peer allreduce error bits=" + std::to_string(eb));
+            throw std::runtime_error(card_error_text(eb));
         }
         if (arch.n_moe_layers > 0) {
             model_.finish_decode_step(c, st.h_step_topk, st.swap_stream);
@@ -1834,11 +1873,11 @@ void NcEngine::run_forward_card(int c, const int32_t* tokens, int B, int pos0, b
             prof_verify_calls_++;
             st.prof_ev_n = 0;
         }
-        if (peer_on_ && *st.h_ar_err != 0) {
+        if (*st.h_ar_err != 0) {
             const uint32_t eb = *st.h_ar_err;
             std::fprintf(stderr, "nemochonk: card %d peer allreduce error bits=0x%x (call_id=%u, B=%d, pos0=%d)\n",
                          c, eb, (eb >> 8) ? ((eb >> 8) - 1u) : 0u, B, pos0);
-            throw std::runtime_error("nemochonk: peer allreduce error bits=" + std::to_string(eb));
+            throw std::runtime_error(card_error_text(eb));
         }
         if (arch.n_moe_layers > 0) {
             model_.finish_decode_step(c, st.h_step_topk, st.swap_stream, B);
@@ -1946,7 +1985,13 @@ void NcEngine::run_forward_card(int c, const int32_t* tokens, int B, int pos0, b
                     st.cur, lw.idx_q_norm, lw.idx_q_norm_b, N, arch.ln_eps, st.idx_q_in);
                 gemm_q8s(st, lw.idx_wq_b, st.idx_q_in, st.idx_q, N, IDX_HEADS * IDX_DIM, B, IDX_HEADS * IDX_DIM, 0, 1.0f, false, false);
                 constexpr float IDX_W_SCALE = 0.04419417382415922f; // 1 / sqrt(4 * 128 = 512)
-                gemm_q8s(st, lw.idx_proj, st.cur, st.idx_w, N, IDX_HEADS, B, IDX_HEADS, 0, IDX_W_SCALE, false, false, (B == 1), false);
+                gemm_q8s(st, lw.idx_proj, st.cur, st.idx_w, N, IDX_HEADS, B, IDX_HEADS, 0, IDX_W_SCALE, false, false);
+#ifdef FNX_NC_FAULT_INJECT
+                if (c == 0 && !g_test_idx_w.empty()) {
+                    ck(cudaStreamSynchronize(s), "test idx_w sync");
+                    ck(cudaMemcpy(g_test_idx_w.data() + (size_t) ai * IDX_HEADS, st.idx_w, IDX_HEADS * sizeof(float), cudaMemcpyDeviceToHost), "test idx_w");
+                }
+#endif
 
                 for (int t0 = 0; t0 < B; t0 += IDX_SUB_B) {
                     const int sub = std::min(IDX_SUB_B, B - t0);
@@ -2276,7 +2321,7 @@ void NcEngine::run_forward_card(int c, const int32_t* tokens, int B, int pos0, b
         const uint32_t eb = *st.h_ar_err;
         std::fprintf(stderr, "nemochonk: card %d peer allreduce error bits=0x%x (call_id=%u, B=%d, pos0=%d)\n",
                      c, eb, (eb >> 8) ? ((eb >> 8) - 1u) : 0u, B, pos0);
-        throw std::runtime_error("nemochonk: peer allreduce error bits=" + std::to_string(eb));
+        throw std::runtime_error(card_error_text(eb));
     }
 #endif
 
@@ -2297,6 +2342,7 @@ void NcEngine::reset() {
     bar_.reset_abort();
     ar_resync_ = dirty_state_;
     if (ar_resync_) ++ar_epoch_;
+    dirty_state_ = true;  // until the cards are clean: a throw below must not leave the old history reusable
     dispatch_cmd(Cmd::Reset);
     if (worker_err_) std::rethrow_exception(worker_err_);
     pos_ = 0;
@@ -2308,11 +2354,9 @@ void NcEngine::reset() {
     }
 }
 
-void NcEngine::ensure_kv_mapped(int min_tokens) {
-    if (!elastic_kv_ || min_tokens <= 0) return;
-    if (min_tokens > max_ctx_) min_tokens = max_ctx_;
-    const size_t n_t = (size_t) min_tokens;
-    const size_t bytes[6] = {
+static std::array<size_t, 6> kv_layer_bytes(int n_tokens) {   // in the order of CardState::kv_elastic
+    const size_t n_t = (size_t) n_tokens;
+    return {
         n_t * HD,
         n_t * (HD / 32) * sizeof(uint16_t),
         n_t * HD,
@@ -2320,17 +2364,71 @@ void NcEngine::ensure_kv_mapped(int min_tokens) {
         n_t * IDX_DIM,
         n_t * (IDX_DIM / 32) * sizeof(uint16_t),
     };
+}
+
+size_t NcEngine::kv_bytes_for(int n_tokens) const {
+    const size_t cs = ElasticBuf::chunk_size();
+    size_t total = 0;
+    for (size_t b : kv_layer_bytes(std::min(n_tokens, max_ctx_))) total += (b + cs - 1) / cs * cs;
+    return total * (size_t) model_.arch().n_attn_layers;
+}
+
+void NcEngine::ensure_kv_mapped(int min_tokens) {
+    if (!elastic_kv_ || min_tokens <= 0) return;
+    if (min_tokens > max_ctx_) min_tokens = max_ctx_;
+    const auto bytes = kv_layer_bytes(min_tokens);
     const int n_attn = model_.arch().n_attn_layers;
     for (int c = 0; c < NCARD; ++c) {
         CardState& st = *cs_[c];
-        for (int a = 0; a < n_attn; ++a) {
-            for (int k = 0; k < 6; ++k) {
-                if (!st.kv_elastic[(size_t) a * 6 + k].ensure(bytes[k])) {
-                    throw std::runtime_error("nemochonk: ElasticBuf::ensure failed at tokens=" + std::to_string(min_tokens));
+        auto map_all = [&]() {
+            for (int a = 0; a < n_attn; ++a) {
+                for (int k = 0; k < 6; ++k) {
+                    if (!st.kv_elastic[(size_t) a * 6 + k].ensure(bytes[(size_t) k])) return false;
                 }
             }
+            return true;
+        };
+        if (st.lent_buf.mapped_bytes() > 0) shrink_lent(c, kv_bytes_for(max_ctx_) - kv_bytes_for(min_tokens));
+        if (map_all()) continue;
+        if (st.lent_buf.mapped_bytes() > 0) {
+            shrink_lent(c, 0);
+            if (map_all()) continue;
         }
+        throw std::runtime_error("nemochonk: ElasticBuf::ensure failed at tokens=" + std::to_string(min_tokens));
     }
+}
+
+void NcEngine::shrink_lent(int c, size_t max_bytes) {
+    CardState& st = *cs_[c];
+    if (st.lent_buf.mapped_bytes() <= max_bytes) return;
+    const size_t cs = ElasticBuf::chunk_size();
+    const size_t keep = max_bytes / cs * cs;
+    ck(cudaSetDevice(st.dev), "lent shrink dev");
+    ck(cudaStreamSynchronize(st.swap_stream), "lent shrink swap sync");   // swaps write the pointer tables too
+    ck(cudaStreamSynchronize(st.stream), "lent shrink sync");
+    model_.resize_lent(c, (int) (keep / EXP_SLOT_BYTES));
+    st.lent_buf.trim(keep);
+}
+
+void NcEngine::grow_lent(int c) {
+    CardState& st = *cs_[c];
+    if (!st.lent_buf.valid()) return;
+    const NcExpertCache& ec = model_.card(c).ecache;
+    size_t kv_mapped = 0;
+    for (const auto& eb : st.kv_elastic) kv_mapped += eb.mapped_bytes();
+    const size_t kv_need  = std::max(kv_mapped, kv_bytes_for(kv_plan_tokens_));
+    const size_t kv_full  = kv_bytes_for(max_ctx_);
+    const size_t mapped   = st.lent_buf.mapped_bytes();
+    size_t free_b = 0, total_b = 0;
+    ck(cudaMemGetInfo(&free_b, &total_b), "lent grow meminfo");
+    const size_t kv_to_come = kv_need - kv_mapped;
+    const size_t room = (free_b > kv_lend_reserve_b_ + kv_to_come) ? free_b - kv_lend_reserve_b_ - kv_to_come : 0;
+    const size_t host_experts = (size_t) (ec.total_experts - ec.n_vram_slots) * EXP_SLOT_BYTES;
+    const size_t cs = ElasticBuf::chunk_size();
+    const size_t target = std::min({kv_full - kv_need, mapped + room, host_experts}) / cs * cs;
+    if (target <= mapped) return;
+    (void) st.lent_buf.ensure(target);   // less than asked is fine
+    model_.resize_lent(c, (int) (st.lent_buf.mapped_bytes() / EXP_SLOT_BYTES));
 }
 
 uint64_t NcEngine::cpu_experts_done() const {
@@ -2370,7 +2468,11 @@ const float* NcEngine::forward_batch(const int* token_ids, int B, bool compute_l
     cur_pos_         = pos_;
     cur_need_logits_ = compute_logits_last;
     cur_ckpt_off_    = ckpt_off;
-    if (cpu_experts_ && B == 1) {
+    if (cpu_experts_ && B == 1
+#ifdef FNX_NC_FAULT_INJECT
+        && !g_fault_cpu_stall.exchange(false)
+#endif
+    ) {
         for (int c = 0; c < NCARD; ++c) cs_[c]->cpu_worker.set_active(true);
     }
     dispatch_cmd(Cmd::Forward);
@@ -2561,6 +2663,8 @@ int NcEngine::eval_prompt(const std::vector<int>& tokens,
     }
 
     const int total = (int) tokens.size();
+    kv_plan_tokens_ = total;
+    if (kv_lend_) ensure_kv_mapped(total);   // take the lent memory back once, not at every chunk
     const int align_stop = (prefix_cache_ && total > NcPrefixCache::PAGE_TOKS)
         ? (((total - 1) / NcPrefixCache::PAGE_TOKS) * NcPrefixCache::PAGE_TOKS)
         : 0;
@@ -2654,7 +2758,7 @@ std::vector<VramCardInfo> NcEngine::vram_info() const {
         out[(size_t) c].ec_hits          = ec.hits.load(std::memory_order_relaxed);
         out[(size_t) c].ec_miss          = ec.misses.load(std::memory_order_relaxed);
         out[(size_t) c].ec_swaps         = ec.swaps.load(std::memory_order_relaxed);
-        out[(size_t) c].ec_vram_slots    = ec.n_vram_slots;
+        out[(size_t) c].ec_vram_slots    = ec.n_vram_slots + ec.n_lent_used.load(std::memory_order_relaxed);
         out[(size_t) c].ec_total_experts = ec.total_experts;
         out[(size_t) c].static_vram_b    = model_.card(c).static_vram_bytes;
     }
@@ -2804,12 +2908,19 @@ void NcEngine::run_mtp_forward_step_body(int c, bool long_ctx, bool compute_logi
         prof_mark(18);
         if (draft_vocab_base_ > 0) {
             const int n_rows = st.n_draft_rows_cap;
-            const int n_parts = (n_rows + 31) / 32;
+            const int own_parts = (n_rows + 31) / 32;
+            const int n_moved = (c == 1) ? draft_moved_rows() : 0;
+            const int n_parts = own_parts + (n_moved + 31) / 32;
             float*   part_val  = st.logits;
             int32_t* part_id   = reinterpret_cast<int32_t*>(st.logits + n_parts);
             float*   part_val2 = st.logits + 2 * n_parts;
-            k_q8s_gemv_argmax_indexed_part_sudot4<4><<<n_parts, 256, 0, s>>>(
+            k_q8s_gemv_argmax_indexed_part_sudot4<4><<<own_parts, 256, 0, s>>>(
                 cw.output_w.q, cw.output_w.d, st.act_xq, st.act_xd, N, st.d_draft_rows, n_rows, part_val, part_id, part_val2);
+            if (n_moved > 0) {
+                k_q8s_gemv_argmax_indexed_part_sudot4<4><<<n_parts - own_parts, 256, 0, s>>>(
+                    st.draft_moved.q, st.draft_moved.d, st.act_xq, st.act_xd, N, nullptr, n_moved,
+                    part_val + own_parts, part_id + own_parts, part_val2 + own_parts, VOCAB_CARD);   // ids from VOCAB_CARD up: moved rows (a negative id means none)
+            }
             k_argmax_reduce_part<<<1, 256, 0, s>>>(part_val, part_id, n_parts, st.d_argmax_id, st.d_argmax_val, part_val2, st.d_argmax_val2);
         } else {
             constexpr int N_PARTS = (VOCAB_CARD + 31) / 32;  // 4096
@@ -3212,7 +3323,7 @@ void NcEngine::run_mtp_forward_batch_card(int c, const int32_t* d_toks, const fl
             k_layernorm_affine_batch<<<B, 256, 0, s>>>(st.cur, mw.idx_q_norm, mw.idx_q_norm_b, N, arch.ln_eps, st.idx_q_in);
             gemm_q8s(st, mw.idx_wq_b, st.idx_q_in, st.idx_q, N, IDX_HEADS * IDX_DIM, B, IDX_HEADS * IDX_DIM, 0, 1.0f, false, false);
             constexpr float IDX_W_SCALE = 0.04419417382415922f;
-            gemm_q8s(st, mw.idx_proj, st.cur, st.idx_w, N, IDX_HEADS, B, IDX_HEADS, 0, IDX_W_SCALE, false, false, q8_ready, f16);
+            gemm_q8s(st, mw.idx_proj, st.cur, st.idx_w, N, IDX_HEADS, B, IDX_HEADS, 0, IDX_W_SCALE, false, false);
             for (int t0 = 0; t0 < B; t0 += IDX_SUB_B) {
                 const int sub = std::min(IDX_SUB_B, B - t0);
                 const int max_nkv = mtp_p0 + t0 + sub;
@@ -3395,7 +3506,8 @@ void NcEngine::run_mtp_draft_card(int c) {
             for (int card = 0; card < NCARD; ++card) {
                 const float v    = cs_[card]->h_argmax_val[0];
                 const float v2   = cs_[card]->h_argmax_val2[0];
-                const int32_t id = card * VOCAB_CARD + cs_[card]->h_argmax_id[0];
+                const int32_t row = cs_[card]->h_argmax_id[0];
+                const int32_t id = row < VOCAB_CARD ? card * VOCAB_CARD + row : draft_base_rows(0) + row - VOCAB_CARD;
                 if (std::isfinite(v)) {
                     if (!has_finite || v > best_val || (v == best_val && id < best_id)) {
                         if (has_finite && best_val > best_val2) best_val2 = best_val;
@@ -3600,10 +3712,20 @@ void NcEngine::rollback_and_mtp_sync(int n_keep, const int32_t* verify_toks, int
     mtp_pos_ += 1 + n_matched_kv;
 }
 
+int NcEngine::draft_moved_rows() const {
+    return (mtp_split_head_ && draft_vocab_base_ <= VOCAB_CARD) ? draft_vocab_base_ / 64 * 32 : 0;
+}
+
+int NcEngine::draft_base_rows(int c) const {
+    const int rows = std::max(0, std::min(VOCAB_CARD, draft_vocab_base_ - c * VOCAB_CARD));
+    return c == 0 ? rows - draft_moved_rows() : rows;
+}
+
 void NcEngine::set_mtp_draft_vocab(int base_v) {
     if (!model_.has_mtp()) return;
     base_v = std::max(0, std::min(VOCAB, base_v));
     if (base_v != draft_vocab_base_) {
+        if (NCARD == 2) cs_[1]->draft_moved = {};
         for (int c = 0; c < NCARD; ++c) {
             CardState& st = *cs_[c];
             ck(cudaSetDevice(st.dev), "cudaSetDevice(set_mtp_draft_vocab)");
@@ -3626,11 +3748,29 @@ void NcEngine::set_mtp_draft_vocab(int base_v) {
         }
         return;
     }
+    if (const int n_moved = draft_moved_rows(); n_moved > 0 && !cs_[NCARD - 1]->draft_moved.q) {
+        CardState& st = *cs_[NCARD - 1];
+        const Q8Split& w = model_.card(0).output_w;
+        const size_t row0 = (size_t) draft_base_rows(0), nq = (size_t) n_moved * N, nd = (size_t) n_moved * (N / 32);
+        std::vector<int8_t> q(nq);
+        std::vector<uint16_t> d(nd);
+        ck(cudaSetDevice(cs_[0]->dev), "cudaSetDevice(draft head source)");
+        ck(cudaMemcpy(q.data(), w.q + row0 * N, nq, cudaMemcpyDeviceToHost), "draft head q D2H");
+        ck(cudaMemcpy(d.data(), w.d + row0 * (N / 32), nd * sizeof(uint16_t), cudaMemcpyDeviceToHost), "draft head d D2H");
+        ck(cudaSetDevice(st.dev), "cudaSetDevice(draft head copy)");
+        int8_t* dq = st.alloc<int8_t>(nq);
+        uint16_t* dd = st.alloc<uint16_t>(nd);
+        ck(cudaMemcpy(dq, q.data(), nq, cudaMemcpyHostToDevice), "draft head q H2D");
+        ck(cudaMemcpy(dd, d.data(), nd * sizeof(uint16_t), cudaMemcpyHostToDevice), "draft head d H2D");
+        st.draft_moved.q = dq;
+        st.draft_moved.d = dd;
+    }
     draft_seen_.assign((size_t) VOCAB, 0);
+    std::fill_n(draft_seen_.begin(), draft_base_rows(0) + draft_moved_rows(), (uint8_t) 1);
     constexpr int DYN_SLOTS = 4096;
     for (int c = 0; c < NCARD; ++c) {
         CardState& st = *cs_[c];
-        const int base_cnt = std::max(0, std::min(VOCAB_CARD, base_v - c * VOCAB_CARD));
+        const int base_cnt = draft_base_rows(c);
         const int cap = std::min(VOCAB_CARD, base_cnt + DYN_SLOTS);
         std::vector<int32_t> rows((size_t) cap, -1);
         for (int r = 0; r < base_cnt; ++r) {
@@ -3650,14 +3790,14 @@ void NcEngine::register_draft_tokens(const int* toks, int n) {
     std::vector<int32_t> add[NCARD];
     int start_off[NCARD]{};
     for (int c = 0; c < NCARD; ++c) {
-        const int base_cnt = std::max(0, std::min(VOCAB_CARD, draft_vocab_base_ - c * VOCAB_CARD));
+        const int base_cnt = draft_base_rows(c);
         start_off[c] = base_cnt + draft_extra_cnt_[c];
     }
     for (int i = 0; i < n; ++i) {
         const int t = toks[i];
         if (t < 0 || t >= VOCAB || draft_seen_[(size_t) t]) continue;
         const int c = t / VOCAB_CARD;
-        const int base_cnt = std::max(0, std::min(VOCAB_CARD, draft_vocab_base_ - c * VOCAB_CARD));
+        const int base_cnt = draft_base_rows(c);
         if (base_cnt + draft_extra_cnt_[c] >= cs_[c]->n_draft_rows_cap) continue;
         draft_seen_[(size_t) t] = 1;
         add[c].push_back(t - c * VOCAB_CARD);
@@ -3735,7 +3875,30 @@ size_t NcEngine::prefix_cache_pages() const {
     return prefix_cache_ ? prefix_cache_->num_pages() : 0;
 }
 
+// Declare after the host buffers of asynchronous copies: waits for both cards before those buffers are freed, also on a throw.
+struct NcEngine::StreamsIdleGuard {
+    NcEngine& e;
+    ~StreamsIdleGuard() {
+        for (int c = 0; c < NCARD; ++c) {
+            (void) cudaSetDevice(e.cs_[c]->dev);
+            (void) cudaStreamSynchronize(e.cs_[c]->stream);
+        }
+    }
+};
+
+// The cache only saves later work, so a failed save (host memory, usually) must not fail the request that ran it.
 void NcEngine::save_prefix_pages_and_ckpt(const int* tokens, int p_start_tok, int p_end_tok, bool save_pages, bool save_ckpt, bool from_pass) {
+    try {
+#ifdef FNX_NC_FAULT_INJECT
+        if (g_fault_prefix_save.exchange(false)) throw std::bad_alloc();
+#endif
+        save_prefix_pages_and_ckpt_impl(tokens, p_start_tok, p_end_tok, save_pages, save_ckpt, from_pass);
+    } catch (const std::exception& e) {
+        std::fprintf(stderr, "nemochonk: prefix cache save at %d tokens skipped: %s\n", p_end_tok, e.what());
+    }
+}
+
+void NcEngine::save_prefix_pages_and_ckpt_impl(const int* tokens, int p_start_tok, int p_end_tok, bool save_pages, bool save_ckpt, bool from_pass) {
     if (!prefix_cache_ || p_end_tok <= 0) return;
     constexpr int P = NcPrefixCache::PAGE_TOKS;
     const int n_pages_total = p_end_tok / P;
@@ -3770,6 +3933,7 @@ void NcEngine::save_prefix_pages_and_ckpt(const int* tokens, int p_start_tok, in
                 std::vector<uint8_t> mkq, mkd, mvq, mvd, mkiq, mkid;
             };
             std::vector<CardDump> dumps((size_t) NCARD);
+            StreamsIdleGuard idle{*this};
             const size_t n_a = (size_t) arch.n_attn_layers;
             for (int c = 0; c < NCARD; ++c) {
                 CardState& st = *cs_[c];
@@ -3851,9 +4015,8 @@ void NcEngine::save_prefix_pages_and_ckpt(const int* tokens, int p_start_tok, in
             const size_t conv_cnt  = (size_t) arch.n_gdp_layers * 3 * GDP_C_CARD;
             const size_t state_cnt = (size_t) arch.n_gdp_layers * GDP_H_CARD * GDP_D * GDP_V;
             const size_t mtp_h_b   = has_mtp ? ((size_t) N * sizeof(float)) : 0;
-            const size_t card_b    = conv_cnt * sizeof(float) + state_cnt * sizeof(uint16_t) + mtp_h_b;
+            const size_t card_b    = (conv_cnt + state_cnt) * sizeof(float) + mtp_h_b;
             std::vector<uint8_t> sbuf((size_t) NCARD * card_b);
-            std::vector<float> tmp_f(state_cnt);
             uint8_t* dst = sbuf.data();
             for (int c = 0; c < NCARD; ++c) {
                 CardState& st = *cs_[c];
@@ -3863,10 +4026,8 @@ void NcEngine::save_prefix_pages_and_ckpt(const int* tokens, int p_start_tok, in
                     dst += conv_cnt * sizeof(float);
                 }
                 if (state_cnt > 0) {
-                    ck(cudaMemcpy(tmp_f.data(), from_pass ? st.gdp_state_bak : st.gdp_state_buf, state_cnt * sizeof(float), cudaMemcpyDeviceToHost), "pc state");
-                    uint16_t* bf = reinterpret_cast<uint16_t*>(dst);
-                    for (size_t i = 0; i < state_cnt; ++i) bf[i] = nc_f32_to_bf16(tmp_f[i]);
-                    dst += state_cnt * sizeof(uint16_t);
+                    ck(cudaMemcpy(dst, from_pass ? st.gdp_state_bak : st.gdp_state_buf, state_cnt * sizeof(float), cudaMemcpyDeviceToHost), "pc state");
+                    dst += state_cnt * sizeof(float);
                 }
                 if (has_mtp) {
                     ck(cudaMemcpy(dst, from_pass ? st.mtp_h_save + N : st.mtp_h_cur, mtp_h_b, cudaMemcpyDeviceToHost), "pc mtp_h");
@@ -3896,6 +4057,7 @@ void NcEngine::upload_prefix_pages(const std::vector<const void*>& pages) {
         std::vector<uint8_t> mkq, mkd, mvq, mvd, mkiq, mkid;
     };
     std::vector<CardStage> stage((size_t) NCARD);
+    StreamsIdleGuard idle{*this};
     for (int c = 0; c < NCARD; ++c) {
         CardStage& d = stage[(size_t) c];
         d.kq.resize(n_a * ns * kq_b);   d.kd.resize(n_a * ns * kd_b);
@@ -3977,14 +4139,15 @@ void NcEngine::restore_prefix_from_cache(const int* tokens, int matched_tokens,
         if (has_mtp && draft_vocab_base_ > 0) set_mtp_draft_vocab(draft_vocab_base_);
     } else {
         reset();
+        dirty_state_ = true;
         ensure_kv_mapped(matched_tokens);
         upload_prefix_pages(pages);
     }
+    dirty_state_ = true;  // the recurrent state is replaced below; history_ matches it again only at the end
 
     const size_t conv_cnt  = (size_t) arch.n_gdp_layers * 3 * GDP_C_CARD;
     const size_t state_cnt = (size_t) arch.n_gdp_layers * GDP_H_CARD * GDP_D * GDP_V;
     const size_t mtp_h_b   = has_mtp ? ((size_t) N * sizeof(float)) : 0;
-    std::vector<float> tmp_f(state_cnt);
     const uint8_t* src = ckpt->state_bytes.data();
     for (int c = 0; c < NCARD; ++c) {
         CardState& st = *cs_[c];
@@ -3994,10 +4157,8 @@ void NcEngine::restore_prefix_from_cache(const int* tokens, int matched_tokens,
             src += conv_cnt * sizeof(float);
         }
         if (state_cnt > 0) {
-            const uint16_t* bf = reinterpret_cast<const uint16_t*>(src);
-            for (size_t i = 0; i < state_cnt; ++i) tmp_f[i] = nc_bf16_to_f32(bf[i]);
-            ck(cudaMemcpy(st.gdp_state_buf, tmp_f.data(), state_cnt * sizeof(float), cudaMemcpyHostToDevice), "pr state");
-            src += state_cnt * sizeof(uint16_t);
+            ck(cudaMemcpyAsync(st.gdp_state_buf, src, state_cnt * sizeof(float), cudaMemcpyHostToDevice, st.stream), "pr state");
+            src += state_cnt * sizeof(float);
         }
         if (has_mtp) {
             ck(cudaMemcpyAsync(st.mtp_h_cur, src, mtp_h_b, cudaMemcpyHostToDevice, st.stream), "pr mtp_h");
@@ -4011,5 +4172,14 @@ void NcEngine::restore_prefix_from_cache(const int* tokens, int matched_tokens,
     dirty_state_ = false;
     history_.assign(tokens, tokens + matched_tokens);
 }
+
+#ifdef FNX_NC_FAULT_INJECT
+std::vector<float> test_streams(NcEngine& e, int c, int B) {
+    std::vector<float> out((size_t) B * HC * N);
+    ck(cudaSetDevice(e.cs_[c]->dev), "test streams dev");
+    ck(cudaMemcpy(out.data(), e.cs_[c]->streams, out.size() * sizeof(float), cudaMemcpyDeviceToHost), "test streams");
+    return out;
+}
+#endif
 
 }  // namespace fnx::nc

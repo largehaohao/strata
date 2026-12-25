@@ -34,7 +34,13 @@ struct VramCardInfo {
 };
 
 #ifdef FNX_NC_FAULT_INJECT
-extern std::atomic<bool> g_fault_card1_forward;   // GPU test only: card 1 throws in its next forward pass, card 0 runs it
+// GPU test only
+extern std::atomic<bool> g_fault_card1_forward;   // card 1 throws in its next forward pass, card 0 runs it
+extern std::atomic<bool> g_fault_prefix_save;     // the next prefix cache save runs out of memory
+extern std::atomic<bool> g_fault_cpu_stall;       // the CPU experts do not answer in the next decode step
+extern std::vector<float> g_test_idx_w;           // when not empty: card 0 writes the indexer head weights of token 0, layer by layer
+class NcEngine;
+std::vector<float> test_streams(NcEngine& e, int c, int B);   // the three streams of the last pass on card c
 #endif
 
 class NcPrefixCache;
@@ -83,6 +89,7 @@ public:
     bool cpu_experts() const { return cpu_experts_; }
     uint64_t cpu_experts_done() const;
     size_t kv_mapped_bytes() const;
+    int lent_experts(int c) const { return model_.card(c).ecache.n_lent_used.load(); }
     void clear_prefix_cache();
     bool has_prefix_cache() const { return prefix_cache_ != nullptr; }
     NcPrefixCache* prefix_cache() { return prefix_cache_.get(); }
@@ -108,6 +115,9 @@ public:
     std::vector<VramCardInfo> vram_info() const;
 
     struct CardState;
+#ifdef FNX_NC_FAULT_INJECT
+    friend std::vector<float> test_streams(NcEngine& e, int c, int B);
+#endif
 
 private:
     NcModel& model_;
@@ -197,6 +207,13 @@ private:
     bool    two_stage_idx_          = false;
     bool    moe_pf_i8_              = false;
     bool    elastic_kv_             = false;
+    // FNX_MTP_SPLIT_HEAD: card 1 also holds the upper half of the draft shortlist, whose rows are all on card 0 otherwise.
+    bool    mtp_split_head_         = false;
+    int draft_base_rows(int c) const;                   // shortlist rows of card c in its own part of the output matrix
+    int draft_moved_rows() const;                       // rows card 1 computes for card 0
+    bool    kv_lend_                = false;   // FNX_KV_LEND: experts use the VRAM of KV that is not mapped yet
+    size_t  kv_lend_reserve_b_      = 0;
+    int     kv_plan_tokens_         = 0;       // the KV length the current prompt needs
     bool    cpu_experts_            = false;
     int     cpu_threads_per_card_   = 6;
     bool    prefix_cache_on_        = false;
@@ -241,8 +258,14 @@ private:
     void allreduce_hc_write_card(int c, const HcMix9& mix, const HcVec3& hw, int B, int upd_stride, int& call_id);
     void dump_and_reset_prof(const char* tag);
     void ensure_kv_mapped(int min_tokens);
+    size_t kv_bytes_for(int n_tokens) const;            // VRAM the elastic KV of one card maps for that many tokens
+    void grow_lent(int c);                              // lend what the KV does not need for kv_plan_tokens_; the caller fills the slots
+    void shrink_lent(int c, size_t max_bytes);
     void save_prefix_pages_and_ckpt(const int* tokens, int p_start_tok, int p_end_tok, bool save_pages, bool save_ckpt,
                                     bool from_pass = false);   // from_pass: the state forward_batch kept at ckpt_off
+    void save_prefix_pages_and_ckpt_impl(const int* tokens, int p_start_tok, int p_end_tok, bool save_pages, bool save_ckpt,
+                                         bool from_pass);
+    struct StreamsIdleGuard;
     void upload_prefix_pages(const std::vector<const void*>& pages);
     void restore_prefix_from_cache(const int* tokens, int matched_tokens,
                                    const std::vector<const void*>& pages, const void* ckpt);
