@@ -2,6 +2,7 @@
 // No peer-to-peer GPU access is used anywhere: all cross-card reductions go through page-locked host memory.
 #pragma once
 
+#include <cstdlib>
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
@@ -19,6 +20,13 @@ namespace fnx::nc {
 constexpr int NCARD = FNX_NCARD;
 static_assert(NCARD == 2 || NCARD == 4, "strata-split-nemochonk supports 2 or 4 cards");
 constexpr int PREFILL_MAX_B = 2048;
+
+// FNX_NC_FAST=1 turns the faster prefill and decode paths on (AMD). Without it the engine computes as it did before they were added.
+// The switches of the single paths (FNX_PREFILL_PAIR, FNX_VERIFY_FORK, FNX_MOE_FETCH_SLOTS) take their default from it.
+inline bool nc_fast_paths() {
+    static const bool on = [] { const char* v = std::getenv("FNX_NC_FAST"); return v && std::atoi(v) != 0; }();
+    return on;
+}
 constexpr int GDP_CONV_BT   = 256;
 constexpr int MAX_VERIFY_B    = 8;
 constexpr int IDX_SUB_B       = 64;

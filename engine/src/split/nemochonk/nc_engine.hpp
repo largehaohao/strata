@@ -6,6 +6,7 @@
 #include <condition_variable>
 #include <cstdint>
 #include <functional>
+#include <future>
 #include <memory>
 #include <mutex>
 #include <random>
@@ -59,7 +60,9 @@ public:
     // Forward a batch of B tokens (1 <= B <= PREFILL_MAX_B) starting at current position `pos_`.
     // Returns pointer to VOCAB logits for the last token if compute_logits_last==true.
     // ckpt_off > 0 (at least 3, less than B): also keep the recurrent state after the first ckpt_off tokens for a checkpoint
-    const float* forward_batch(const int* token_ids, int B, bool compute_logits_last, int ckpt_off = 0);
+    // B2 > 0: the B2 tokens after them run in a second pass at the same time (see enqueue_pass_card); ckpt_off is then in that pass
+    const float* forward_batch(const int* token_ids, int B, bool compute_logits_last, int ckpt_off = 0, int B2 = 0);
+    bool pair_prefill() const { return pair_prefill_; }
 
     // Forward a single token at current position `pos_`. Returns pointer to VOCAB logits if compute_logits==true.
     const float* forward_one(int token_id, bool compute_logits);
@@ -92,7 +95,7 @@ public:
     int lent_experts(int c) const { return model_.card(c).ecache.n_lent_used.load(); }
     void clear_prefix_cache();
     bool has_prefix_cache() const { return prefix_cache_ != nullptr; }
-    NcPrefixCache* prefix_cache() { return prefix_cache_.get(); }
+    NcPrefixCache* prefix_cache() { wait_prefix_save(); return prefix_cache_.get(); }
     void save_decode_checkpoint();
     size_t prefix_cache_used_bytes() const;
     size_t prefix_cache_pages() const;
@@ -183,8 +186,9 @@ private:
     std::condition_variable cmd_cv_;
     std::mutex done_mu_;
     std::condition_variable done_cv_;
-    int32_t cur_tokens_[PREFILL_MAX_B] = {};
+    int32_t cur_tokens_[2 * PREFILL_MAX_B] = {};
     int     cur_batch_              = 0;
+    int     cur_batch2_             = 0;       // tokens of the second pass of a paired prefill
     int     cur_pos_                = 0;
     bool    cur_need_logits_        = false;
     bool    cur_verify_mode_        = false;
@@ -218,10 +222,19 @@ private:
     int     cpu_threads_per_card_   = 6;
     bool    prefix_cache_on_        = false;
     std::unique_ptr<NcPrefixCache> prefix_cache_;
+    mutable std::future<void> prefix_save_;
+    int     reset_keep_tokens_      = 0;       // KV that a reset leaves mapped
     static constexpr int PROF_BUCKETS = 19;
     double  prof_ms_[PROF_BUCKETS]{};
     int     prof_verify_calls_      = 0;
     int     prof_mtp_calls_         = 0;
+    // FNX_PREFILL_PROF: GPU time of card 0 per part of a prefill pass
+    enum PfBucket { PF_NORM, PF_ATTN_PROJ, PF_INDEXER, PF_MQA, PF_WO, PF_AR_ATTN, PF_GDP_PROJ, PF_GDP_CONV, PF_GDP_SCAN, PF_DENSE,
+                    PF_ROUTER, PF_SHEXP, PF_MOE_GROUP, PF_MOE_UP, PF_MOE_DOWN, PF_AR_MOE, PF_LATENT_UP, PF_HEAD, PF_BUCKETS };
+    bool    prefill_prof_           = false;
+    double  pf_ms_[PF_BUCKETS]{};
+    int     pf_calls_               = 0;
+    int     pf_tokens_              = 0;
     std::vector<int32_t> mtp_out_toks_;
     std::vector<float>   mtp_out_probs_;
     std::function<bool(int, int, float)> mtp_stop_cb_;
@@ -234,6 +247,11 @@ private:
 
     void worker_loop(int c);
     void dispatch_cmd(Cmd c);
+    enum class PassRole { Single, First, Second };
+    static constexpr int PAIR_SPLIT_MIN  = 512;   // a last chunk of at least this many tokens is split into two passes
+    static constexpr int PAIR_SECOND_MIN = 256;   // fewer tokens after a chunk do not get a second pass
+    bool    pair_prefill_ = false;
+    void enqueue_pass_card(int c, const int32_t* tokens, int B, int pos0, bool need_logits, int ckpt_off, PassRole role);
     void run_forward_card(int c, const int32_t* tokens, int B, int pos0, bool need_logits);
     void run_forward_decode_body(int c, bool long_ctx, bool need_logits);
     template <int B_VAL>
@@ -261,10 +279,16 @@ private:
     size_t kv_bytes_for(int n_tokens) const;            // VRAM the elastic KV of one card maps for that many tokens
     void grow_lent(int c);                              // lend what the KV does not need for kv_plan_tokens_; the caller fills the slots
     void shrink_lent(int c, size_t max_bytes);
-    void save_prefix_pages_and_ckpt(const int* tokens, int p_start_tok, int p_end_tok, bool save_pages, bool save_ckpt,
-                                    bool from_pass = false);   // from_pass: the state forward_batch kept at ckpt_off
-    void save_prefix_pages_and_ckpt_impl(const int* tokens, int p_start_tok, int p_end_tok, bool save_pages, bool save_ckpt,
-                                         bool from_pass);
+    // Prefix cache saves run on another thread; wait_prefix_save() before anything that uses the cache or unmaps KV.
+    static constexpr int SAVE_PAGES = 64;       // pages copied at once
+    struct KvSeg { const uint8_t* base; size_t page_bytes; };
+    void wait_prefix_save() const;
+    void start_prefix_save(const int* tokens, int p_start_tok, int p_end_tok, int ckpt_tok, bool from_pass);
+    std::vector<KvSeg> kv_page_segments(int c) const;   // one card's part of a cached page, in the page's byte order
+    void save_kv_pages(const int* tokens, int p_start_tok, int p_end_tok);
+    size_t ckpt_card_bytes() const;
+    bool stage_checkpoint(bool from_pass);
+    void insert_checkpoint(const int* tokens, int n_tokens);
     struct StreamsIdleGuard;
     void upload_prefix_pages(const std::vector<const void*>& pages);
     void restore_prefix_from_cache(const int* tokens, int matched_tokens,

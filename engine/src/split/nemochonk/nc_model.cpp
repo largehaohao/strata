@@ -595,7 +595,8 @@ void NcModel::load_card(int c, fnx::Stager& g, int max_ctx, fnx::Stager* mtp_g) 
                                 ((size_t) (2 * HD + IDX_DIM) + (size_t) (2 * (HD / 32) + (IDX_DIM / 32)) * sizeof(uint16_t));
     const size_t gdp_est_bytes = (size_t) arch_.n_gdp_layers *
                                  ((size_t) 3 * GDP_C_CARD + (size_t) GDP_H_CARD * GDP_D * GDP_V) * sizeof(float);
-    const size_t scratch_est_bytes = (size_t) 324 << 20;  // 308 MiB (136 MiB arena, in-place GDP, IDX_SUB_B=64) + 16 MiB idx page envelopes
+    size_t scratch_est_bytes = (size_t) 324 << 20;  // 308 MiB (136 MiB arena, in-place GDP, IDX_SUB_B=64) + 16 MiB idx page envelopes
+    if (env_long("FNX_PREFILL_PAIR", nc_fast_paths() ? 1 : 0) != 0) scratch_est_bytes += (size_t) 340 << 20;  // the second pass of a paired prefill
     const size_t reserve_mib  = (size_t) std::max<long>(128, env_long("FNX_EXPERT_RESERVE_MIB", 256));
     const size_t base_reserve_b = kv_est_bytes + gdp_est_bytes + scratch_est_bytes + (reserve_mib << 20);
     size_t mtp_reserve_b = 0;
@@ -619,6 +620,16 @@ void NcModel::load_card(int c, fnx::Stager& g, int max_ctx, fnx::Stager* mtp_g) 
         vram_budget = std::min(vram_budget, (size_t) override_gib << 30);
     }
     ec.n_vram_slots = (int) std::min<size_t>((size_t) ec.total_experts, vram_budget / EXP_SLOT_BYTES);
+#if defined(__HIP_PLATFORM_AMD__) || defined(FNX_HIP)
+    if (ec.n_vram_slots < ec.total_experts) {   // some experts stay in host memory: a prefill pass copies those it needs here first
+        const int passes = (env_long("FNX_PREFILL_PAIR", nc_fast_paths() ? 1 : 0) != 0) ? 2 : 1;
+        const int want   = (int) std::max<long>(0, env_long("FNX_MOE_FETCH_SLOTS", nc_fast_paths() ? 48 : 0));
+        if (ec.n_vram_slots > 16 * passes * want) {
+            ec.fetch_slots   = want;
+            ec.n_vram_slots -= passes * want;
+        }
+    }
+#endif
 
     const int spill_cnt  = ec.total_experts - ec.n_vram_slots;
     const int swap_extra = (ec.n_vram_slots > 0 && spill_cnt > 0) ? 1 : 0;

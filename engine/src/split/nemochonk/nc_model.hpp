@@ -100,6 +100,7 @@ struct NcExpertCache {
     char* d_pool     = nullptr;          // [n_vram_slots * EXP_SLOT_BYTES] on GPU
     char* h_pool     = nullptr;          // [n_host_slots * EXP_SLOT_BYTES] mapped pinned host RAM
     char* h_pool_dev = nullptr;          // device-accessible pointer to h_pool
+    int   fetch_slots = 0;               // VRAM kept free for one prefill pass to copy a layer's host experts into
 
     std::vector<int>      exp_to_vslot;  // [total_experts]: VRAM slot or -1
     std::vector<int>      exp_to_hslot;  // [total_experts]: host slot or -1
@@ -195,6 +196,7 @@ public:
     const NcArch& arch() const { return arch_; }
     NcCardW& card(int c) { return cards_[c]; }
     const NcCardW& card(int c) const { return cards_[c]; }
+    int moe_fetch_slots(int c) const { return cards_[c].ecache.fetch_slots; }
     bool has_mtp() const { return has_mtp_; }
 
     // Mapped pinned host pointer for token_embd.weight ([VOCAB, N] raw Q8_0)

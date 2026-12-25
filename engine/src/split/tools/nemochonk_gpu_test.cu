@@ -665,7 +665,8 @@ void test_gpu_mxfp4_moe_and_router() {
             }
         }
 #if defined(__HIP_PLATFORM_AMD__) || defined(FNX_HIP)
-        if (strata_wmma_gfx11_device()) {
+        for (const bool tile_256 : {false, true}) {   // the default kernels, then those of FNX_NC_FAST=1
+            if (!strata_wmma_gfx11_device()) break;
             // WMMA FP16 Grouped MXFP4 parity: small cnt <= 4 and multi-tile cnt = 70 > 64
             __half* d_lat_f16 = nullptr;
             __half* d_h_f16 = nullptr;
@@ -676,11 +677,21 @@ void test_gpu_mxfp4_moe_and_router() {
             // Case A: B_m = 4 (cnt <= 4 per expert)
             k_f32_to_f16_batch<<<(B_m * MOE_LATENT + 255) / 256, 256>>>(d_lat, d_lat_f16, B_m * MOE_LATENT);
             k_moe_group_tokens<<<1, NEXP>>>(d_tids, d_tws, B_m * TOPK, d_n_act, d_act_exp, d_act_off, d_act_cnt, d_grp_tk, d_grp_w);
-            k_mxfp4_moe_up_wmma_f16_grouped<<<dim3(FF_EXP_CARD / 64, NEXP), 256>>>(
-                d_ep_up, d_n_act, d_act_exp, d_act_off, d_act_cnt, d_grp_tk, d_lat_f16, d_h_f16);
+            if (tile_256) {
+                k_mxfp4_moe_wmma_tile<true><<<dim3(FF_EXP_CARD / MOE_TILE_ROWS, NEXP), 256>>>(
+                    d_ep_up, d_n_act, d_act_exp, d_act_off, d_act_cnt, d_grp_tk, nullptr, d_lat_f16, d_h_f16, nullptr, 0);
+            } else {
+                k_mxfp4_moe_up_wmma_f16_grouped<<<dim3(FF_EXP_CARD / 64, NEXP), 256>>>(
+                    d_ep_up, d_n_act, d_act_exp, d_act_off, d_act_cnt, d_grp_tk, d_lat_f16, d_h_f16);
+            }
             k_zero_moe_upd<<<dim3((MOE_LATENT + 255) / 256, B_m), 256>>>(d_upd, STRIDE);
-            k_mxfp4_moe_down_wmma_f16_grouped<<<dim3(MOE_LATENT / 64, NEXP), 256>>>(
-                d_ep_dn, d_n_act, d_act_exp, d_act_off, d_act_cnt, d_grp_tk, d_grp_w, d_h_f16, d_upd, STRIDE);
+            if (tile_256) {
+                k_mxfp4_moe_wmma_tile<false><<<dim3(MOE_LATENT / MOE_TILE_ROWS, NEXP), 256>>>(
+                    d_ep_dn, d_n_act, d_act_exp, d_act_off, d_act_cnt, d_grp_tk, d_grp_w, d_h_f16, nullptr, d_upd, STRIDE);
+            } else {
+                k_mxfp4_moe_down_wmma_f16_grouped<<<dim3(MOE_LATENT / 64, NEXP), 256>>>(
+                    d_ep_dn, d_n_act, d_act_exp, d_act_off, d_act_cnt, d_grp_tk, d_grp_w, d_h_f16, d_upd, STRIDE);
+            }
             CK(cudaDeviceSynchronize());
             std::vector<float> got_wm_sm((size_t) B_m * STRIDE);
             CK(cudaMemcpy(got_wm_sm.data(), d_upd, got_wm_sm.size() * sizeof(float), cudaMemcpyDeviceToHost));
@@ -735,11 +746,21 @@ void test_gpu_mxfp4_moe_and_router() {
             k_moe_group_tokens<<<1, NEXP>>>(
                 d_tids70, d_tws70, B_wm * TOPK, d_n_act, d_act_exp, d_act_off, d_act_cnt,
                 d_grp_tk70, d_grp_w70, nullptr, d_n_tiles, d_tile_exp, d_tile_off, d_tile_cnt);
-            k_mxfp4_moe_up_wmma_f16_grouped<<<dim3(FF_EXP_CARD / 64, max_tiles70), 256>>>(
-                d_ep_up, d_n_tiles, d_tile_exp, d_tile_off, d_tile_cnt, d_grp_tk70, d_lat_f16, d_h_f16);
+            if (tile_256) {
+                k_mxfp4_moe_wmma_tile<true><<<dim3(FF_EXP_CARD / MOE_TILE_ROWS, max_tiles70), 256>>>(
+                    d_ep_up, d_n_tiles, d_tile_exp, d_tile_off, d_tile_cnt, d_grp_tk70, nullptr, d_lat_f16, d_h_f16, nullptr, 0);
+            } else {
+                k_mxfp4_moe_up_wmma_f16_grouped<<<dim3(FF_EXP_CARD / 64, max_tiles70), 256>>>(
+                    d_ep_up, d_n_tiles, d_tile_exp, d_tile_off, d_tile_cnt, d_grp_tk70, d_lat_f16, d_h_f16);
+            }
             k_zero_moe_upd<<<dim3((MOE_LATENT + 255) / 256, B_wm), 256>>>(d_upd70, STRIDE);
-            k_mxfp4_moe_down_wmma_f16_grouped<<<dim3(MOE_LATENT / 64, max_tiles70), 256>>>(
-                d_ep_dn, d_n_tiles, d_tile_exp, d_tile_off, d_tile_cnt, d_grp_tk70, d_grp_w70, d_h_f16, d_upd70, STRIDE);
+            if (tile_256) {
+                k_mxfp4_moe_wmma_tile<false><<<dim3(MOE_LATENT / MOE_TILE_ROWS, max_tiles70), 256>>>(
+                    d_ep_dn, d_n_tiles, d_tile_exp, d_tile_off, d_tile_cnt, d_grp_tk70, d_grp_w70, d_h_f16, nullptr, d_upd70, STRIDE);
+            } else {
+                k_mxfp4_moe_down_wmma_f16_grouped<<<dim3(MOE_LATENT / 64, max_tiles70), 256>>>(
+                    d_ep_dn, d_n_tiles, d_tile_exp, d_tile_off, d_tile_cnt, d_grp_tk70, d_grp_w70, d_h_f16, d_upd70, STRIDE);
+            }
             CK(cudaDeviceSynchronize());
             int32_t h_n_act = 0, h_n_tiles = 0;
             CK(cudaMemcpy(&h_n_act, d_n_act, sizeof(int32_t), cudaMemcpyDeviceToHost));

@@ -60,30 +60,15 @@ int env_int_clamped(const char* name, int def, int lo, int hi) {
 
 }  // namespace
 
-struct NcEngine::CardState {
-    int dev = 0;
+// Buffers one pass writes. A paired prefill runs two passes at once, each on its own stream with its own set.
+struct LaneScratch {
     cudaStream_t stream      = nullptr;
-    cudaStream_t swap_stream = nullptr;
-    cudaEvent_t  swap_done_ev = nullptr;
-    bool         swap_pending = false;
-
-    // Input token staging
     int32_t* d_tokens = nullptr;  // [PREFILL_MAX_B]
     int32_t* h_tokens = nullptr;  // pinned [PREFILL_MAX_B]
-    int32_t* d_pos    = nullptr;  // [1] device pos scalar for HIP Graph decode
-    int32_t* h_pos    = nullptr;  // pinned [1] host pos scalar
-    int32_t* h_dec_args = nullptr;  // mapped [2]: [0]=token, [1]=pos for zero-copy graph decode
-    int32_t* d_dec_args = nullptr;  // device pointer to h_dec_args
-    int32_t* h_verify_args = nullptr; // mapped [MAX_VERIFY_B + 1]: tokens[0..B-1], pos0
-    int32_t* d_verify_args = nullptr; // device pointer to h_verify_args
-
-    // Residual streams & activations
     float* streams    = nullptr;  // [PREFILL_MAX_B, HC, N]
     float* cur        = nullptr;  // [PREFILL_MAX_B, N]
     float* shortcut   = nullptr;  // [PREFILL_MAX_B, N]
     float* upd        = nullptr;  // [PREFILL_MAX_B, N + MOE_LATENT]
-
-    // MQA + Indexer scratch (idx_scores persistent; rest lives in unified branch_arena)
     float* mqa_q      = nullptr;  // [PREFILL_MAX_B, N_HEAD_CARD * HD]
     float* mqa_k      = nullptr;  // [PREFILL_MAX_B, HD]
     float* mqa_v      = nullptr;  // [PREFILL_MAX_B, HD]
@@ -95,15 +80,6 @@ struct NcEngine::CardState {
     float* idx_w      = nullptr;  // [PREFILL_MAX_B, IDX_HEADS]
     float* idx_scores    = nullptr;  // [IDX_SUB_B, max_ctx]
     int32_t* idx_topk    = nullptr;  // [PREFILL_MAX_B, IDX_TOP_K]
-    uint32_t* idx_hist   = nullptr;  // [IDX_HIST_BINS]
-    uint32_t* idx_meta   = nullptr;  // [4]
-    int32_t* idx_cand_i  = nullptr;  // [IDX_CAND_CAP]
-    uint32_t* idx_cand_u = nullptr;  // [IDX_CAND_CAP]
-    float* mqa_part_out  = nullptr;  // [N_HEAD_CARD, MQA_SPLIT_K, HD]
-    float* mqa_part_m    = nullptr;  // [N_HEAD_CARD, MQA_SPLIT_K]
-    float* mqa_part_l    = nullptr;  // [N_HEAD_CARD, MQA_SPLIT_K]
-
-    // Verify-batch (B=2..8) Split-KV & Indexer buffers (aliased inside Layout A after idx_topk)
     float*    v_mqa_part_out = nullptr; // [MAX_VERIFY_B, N_HEAD_CARD, MQA_SPLIT_K_V, HD]
     float*    v_mqa_part_m   = nullptr; // [MAX_VERIFY_B, N_HEAD_CARD, MQA_SPLIT_K_V]
     float*    v_mqa_part_l   = nullptr; // [MAX_VERIFY_B, N_HEAD_CARD, MQA_SPLIT_K_V]
@@ -114,22 +90,14 @@ struct NcEngine::CardState {
     float*    v_idx_page_ub  = nullptr; // [MAX_VERIFY_B, max_pages]
     float*    v_idx_tau_lb   = nullptr; // [MAX_VERIFY_B]
     int32_t*  moe_b_n3       = nullptr; // [3]
-    int       max_idx_pages  = 0;
-    std::vector<uint16_t*> idx_env_min;
-    std::vector<uint16_t*> idx_env_max;
-
-    // Unified branch scratch arena (aliased across MQA / GDP / Dense FFN / MoE)
     uint8_t* branch_arena = nullptr;
-
-    // GDP scratch (inside branch_arena)
     float* gdp_qkv    = nullptr;  // [PREFILL_MAX_B, GDP_C_CARD]
     float* gdp_halo   = nullptr;  // [ceil(PREFILL_MAX_B/GDP_CONV_BT), 3, GDP_C_CARD]
+    float4*  gdp_coef = nullptr;   // the scan's scalars, [B, GDP_H_CARD]
     float* gdp_alpha  = nullptr;  // [PREFILL_MAX_B, GDP_H_CARD]
     float* gdp_beta   = nullptr;  // [PREFILL_MAX_B, GDP_R * GDP_H_CARD]
     float* gdp_gate   = nullptr;  // [PREFILL_MAX_B, GDP_H_CARD * GDP_V]
     float* gdp_out    = nullptr;  // [PREFILL_MAX_B, GDP_H_CARD * GDP_V]
-
-    // FFN / MoE scratch (inside branch_arena; d_step_topk/moe_pf_hist persistent)
     float*   ffn_h       = nullptr; // [PREFILL_MAX_B, FF_DENSE_CARD]
     float*   shexp_h     = nullptr; // [PREFILL_MAX_B, FF_SH_CARD]
     __half*  moe_h_f16   = nullptr; // [PREFILL_MAX_B * TOPK, FF_EXP_CARD]
@@ -138,10 +106,6 @@ struct NcEngine::CardState {
     float* router_prob = nullptr; // [NEXP] precomputed sigmoid prob for B=1 MoE decode
     int32_t* d_topk_id = nullptr; // [PREFILL_MAX_B, TOPK]
     float*   d_topk_w  = nullptr; // [PREFILL_MAX_B, TOPK]
-    int32_t* d_step_topk = nullptr; // [NL, TOPK] per-step decode topk collector
-    int32_t* h_step_topk = nullptr; // pinned [NL, TOPK]
-    uint32_t* moe_pf_hist = nullptr; // [NL, NEXP] per-expert prefill activation histogram
-    uint32_t* h_pf_hist   = nullptr; // pinned [NL, NEXP]
     float*   latent_in = nullptr; // [PREFILL_MAX_B, MOE_LATENT]
     float*   latent_n  = nullptr; // [PREFILL_MAX_B, MOE_LATENT]
     int8_t*  moe_lat_xq = nullptr; // [PREFILL_MAX_B, MOE_LATENT]
@@ -159,19 +123,115 @@ struct NcEngine::CardState {
     int32_t* moe_tile_cnt = nullptr; // [MOE_MAX_TILES]
     int32_t* moe_grp_tk   = nullptr; // [PREFILL_MAX_B * TOPK]
     float*   moe_grp_w   = nullptr; // [PREFILL_MAX_B * TOPK]
+    // Prefill: host experts of the coming MoE layer, copied to VRAM while the attention branch runs
+    cudaStream_t fetch_stream = nullptr;   // null: experts are read where they are
+    cudaEvent_t  fetch_plan_ev = nullptr, fetch_done_ev = nullptr;
+    char*        fetch_stage  = nullptr;   // [MOE_FETCH_SLOTS, EXP_SLOT_BYTES]
+    const char** fetch_ep_up  = nullptr;   // [NEXP]
+    const char** fetch_ep_dn  = nullptr;   // [NEXP]
+    const char** fetch_src    = nullptr;   // [MOE_FETCH_SLOTS]
+    int32_t*     fetch_n      = nullptr;   // [1]
+    int8_t*  act_xq      = nullptr; // [PREFILL_MAX_B, FF_DENSE_CARD]
+    float*   act_xd      = nullptr; // [PREFILL_MAX_B, FF_DENSE_CARD / 32]
+    __half*  w_f16       = nullptr; // [FF_DENSE_CARD * N]
+    __half*  x_f16       = nullptr; // [PREFILL_MAX_B * FF_DENSE_CARD]
+    float*    p2p_my_buf    = nullptr;  // [2 * AR_MAX] floats (finegrained device)
+    float*    p2p_peer_buf  = nullptr;  // peer card's p2p_my_buf
+    uint64_t* p2p_my_fl     = nullptr;  // [2 * P2P_AR_BLKS] uint64 flags (finegrained device)
+    uint64_t* p2p_peer_fl   = nullptr;  // peer card's p2p_my_fl
+    uint64_t* d_ar_seq      = nullptr;  // [1] monotonically incremented per forward pass
+    float*    mtp_res       = nullptr;   // [PREFILL_MAX_B, N]
+    float*    mtp_pf_h      = nullptr;   // [PREFILL_MAX_B, N]
+    float*    mtp_h_in      = nullptr;   // [PREFILL_MAX_B, N]
+    int32_t*  d_mtp_toks    = nullptr;   // [PREFILL_MAX_B]
+#if defined(__HIP_PLATFORM_AMD__) || defined(FNX_HIP)
+    hipblasHandle_t blas = nullptr;
+#else
+    cublasHandle_t  blas = nullptr;
+#endif
+};
+
+struct NcEngine::CardState : LaneScratch {
+#if defined(__HIP_PLATFORM_AMD__) || defined(FNX_HIP)
+    void alloc_fetch(LaneScratch& ln, int slots) {
+        // another priority than the lanes: a hardware queue that no lane shares
+        if (hipStreamCreateWithPriority(&ln.fetch_stream, hipStreamNonBlocking, -1) != hipSuccess) {
+            throw std::runtime_error("nemochonk: hipStreamCreateWithPriority(fetch) failed");
+        }
+        ck(cudaEventCreateWithFlags(&ln.fetch_plan_ev, cudaEventDisableTiming), "cudaEventCreate(fetch plan)");
+        ck(cudaEventCreateWithFlags(&ln.fetch_done_ev, cudaEventDisableTiming), "cudaEventCreate(fetch done)");
+        ln.fetch_stage = alloc<char>((size_t) slots * EXP_SLOT_BYTES);
+        ln.fetch_ep_up = alloc<const char*>(NEXP);
+        ln.fetch_ep_dn = alloc<const char*>(NEXP);
+        ln.fetch_src   = alloc<const char*>((size_t) slots);
+        ln.fetch_n     = alloc<int32_t>(1);
+    }
+#endif
+    LaneScratch lane1;            // the second pass of a paired prefill; stream == nullptr when pairing is off
+    cudaEvent_t pair_conv_ev[NL]{};   // the first pass has taken over the layer's GDP convolution state
+    cudaEvent_t pair_state_ev[NL]{};  // the first pass has written the layer's KV rows or GDP state
+    cudaEvent_t pair_end_ev = nullptr;
+    int dev = 0;
+    cudaStream_t swap_stream = nullptr;
+    // Verify graphs run the experts of a layer next to its attention or GDP branch, with buffers outside the shared arena.
+    cudaStream_t moe_stream = nullptr;        // null: one after the other
+    cudaEvent_t  moe_fork_ev = nullptr, moe_join_ev = nullptr;
+    float*   vm_router_lg   = nullptr;        // [MAX_VERIFY_B, NEXP]
+    float*   vm_router_prob = nullptr;        // [MAX_VERIFY_B, NEXP]
+    int8_t*  vm_lat_xq      = nullptr;        // [MAX_VERIFY_B, MOE_LATENT]
+    float*   vm_lat_xd      = nullptr;        // [MAX_VERIFY_B, EXP_UP_NB]
+    int8_t*  vm_h_xq        = nullptr;        // [MAX_VERIFY_B * TOPK, FF_EXP_CARD]
+    float*   vm_h_xd        = nullptr;        // [MAX_VERIFY_B * TOPK, EXP_DN_NB]
+    float*   vm_part_dn     = nullptr;        // [MAX_VERIFY_B * TOPK, MOE_LATENT]
+    uint32_t* vm_topk_done  = nullptr;        // [1]
+    cudaStream_t save_stream = nullptr;       // copies for the prefix cache
+    uint8_t*     h_save_pages = nullptr;      // pinned [SAVE_PAGES pages of this card]
+    uint8_t*     h_save_ckpt  = nullptr;      // pinned [ckpt_card_bytes()]
+    cudaEvent_t  swap_done_ev = nullptr;
+    bool         swap_pending = false;
+
+    // Input token staging
+    int32_t* d_pos    = nullptr;  // [1] device pos scalar for HIP Graph decode
+    int32_t* h_pos    = nullptr;  // pinned [1] host pos scalar
+    int32_t* h_dec_args = nullptr;  // mapped [2]: [0]=token, [1]=pos for zero-copy graph decode
+    int32_t* d_dec_args = nullptr;  // device pointer to h_dec_args
+    int32_t* h_verify_args = nullptr; // mapped [MAX_VERIFY_B + 1]: tokens[0..B-1], pos0
+    int32_t* d_verify_args = nullptr; // device pointer to h_verify_args
+
+    // Residual streams & activations
+
+    // MQA + Indexer scratch (idx_scores persistent; rest lives in unified branch_arena)
+    uint32_t* idx_hist   = nullptr;  // [IDX_HIST_BINS]
+    uint32_t* idx_meta   = nullptr;  // [4]
+    int32_t* idx_cand_i  = nullptr;  // [IDX_CAND_CAP]
+    uint32_t* idx_cand_u = nullptr;  // [IDX_CAND_CAP]
+    float* mqa_part_out  = nullptr;  // [N_HEAD_CARD, MQA_SPLIT_K, HD]
+    float* mqa_part_m    = nullptr;  // [N_HEAD_CARD, MQA_SPLIT_K]
+    float* mqa_part_l    = nullptr;  // [N_HEAD_CARD, MQA_SPLIT_K]
+
+    // Verify-batch (B=2..8) Split-KV & Indexer buffers (aliased inside Layout A after idx_topk)
+    int       max_idx_pages  = 0;
+    std::vector<uint16_t*> idx_env_min;
+    std::vector<uint16_t*> idx_env_max;
+
+    // Unified branch scratch arena (aliased across MQA / GDP / Dense FFN / MoE)
+
+    // GDP scratch (inside branch_arena)
+
+    // FFN / MoE scratch (inside branch_arena; d_step_topk/moe_pf_hist persistent)
+    int32_t* d_step_topk = nullptr; // [NL, TOPK] per-step decode topk collector
+    int32_t* h_step_topk = nullptr; // pinned [NL, TOPK]
+    uint32_t* moe_pf_hist = nullptr; // [NL, NEXP] per-expert prefill activation histogram
+    uint32_t* h_pf_hist   = nullptr; // pinned [NL, NEXP]
 
     // LM head logits slice
     float* logits     = nullptr;  // [VOCAB_CARD]
 
     // Fast Q8_1 activation scratch & hipBLAS FP16 prefill scratch
-    int8_t*  act_xq      = nullptr; // [PREFILL_MAX_B, FF_DENSE_CARD]
-    float*   act_xd      = nullptr; // [PREFILL_MAX_B, FF_DENSE_CARD / 32]
     int8_t*  sh_xq       = nullptr; // [FF_DENSE_CARD] (shared/dense FFN decode intermediate)
     float*   sh_xd       = nullptr; // [FF_DENSE_CARD / 32]
     int8_t*  shortcut_xq = nullptr; // [N]
     float*   shortcut_xd = nullptr; // [N / 32]
-    __half*  w_f16       = nullptr; // [FF_DENSE_CARD * N]
-    __half*  x_f16       = nullptr; // [PREFILL_MAX_B * FF_DENSE_CARD]
     bool     use_decode_graph    = false;
     cudaGraphExec_t dec_graph_short = nullptr;
     cudaGraphExec_t dec_graph_long  = nullptr;
@@ -186,18 +246,8 @@ struct NcEngine::CardState {
     float*    d_hc_ss    = nullptr; // [2] atomic ss accumulator
     uint32_t* d_mqa_done = nullptr; // [1] atomic finalize counter for decode MQA split-KV combine
     NcGdpLayerPtrs* d_gdp_ptrs = nullptr; // [n_gdp] layer pointers for single-launch rollback
-#if defined(__HIP_PLATFORM_AMD__) || defined(FNX_HIP)
-    hipblasHandle_t blas = nullptr;
-#else
-    cublasHandle_t  blas = nullptr;
-#endif
 
     // P2P fine-grained peer push AllReduce buffers (HIP when probed clean)
-    float*    p2p_my_buf    = nullptr;  // [2 * AR_MAX] floats (finegrained device)
-    float*    p2p_peer_buf  = nullptr;  // peer card's p2p_my_buf
-    uint64_t* p2p_my_fl     = nullptr;  // [2 * P2P_AR_BLKS] uint64 flags (finegrained device)
-    uint64_t* p2p_peer_fl   = nullptr;  // peer card's p2p_my_fl
-    uint64_t* d_ar_seq      = nullptr;  // [1] monotonically incremented per forward pass
     uint32_t* h_ar_err      = nullptr;  // mapped host uint32 error word
     uint32_t* d_ar_err      = nullptr;  // device pointer to h_ar_err
 
@@ -243,13 +293,9 @@ struct NcEngine::CardState {
     uint16_t* mtp_v_d       = nullptr;   // [max_ctx, HD / 32]
     int8_t*   mtp_k_idx_q   = nullptr;   // [max_ctx, IDX_DIM]
     uint16_t* mtp_k_idx_d   = nullptr;   // [max_ctx, IDX_DIM / 32]
-    float*    mtp_res       = nullptr;   // [PREFILL_MAX_B, N]
     float*    mtp_h_save    = nullptr;   // [MAX_VERIFY_B, N]
     float*    mtp_h_cur     = nullptr;   // [N]
     float*    mtp_h_draft   = nullptr;   // [N]
-    float*    mtp_pf_h      = nullptr;   // [PREFILL_MAX_B, N]
-    float*    mtp_h_in      = nullptr;   // [PREFILL_MAX_B, N]
-    int32_t*  d_mtp_toks    = nullptr;   // [PREFILL_MAX_B]
     int32_t*  h_mtp_args    = nullptr;   // mapped [2]: [0]=tok, [1]=mtp_pos
     int32_t*  d_mtp_args    = nullptr;
     int32_t*  h_mtp_sync_toks = nullptr; // mapped [MAX_VERIFY_B]
@@ -260,6 +306,7 @@ struct NcEngine::CardState {
     static constexpr int PROF_MAX_EV = 768;
     cudaEvent_t prof_ev[PROF_MAX_EV]{};
     int         prof_ev_n = 0;
+    int         prof_pf_tokens = 0;
     int         prof_ev_bkt[PROF_MAX_EV]{};
 
     std::vector<void*> dev_allocs;
@@ -270,6 +317,161 @@ struct NcEngine::CardState {
         ck(cudaMalloc((void**) &p, count * sizeof(T)), "CardState::alloc");
         dev_allocs.push_back(p);
         return p;
+    }
+
+    // Everything one pass needs for itself. The caller has made the card current.
+    void alloc_lane(LaneScratch& ln, int max_ctx, bool has_mtp, bool peer) {
+        ck(cudaStreamCreateWithFlags(&ln.stream, cudaStreamNonBlocking), "cudaStreamCreate");
+        ln.d_tokens   = alloc<int32_t>(PREFILL_MAX_B);
+        ck(cudaHostAlloc((void**) &ln.h_tokens, (size_t) PREFILL_MAX_B * sizeof(int32_t), cudaHostAllocPortable), "cudaHostAlloc(h_tokens)");
+
+        ln.streams    = alloc<float>((size_t) PREFILL_MAX_B * HC * N);
+        ln.cur        = alloc<float>((size_t) PREFILL_MAX_B * N);
+        ln.shortcut   = alloc<float>((size_t) PREFILL_MAX_B * N);
+        ln.upd        = alloc<float>((size_t) AR_MAX);
+        ln.act_xq      = alloc<int8_t>((size_t) PREFILL_MAX_B * N);
+        ln.act_xd      = alloc<float>((size_t) PREFILL_MAX_B * (N / 32));
+        ln.w_f16       = nullptr;  // lazy-allocated only if Q8 WMMA fallback runs
+
+
+        // Unified branch scratch arena (136 MiB: in-place GDP Conv1D + IDX_SUB_B=64 idx_scores 64 MiB)
+        constexpr size_t ARENA_BRANCH_BYTES = (size_t) 136 << 20;
+        constexpr size_t XF16_BYTES         = (size_t) PREFILL_MAX_B * FF_DENSE_CARD * sizeof(__half);
+        constexpr size_t ARENA_BYTES        = ARENA_BRANCH_BYTES + XF16_BYTES;
+        ln.branch_arena = alloc<uint8_t>(ARENA_BYTES);
+        ln.x_f16        = reinterpret_cast<__half*>(ln.branch_arena + ARENA_BRANCH_BYTES);
+
+        auto arena_take = [&](size_t& cur_off, size_t count, size_t elem_sz) -> void* {
+            cur_off = (cur_off + 255u) & ~size_t(255u);
+            if (cur_off + count * elem_sz > ARENA_BRANCH_BYTES) {
+                throw std::runtime_error("nemochonk: branch arena overflow");
+            }
+            void* ptr = ln.branch_arena + cur_off;
+            cur_off += count * elem_sz;
+            return ptr;
+        };
+
+        // Layout A: MQA + Indexer (~82 MiB)
+        {
+            size_t off = 0;
+            ln.mqa_q     = static_cast<float*>(arena_take(off, (size_t) PREFILL_MAX_B * N_HEAD_CARD * HD, sizeof(float)));
+            ln.mqa_k     = static_cast<float*>(arena_take(off, (size_t) PREFILL_MAX_B * HD, sizeof(float)));
+            ln.mqa_v     = static_cast<float*>(arena_take(off, (size_t) PREFILL_MAX_B * HD, sizeof(float)));
+            ln.idx_q_in  = static_cast<float*>(arena_take(off, (size_t) PREFILL_MAX_B * N, sizeof(float)));
+            ln.mqa_out   = ln.idx_q_in;  // disjoint lifetimes (mqa_out written only after idx_wq_b)
+            ln.idx_q     = static_cast<float*>(arena_take(off, (size_t) PREFILL_MAX_B * IDX_HEADS * IDX_DIM, sizeof(float)));
+            ln.idx_k_raw = static_cast<float*>(arena_take(off, (size_t) PREFILL_MAX_B * IDX_DIM, sizeof(float)));
+            ln.idx_k     = static_cast<float*>(arena_take(off, (size_t) PREFILL_MAX_B * IDX_DIM, sizeof(float)));
+            ln.idx_w        = static_cast<float*>(arena_take(off, (size_t) PREFILL_MAX_B * IDX_HEADS, sizeof(float)));
+            ln.idx_topk     = static_cast<int32_t*>(arena_take(off, (size_t) PREFILL_MAX_B * IDX_TOP_K, sizeof(int32_t)));
+            ln.v_mqa_part_out = static_cast<float*>(arena_take(off, (size_t) MAX_VERIFY_B * N_HEAD_CARD * MQA_SPLIT_K_V * HD, sizeof(float)));
+            ln.v_mqa_part_m   = static_cast<float*>(arena_take(off, (size_t) MAX_VERIFY_B * N_HEAD_CARD * MQA_SPLIT_K_V, sizeof(float)));
+            ln.v_mqa_part_l   = static_cast<float*>(arena_take(off, (size_t) MAX_VERIFY_B * N_HEAD_CARD * MQA_SPLIT_K_V, sizeof(float)));
+            ln.v_idx_hist     = static_cast<uint32_t*>(arena_take(off, (size_t) MAX_VERIFY_B * IDX_VERIFY_HIST_BINS, sizeof(uint32_t)));
+            ln.v_idx_meta     = static_cast<uint32_t*>(arena_take(off, (size_t) MAX_VERIFY_B * 4, sizeof(uint32_t)));
+            ln.v_idx_cand_i   = static_cast<int32_t*>(arena_take(off, (size_t) MAX_VERIFY_B * IDX_CAND_CAP, sizeof(int32_t)));
+            ln.v_idx_cand_u   = static_cast<uint32_t*>(arena_take(off, (size_t) MAX_VERIFY_B * IDX_CAND_CAP, sizeof(uint32_t)));
+            max_idx_pages  = (max_ctx + IDX_ENV_PAGE - 1) / IDX_ENV_PAGE;
+            ln.v_idx_page_ub  = static_cast<float*>(arena_take(off, (size_t) MAX_VERIFY_B * (size_t) max_idx_pages, sizeof(float)));
+            ln.v_idx_tau_lb   = static_cast<float*>(arena_take(off, MAX_VERIFY_B, sizeof(float)));
+            ln.moe_b_n3       = alloc<int32_t>(3);
+            const size_t idx_sc_elems = (size_t) IDX_SUB_B * (size_t) max_ctx;
+            const size_t idx_sc_off   = (off + 255u) & ~size_t(255u);
+            if (idx_sc_off + idx_sc_elems * sizeof(float) <= ARENA_BRANCH_BYTES) {
+                ln.idx_scores = static_cast<float*>(arena_take(off, idx_sc_elems, sizeof(float)));
+            } else {
+                ln.idx_scores = alloc<float>(idx_sc_elems);
+            }
+        }
+        // Layout B: GDP (~80 MiB with in-place tiled Conv1D)
+        {
+            size_t off = 0;
+            constexpr size_t GDP_MAX_TILES = (PREFILL_MAX_B + GDP_CONV_BT - 1) / GDP_CONV_BT;
+            ln.gdp_qkv   = static_cast<float*>(arena_take(off, (size_t) PREFILL_MAX_B * GDP_C_CARD, sizeof(float)));
+            ln.gdp_halo  = static_cast<float*>(arena_take(off, GDP_MAX_TILES * 3 * GDP_C_CARD, sizeof(float)));
+            ln.gdp_alpha = static_cast<float*>(arena_take(off, (size_t) PREFILL_MAX_B * GDP_H_CARD, sizeof(float)));
+            ln.gdp_beta  = static_cast<float*>(arena_take(off, (size_t) PREFILL_MAX_B * GDP_R * GDP_H_CARD, sizeof(float)));
+            ln.gdp_coef  = static_cast<float4*>(arena_take(off, (size_t) PREFILL_MAX_B * GDP_H_CARD, sizeof(float4)));
+            ln.gdp_gate  = static_cast<float*>(arena_take(off, (size_t) PREFILL_MAX_B * GDP_H_CARD * GDP_V, sizeof(float)));
+            ln.gdp_out   = static_cast<float*>(arena_take(off, (size_t) PREFILL_MAX_B * GDP_H_CARD * GDP_V, sizeof(float)));
+        }
+        // Layout C: Dense FFN (ffn_h [2048 * 6144 * 4B = 48 MiB] at off=0)
+        {
+            size_t off = 0;
+            ln.ffn_h       = static_cast<float*>(arena_take(off, (size_t) PREFILL_MAX_B * FF_DENSE_CARD, sizeof(float)));
+        }
+        // Layout D: MoE (disjoint from Layout C; shexp_h 16 MiB + moe_h_f16 80 MiB + moe_lat_f16 3 MiB + routing/misc ~18 MiB <= 118 MiB)
+        {
+            size_t off = 0;
+            ln.shexp_h     = static_cast<float*>(arena_take(off, (size_t) PREFILL_MAX_B * FF_SH_CARD, sizeof(float)));
+            ln.moe_h_f16   = static_cast<__half*>(arena_take(off, (size_t) PREFILL_MAX_B * TOPK * FF_EXP_CARD, sizeof(__half)));
+            ln.moe_lat_f16 = static_cast<__half*>(arena_take(off, (size_t) PREFILL_MAX_B * MOE_LATENT, sizeof(__half)));
+            ln.router_lg   = static_cast<float*>(arena_take(off, (size_t) PREFILL_MAX_B * NEXP, sizeof(float)));
+            ln.router_prob = static_cast<float*>(arena_take(off, (size_t) MAX_VERIFY_B * NEXP, sizeof(float)));
+            ln.d_topk_id   = alloc<int32_t>((size_t) PREFILL_MAX_B * TOPK);
+            ln.d_topk_w    = alloc<float>((size_t) PREFILL_MAX_B * TOPK);
+            ln.latent_in   = static_cast<float*>(arena_take(off, (size_t) PREFILL_MAX_B * MOE_LATENT, sizeof(float)));
+            ln.latent_n    = static_cast<float*>(arena_take(off, (size_t) PREFILL_MAX_B * MOE_LATENT, sizeof(float)));
+            ln.moe_lat_xq  = static_cast<int8_t*>(arena_take(off, (size_t) PREFILL_MAX_B * MOE_LATENT, sizeof(int8_t)));
+            ln.moe_lat_xd  = static_cast<float*>(arena_take(off, (size_t) PREFILL_MAX_B * EXP_UP_NB, sizeof(float)));
+            // Q8 fallback / B=1 decode never runs concurrently with WMMA moe_h_f16: alias into 80 MiB moe_h_f16 (40 MiB + 5 MiB)
+            ln.moe_h_xq    = reinterpret_cast<int8_t*>(ln.moe_h_f16);
+            ln.moe_h_xd    = reinterpret_cast<float*>(reinterpret_cast<uint8_t*>(ln.moe_h_f16) + ((size_t) 44 << 20));
+            ln.moe_dn_part = static_cast<float*>(arena_take(off, TOPK * MOE_LATENT, sizeof(float)));
+            ln.moe_n_act   = alloc<int32_t>(1);
+            ln.moe_act_exp = alloc<int32_t>(NEXP);
+            ln.moe_act_off = alloc<int32_t>(NEXP);
+            ln.moe_act_cnt  = alloc<int32_t>(NEXP);
+            ln.moe_n_tiles  = alloc<int32_t>(1);
+            ln.moe_tile_exp = alloc<int32_t>(MOE_MAX_TILES);
+            ln.moe_tile_off = alloc<int32_t>(MOE_MAX_TILES);
+            ln.moe_tile_cnt = alloc<int32_t>(MOE_MAX_TILES);
+            ln.moe_grp_tk   = alloc<int32_t>((size_t) PREFILL_MAX_B * TOPK);
+            ln.moe_grp_w   = alloc<float>((size_t) PREFILL_MAX_B * TOPK);
+        }
+
+#if defined(__HIP_PLATFORM_AMD__) || defined(FNX_HIP)
+        if (hipblasCreate(&ln.blas) != HIPBLAS_STATUS_SUCCESS ||
+            hipblasSetStream(ln.blas, ln.stream) != HIPBLAS_STATUS_SUCCESS) {
+            throw std::runtime_error("nemochonk: hipblasCreate/SetStream failed");
+        }
+#else
+        if (cublasCreate(&ln.blas) != CUBLAS_STATUS_SUCCESS ||
+            cublasSetStream(ln.blas, ln.stream) != CUBLAS_STATUS_SUCCESS) {
+            throw std::runtime_error("nemochonk: cublasCreate/SetStream failed");
+        }
+#endif
+
+        ln.d_ar_seq = alloc<uint64_t>(1);
+        ck(cudaMemset(ln.d_ar_seq, 0, sizeof(uint64_t)), "memset(d_ar_seq)");
+#if defined(__HIP_PLATFORM_AMD__) || defined(FNX_HIP)
+        if (peer) {
+            const size_t pbuf_bytes = (size_t) 2 * AR_CHUNK * sizeof(float);
+            const size_t pfl_bytes  = (size_t) 2 * P2P_AR_BLKS * sizeof(uint64_t);
+            if (hipExtMallocWithFlags((void**) &ln.p2p_my_buf, pbuf_bytes, hipDeviceMallocFinegrained) != hipSuccess ||
+                hipExtMallocWithFlags((void**) &ln.p2p_my_fl,  pfl_bytes,  hipDeviceMallocFinegrained) != hipSuccess) {
+                throw std::runtime_error("nemochonk: hipExtMallocWithFlags(finegrained P2P) failed");
+            }
+            ck(cudaMemset(ln.p2p_my_buf, 0, pbuf_bytes), "zero p2p_my_buf");
+            ck(cudaMemset(ln.p2p_my_fl,  0, pfl_bytes),  "zero p2p_my_fl");
+        }
+#endif
+        if (has_mtp) {
+            // Alias 72 MiB of MTP prefill buffers onto dead target prefill buffers (streams & branch_arena):
+            // mtp_res (0..24 MiB) and mtp_h_in (24..48 MiB) live in streams (72 MiB); mtp_pf_h lives in branch_arena.
+            ln.mtp_res     = ln.streams;
+            ln.mtp_h_in    = ln.streams + (size_t) PREFILL_MAX_B * N;
+            ln.mtp_pf_h    = reinterpret_cast<float*>(ln.branch_arena);
+            ln.d_mtp_toks  = alloc<int32_t>(PREFILL_MAX_B);
+        }
+    }
+
+    void create_pair_events() {
+        for (int l = 0; l < NL; ++l) {
+            ck(cudaEventCreateWithFlags(&pair_conv_ev[l], cudaEventDisableTiming), "cudaEventCreate(pair)");
+            ck(cudaEventCreateWithFlags(&pair_state_ev[l], cudaEventDisableTiming), "cudaEventCreate(pair)");
+        }
+        ck(cudaEventCreateWithFlags(&pair_end_ev, cudaEventDisableTiming), "cudaEventCreate(pair)");
     }
 
     ~CardState() {
@@ -294,13 +496,23 @@ struct NcEngine::CardState {
         }
         if (swap_stream) { (void) cudaStreamSynchronize(swap_stream); (void) cudaStreamDestroy(swap_stream); }
         if (swap_done_ev) (void) cudaEventDestroy(swap_done_ev);
+        if (moe_stream) { (void) cudaStreamSynchronize(moe_stream); (void) cudaStreamDestroy(moe_stream); }
+        if (moe_fork_ev) (void) cudaEventDestroy(moe_fork_ev);
+        if (moe_join_ev) (void) cudaEventDestroy(moe_join_ev);
+        if (save_stream) (void) cudaStreamDestroy(save_stream);
+        if (h_save_pages) (void) cudaFreeHost(h_save_pages);
+        if (h_save_ckpt) (void) cudaFreeHost(h_save_ckpt);
         for (int i = 0; i < PROF_MAX_EV; ++i) {
             if (prof_ev[i]) { (void) cudaEventDestroy(prof_ev[i]); prof_ev[i] = nullptr; }
+        }
+        for (LaneScratch* ln : {static_cast<LaneScratch*>(this), &lane1}) {
+            if (ln->fetch_stream) { (void) cudaStreamSynchronize(ln->fetch_stream); (void) cudaStreamDestroy(ln->fetch_stream); }
+            if (ln->fetch_plan_ev) (void) cudaEventDestroy(ln->fetch_plan_ev);
+            if (ln->fetch_done_ev) (void) cudaEventDestroy(ln->fetch_done_ev);
         }
         for (void* p : dev_allocs) (void) cudaFree(p);
         for (auto& eb : kv_elastic) eb.release();
         if (h_cpu_mb) (void) cudaFreeHost(h_cpu_mb);
-        if (h_tokens) (void) cudaFreeHost(h_tokens);
         if (h_pos)    (void) cudaFreeHost(h_pos);
         if (h_dec_args) (void) cudaFreeHost(h_dec_args);
         if (h_verify_args) (void) cudaFreeHost(h_verify_args);
@@ -312,14 +524,22 @@ struct NcEngine::CardState {
         if (h_argmax_val) (void) cudaFreeHost(h_argmax_val);
         if (h_argmax_val2) (void) cudaFreeHost(h_argmax_val2);
         if (h_ar_err) (void) cudaFreeHost(h_ar_err);
-        if (p2p_my_buf) (void) cudaFree(p2p_my_buf);
-        if (p2p_my_fl) (void) cudaFree(p2p_my_fl);
+        for (int l = 0; l < NL; ++l) {
+            if (pair_conv_ev[l])  (void) cudaEventDestroy(pair_conv_ev[l]);
+            if (pair_state_ev[l]) (void) cudaEventDestroy(pair_state_ev[l]);
+        }
+        if (pair_end_ev) (void) cudaEventDestroy(pair_end_ev);
+        for (LaneScratch* ln : {static_cast<LaneScratch*>(this), &lane1}) {
+            if (ln->h_tokens) (void) cudaFreeHost(ln->h_tokens);
+            if (ln->p2p_my_buf) (void) cudaFree(ln->p2p_my_buf);
+            if (ln->p2p_my_fl) (void) cudaFree(ln->p2p_my_fl);
 #if defined(__HIP_PLATFORM_AMD__) || defined(FNX_HIP)
-        if (blas) (void) hipblasDestroy(blas);
+            if (ln->blas) (void) hipblasDestroy(ln->blas);
 #else
-        if (blas) (void) cublasDestroy(blas);
+            if (ln->blas) (void) cublasDestroy(ln->blas);
 #endif
-        if (stream) (void) cudaStreamDestroy(stream);
+            if (ln->stream) (void) cudaStreamDestroy(ln->stream);
+        }
     }
 };
 
@@ -330,6 +550,7 @@ NcEngine::NcEngine(NcModel& model, int max_ctx) : model_(model), max_ctx_(max_ct
     prefill_chunk_ = env_int_clamped("FNX_PREFILL_CHUNK", PREFILL_MAX_B, 1, PREFILL_MAX_B);
     mtp_split_head_ = NCARD == 2 && env_int_clamped("FNX_MTP_SPLIT_HEAD", 0, 0, 1) != 0;
     verify_prof_   = (env_int_clamped("FNX_VERIFY_PROF", 0, 0, 1) != 0);
+    prefill_prof_  = (env_int_clamped("FNX_PREFILL_PROF", 0, 0, 1) != 0);
     two_stage_idx_ = (env_int_clamped("FNX_IDX_TWO_STAGE", 0, 0, 1) != 0);
     moe_pf_i8_     = (env_int_clamped("FNX_MOE_PF_I8", 0, 0, 1) != 0);
     cpu_experts_   = (env_int_clamped("FNX_CPU_EXPERTS", 1, 0, 1) != 0);
@@ -377,29 +598,35 @@ NcEngine::NcEngine(NcModel& model, int max_ctx) : model_(model), max_ctx_(max_ct
     }
 #endif
 
+    // The all-reduce through host memory blocks its worker thread, so two passes at once need the peer path.
+    pair_prefill_ = peer_on_ && env_int_clamped("FNX_PREFILL_PAIR", nc_fast_paths() ? 1 : 0, 0, 1) != 0;
+
     // Initialize per-card state & caches
     for (int c = 0; c < NCARD; ++c) {
         cs_[c] = std::make_unique<CardState>();
         CardState& st = *cs_[c];
         st.dev = model_.card(c).dev;
         ck(cudaSetDevice(st.dev), "cudaSetDevice");
-        ck(cudaStreamCreateWithFlags(&st.stream, cudaStreamNonBlocking), "cudaStreamCreate");
         ck(cudaStreamCreateWithFlags(&st.swap_stream, cudaStreamNonBlocking), "cudaStreamCreate(swap)");
         ck(cudaEventCreateWithFlags(&st.swap_done_ev, cudaEventDisableTiming), "cudaEventCreate(swap_done)");
+        st.alloc_lane(st, max_ctx_, model_.has_mtp(), peer_on_);
+        if (pair_prefill_) {
+            st.alloc_lane(st.lane1, max_ctx_, model_.has_mtp(), peer_on_);
+            st.create_pair_events();
+        }
+#if defined(__HIP_PLATFORM_AMD__) || defined(FNX_HIP)
+        if (model_.moe_fetch_slots(c) > 0 && strata_wmma_gfx11_device()) {
+            st.alloc_fetch(st, model_.moe_fetch_slots(c));
+            if (pair_prefill_) st.alloc_fetch(st.lane1, model_.moe_fetch_slots(c));
+        }
+#endif
 
-        st.d_tokens   = st.alloc<int32_t>(PREFILL_MAX_B);
-        ck(cudaHostAlloc((void**) &st.h_tokens, (size_t) PREFILL_MAX_B * sizeof(int32_t), cudaHostAllocPortable), "cudaHostAlloc(h_tokens)");
         st.d_pos      = st.alloc<int32_t>(1);
         ck(cudaHostAlloc((void**) &st.h_pos, sizeof(int32_t), cudaHostAllocPortable), "cudaHostAlloc(h_pos)");
         ck(cudaHostAlloc((void**) &st.h_dec_args, 2 * sizeof(int32_t), cudaHostAllocMapped | cudaHostAllocPortable), "cudaHostAlloc(h_dec_args)");
         ck(cudaHostGetDevicePointer((void**) &st.d_dec_args, st.h_dec_args, 0), "cudaHostGetDevicePointer(h_dec_args)");
         ck(cudaHostAlloc((void**) &st.h_verify_args, (size_t) (MAX_VERIFY_B + 1) * sizeof(int32_t), cudaHostAllocMapped | cudaHostAllocPortable), "cudaHostAlloc(h_verify_args)");
         ck(cudaHostGetDevicePointer((void**) &st.d_verify_args, st.h_verify_args, 0), "cudaHostGetDevicePointer(h_verify_args)");
-
-        st.streams    = st.alloc<float>((size_t) PREFILL_MAX_B * HC * N);
-        st.cur        = st.alloc<float>((size_t) PREFILL_MAX_B * N);
-        st.shortcut   = st.alloc<float>((size_t) PREFILL_MAX_B * N);
-        st.upd        = st.alloc<float>((size_t) AR_MAX);
 
         st.idx_hist     = st.alloc<uint32_t>(IDX_HIST_BINS);
         st.idx_meta     = st.alloc<uint32_t>(4);
@@ -422,144 +649,35 @@ NcEngine::NcEngine(NcModel& model, int max_ctx) : model_(model), max_ctx_(max_ct
 
         st.logits     = st.alloc<float>(VOCAB_CARD);
 
-        st.act_xq      = st.alloc<int8_t>((size_t) PREFILL_MAX_B * N);
-        st.act_xd      = st.alloc<float>((size_t) PREFILL_MAX_B * (N / 32));
         st.sh_xq       = st.alloc<int8_t>((size_t) MAX_VERIFY_B * FF_DENSE_CARD);
         st.sh_xd       = st.alloc<float>((size_t) MAX_VERIFY_B * (FF_DENSE_CARD / 32));
         st.shortcut_xq = st.alloc<int8_t>((size_t) MAX_VERIFY_B * N);
         st.shortcut_xd = st.alloc<float>((size_t) MAX_VERIFY_B * (N / 32));
-        st.w_f16       = nullptr;  // lazy-allocated only if Q8 WMMA fallback runs
-
-        // Unified branch scratch arena (136 MiB: in-place GDP Conv1D + IDX_SUB_B=64 idx_scores 64 MiB)
-        constexpr size_t ARENA_BRANCH_BYTES = (size_t) 136 << 20;
-        constexpr size_t XF16_BYTES         = (size_t) PREFILL_MAX_B * FF_DENSE_CARD * sizeof(__half);
-        constexpr size_t ARENA_BYTES        = ARENA_BRANCH_BYTES + XF16_BYTES;
-        st.branch_arena = st.alloc<uint8_t>(ARENA_BYTES);
-        st.x_f16        = reinterpret_cast<__half*>(st.branch_arena + ARENA_BRANCH_BYTES);
-
-        auto arena_take = [&](size_t& cur_off, size_t count, size_t elem_sz) -> void* {
-            cur_off = (cur_off + 255u) & ~size_t(255u);
-            if (cur_off + count * elem_sz > ARENA_BRANCH_BYTES) {
-                throw std::runtime_error("nemochonk: branch arena overflow");
-            }
-            void* ptr = st.branch_arena + cur_off;
-            cur_off += count * elem_sz;
-            return ptr;
-        };
-
-        // Layout A: MQA + Indexer (~82 MiB)
-        {
-            size_t off = 0;
-            st.mqa_q     = static_cast<float*>(arena_take(off, (size_t) PREFILL_MAX_B * N_HEAD_CARD * HD, sizeof(float)));
-            st.mqa_k     = static_cast<float*>(arena_take(off, (size_t) PREFILL_MAX_B * HD, sizeof(float)));
-            st.mqa_v     = static_cast<float*>(arena_take(off, (size_t) PREFILL_MAX_B * HD, sizeof(float)));
-            st.idx_q_in  = static_cast<float*>(arena_take(off, (size_t) PREFILL_MAX_B * N, sizeof(float)));
-            st.mqa_out   = st.idx_q_in;  // disjoint lifetimes (mqa_out written only after idx_wq_b)
-            st.idx_q     = static_cast<float*>(arena_take(off, (size_t) PREFILL_MAX_B * IDX_HEADS * IDX_DIM, sizeof(float)));
-            st.idx_k_raw = static_cast<float*>(arena_take(off, (size_t) PREFILL_MAX_B * IDX_DIM, sizeof(float)));
-            st.idx_k     = static_cast<float*>(arena_take(off, (size_t) PREFILL_MAX_B * IDX_DIM, sizeof(float)));
-            st.idx_w        = static_cast<float*>(arena_take(off, (size_t) PREFILL_MAX_B * IDX_HEADS, sizeof(float)));
-            st.idx_topk     = static_cast<int32_t*>(arena_take(off, (size_t) PREFILL_MAX_B * IDX_TOP_K, sizeof(int32_t)));
-            st.v_mqa_part_out = static_cast<float*>(arena_take(off, (size_t) MAX_VERIFY_B * N_HEAD_CARD * MQA_SPLIT_K_V * HD, sizeof(float)));
-            st.v_mqa_part_m   = static_cast<float*>(arena_take(off, (size_t) MAX_VERIFY_B * N_HEAD_CARD * MQA_SPLIT_K_V, sizeof(float)));
-            st.v_mqa_part_l   = static_cast<float*>(arena_take(off, (size_t) MAX_VERIFY_B * N_HEAD_CARD * MQA_SPLIT_K_V, sizeof(float)));
-            st.v_idx_hist     = static_cast<uint32_t*>(arena_take(off, (size_t) MAX_VERIFY_B * IDX_VERIFY_HIST_BINS, sizeof(uint32_t)));
-            st.v_idx_meta     = static_cast<uint32_t*>(arena_take(off, (size_t) MAX_VERIFY_B * 4, sizeof(uint32_t)));
-            st.v_idx_cand_i   = static_cast<int32_t*>(arena_take(off, (size_t) MAX_VERIFY_B * IDX_CAND_CAP, sizeof(int32_t)));
-            st.v_idx_cand_u   = static_cast<uint32_t*>(arena_take(off, (size_t) MAX_VERIFY_B * IDX_CAND_CAP, sizeof(uint32_t)));
-            st.max_idx_pages  = (max_ctx_ + IDX_ENV_PAGE - 1) / IDX_ENV_PAGE;
-            st.v_idx_page_ub  = static_cast<float*>(arena_take(off, (size_t) MAX_VERIFY_B * (size_t) st.max_idx_pages, sizeof(float)));
-            st.v_idx_tau_lb   = static_cast<float*>(arena_take(off, MAX_VERIFY_B, sizeof(float)));
-            st.moe_b_n3       = st.alloc<int32_t>(3);
-            const size_t idx_sc_elems = (size_t) IDX_SUB_B * (size_t) max_ctx_;
-            const size_t idx_sc_off   = (off + 255u) & ~size_t(255u);
-            if (idx_sc_off + idx_sc_elems * sizeof(float) <= ARENA_BRANCH_BYTES) {
-                st.idx_scores = static_cast<float*>(arena_take(off, idx_sc_elems, sizeof(float)));
-            } else {
-                st.idx_scores = st.alloc<float>(idx_sc_elems);
-            }
-        }
-        // Layout B: GDP (~80 MiB with in-place tiled Conv1D)
-        {
-            size_t off = 0;
-            constexpr size_t GDP_MAX_TILES = (PREFILL_MAX_B + GDP_CONV_BT - 1) / GDP_CONV_BT;
-            st.gdp_qkv   = static_cast<float*>(arena_take(off, (size_t) PREFILL_MAX_B * GDP_C_CARD, sizeof(float)));
-            st.gdp_halo  = static_cast<float*>(arena_take(off, GDP_MAX_TILES * 3 * GDP_C_CARD, sizeof(float)));
-            st.gdp_alpha = static_cast<float*>(arena_take(off, (size_t) PREFILL_MAX_B * GDP_H_CARD, sizeof(float)));
-            st.gdp_beta  = static_cast<float*>(arena_take(off, (size_t) PREFILL_MAX_B * GDP_R * GDP_H_CARD, sizeof(float)));
-            st.gdp_gate  = static_cast<float*>(arena_take(off, (size_t) PREFILL_MAX_B * GDP_H_CARD * GDP_V, sizeof(float)));
-            st.gdp_out   = static_cast<float*>(arena_take(off, (size_t) PREFILL_MAX_B * GDP_H_CARD * GDP_V, sizeof(float)));
-        }
-        // Layout C: Dense FFN (ffn_h [2048 * 6144 * 4B = 48 MiB] at off=0)
-        {
-            size_t off = 0;
-            st.ffn_h       = static_cast<float*>(arena_take(off, (size_t) PREFILL_MAX_B * FF_DENSE_CARD, sizeof(float)));
-        }
-        // Layout D: MoE (disjoint from Layout C; shexp_h 16 MiB + moe_h_f16 80 MiB + moe_lat_f16 3 MiB + routing/misc ~18 MiB <= 118 MiB)
-        {
-            size_t off = 0;
-            st.shexp_h     = static_cast<float*>(arena_take(off, (size_t) PREFILL_MAX_B * FF_SH_CARD, sizeof(float)));
-            st.moe_h_f16   = static_cast<__half*>(arena_take(off, (size_t) PREFILL_MAX_B * TOPK * FF_EXP_CARD, sizeof(__half)));
-            st.moe_lat_f16 = static_cast<__half*>(arena_take(off, (size_t) PREFILL_MAX_B * MOE_LATENT, sizeof(__half)));
-            st.router_lg   = static_cast<float*>(arena_take(off, (size_t) PREFILL_MAX_B * NEXP, sizeof(float)));
-            st.router_prob = static_cast<float*>(arena_take(off, (size_t) MAX_VERIFY_B * NEXP, sizeof(float)));
-            st.d_topk_id   = static_cast<int32_t*>(arena_take(off, (size_t) PREFILL_MAX_B * TOPK, sizeof(int32_t)));
-            st.d_topk_w    = static_cast<float*>(arena_take(off, (size_t) PREFILL_MAX_B * TOPK, sizeof(float)));
-            st.latent_in   = static_cast<float*>(arena_take(off, (size_t) PREFILL_MAX_B * MOE_LATENT, sizeof(float)));
-            st.latent_n    = static_cast<float*>(arena_take(off, (size_t) PREFILL_MAX_B * MOE_LATENT, sizeof(float)));
-            st.moe_lat_xq  = static_cast<int8_t*>(arena_take(off, (size_t) PREFILL_MAX_B * MOE_LATENT, sizeof(int8_t)));
-            st.moe_lat_xd  = static_cast<float*>(arena_take(off, (size_t) PREFILL_MAX_B * EXP_UP_NB, sizeof(float)));
-            // Q8 fallback / B=1 decode never runs concurrently with WMMA moe_h_f16: alias into 80 MiB moe_h_f16 (40 MiB + 5 MiB)
-            st.moe_h_xq    = reinterpret_cast<int8_t*>(st.moe_h_f16);
-            st.moe_h_xd    = reinterpret_cast<float*>(reinterpret_cast<uint8_t*>(st.moe_h_f16) + ((size_t) 44 << 20));
-            st.moe_dn_part = static_cast<float*>(arena_take(off, TOPK * MOE_LATENT, sizeof(float)));
-            st.moe_n_act   = static_cast<int32_t*>(arena_take(off, 1, sizeof(int32_t)));
-            st.moe_act_exp = static_cast<int32_t*>(arena_take(off, NEXP, sizeof(int32_t)));
-            st.moe_act_off = static_cast<int32_t*>(arena_take(off, NEXP, sizeof(int32_t)));
-            st.moe_act_cnt  = static_cast<int32_t*>(arena_take(off, NEXP, sizeof(int32_t)));
-            st.moe_n_tiles  = static_cast<int32_t*>(arena_take(off, 1, sizeof(int32_t)));
-            st.moe_tile_exp = static_cast<int32_t*>(arena_take(off, MOE_MAX_TILES, sizeof(int32_t)));
-            st.moe_tile_off = static_cast<int32_t*>(arena_take(off, MOE_MAX_TILES, sizeof(int32_t)));
-            st.moe_tile_cnt = static_cast<int32_t*>(arena_take(off, MOE_MAX_TILES, sizeof(int32_t)));
-            st.moe_grp_tk   = static_cast<int32_t*>(arena_take(off, (size_t) PREFILL_MAX_B * TOPK, sizeof(int32_t)));
-            st.moe_grp_w   = static_cast<float*>(arena_take(off, (size_t) PREFILL_MAX_B * TOPK, sizeof(float)));
-        }
         st.use_decode_graph = !verify_prof_ && peer_on_ && (env_int_clamped("FNX_DECODE_GRAPH", 1, 0, 1) != 0);
-        if (verify_prof_ && c == 0) {
+#if defined(__HIP_PLATFORM_AMD__) || defined(FNX_HIP)
+        if (peer_on_ && !verify_prof_ && arch.n_moe_layers > 0 && env_int_clamped("FNX_VERIFY_FORK", nc_fast_paths() ? 1 : 0, 0, 1) != 0) {
+            ck(cudaStreamCreateWithFlags(&st.moe_stream, cudaStreamNonBlocking), "cudaStreamCreate(moe)");
+            ck(cudaEventCreateWithFlags(&st.moe_fork_ev, cudaEventDisableTiming), "cudaEventCreate(moe fork)");
+            ck(cudaEventCreateWithFlags(&st.moe_join_ev, cudaEventDisableTiming), "cudaEventCreate(moe join)");
+            st.vm_router_lg   = st.alloc<float>((size_t) MAX_VERIFY_B * NEXP);
+            st.vm_router_prob = st.alloc<float>((size_t) MAX_VERIFY_B * NEXP);
+            st.vm_lat_xq      = st.alloc<int8_t>((size_t) MAX_VERIFY_B * MOE_LATENT);
+            st.vm_lat_xd      = st.alloc<float>((size_t) MAX_VERIFY_B * EXP_UP_NB);
+            st.vm_h_xq        = st.alloc<int8_t>((size_t) MAX_VERIFY_B * TOPK * FF_EXP_CARD);
+            st.vm_h_xd        = st.alloc<float>((size_t) MAX_VERIFY_B * TOPK * EXP_DN_NB);
+            st.vm_part_dn     = st.alloc<float>((size_t) MAX_VERIFY_B * TOPK * MOE_LATENT);
+            st.vm_topk_done   = st.alloc<uint32_t>(1);
+            ck(cudaMemset(st.vm_topk_done, 0, sizeof(uint32_t)), "zero topk_done");
+        }
+#endif
+        if ((verify_prof_ || prefill_prof_) && c == 0) {
             for (int i = 0; i < CardState::PROF_MAX_EV; ++i) {
                 ck(cudaEventCreate(&st.prof_ev[i]), "cudaEventCreate(prof_ev)");
             }
         }
-#if defined(__HIP_PLATFORM_AMD__) || defined(FNX_HIP)
-        if (hipblasCreate(&st.blas) != HIPBLAS_STATUS_SUCCESS ||
-            hipblasSetStream(st.blas, st.stream) != HIPBLAS_STATUS_SUCCESS) {
-            throw std::runtime_error("nemochonk: hipblasCreate/SetStream failed");
-        }
-#else
-        if (cublasCreate(&st.blas) != CUBLAS_STATUS_SUCCESS ||
-            cublasSetStream(st.blas, st.stream) != CUBLAS_STATUS_SUCCESS) {
-            throw std::runtime_error("nemochonk: cublasCreate/SetStream failed");
-        }
-#endif
-
-        st.d_ar_seq = st.alloc<uint64_t>(1);
-        ck(cudaMemset(st.d_ar_seq, 0, sizeof(uint64_t)), "memset(d_ar_seq)");
         ck(cudaHostAlloc((void**) &st.h_ar_err, sizeof(uint32_t), cudaHostAllocMapped | cudaHostAllocPortable), "cudaHostAlloc(ar_err)");
         *st.h_ar_err = 0;
         ck(cudaHostGetDevicePointer((void**) &st.d_ar_err, st.h_ar_err, 0), "cudaHostGetDevicePointer(ar_err)");
-#if defined(__HIP_PLATFORM_AMD__) || defined(FNX_HIP)
-        if (peer_on_) {
-            const size_t pbuf_bytes = (size_t) 2 * AR_CHUNK * sizeof(float);
-            const size_t pfl_bytes  = (size_t) 2 * P2P_AR_BLKS * sizeof(uint64_t);
-            if (hipExtMallocWithFlags((void**) &st.p2p_my_buf, pbuf_bytes, hipDeviceMallocFinegrained) != hipSuccess ||
-                hipExtMallocWithFlags((void**) &st.p2p_my_fl,  pfl_bytes,  hipDeviceMallocFinegrained) != hipSuccess) {
-                throw std::runtime_error("nemochonk: hipExtMallocWithFlags(finegrained P2P) failed");
-            }
-            ck(cudaMemset(st.p2p_my_buf, 0, pbuf_bytes), "zero p2p_my_buf");
-            ck(cudaMemset(st.p2p_my_fl,  0, pfl_bytes),  "zero p2p_my_fl");
-        }
-#endif
-
         st.k_cache_q.resize((size_t) arch.n_attn_layers);
         st.k_cache_d.resize((size_t) arch.n_attn_layers);
         st.v_cache_q.resize((size_t) arch.n_attn_layers);
@@ -671,20 +789,21 @@ NcEngine::NcEngine(NcModel& model, int max_ctx) : model_(model), max_ctx_(max_ct
             st.mtp_v_d     = st.alloc<uint16_t>((size_t) max_ctx_ * (HD / 32));
             st.mtp_k_idx_q = st.alloc<int8_t>((size_t) max_ctx_ * IDX_DIM);
             st.mtp_k_idx_d = st.alloc<uint16_t>((size_t) max_ctx_ * (IDX_DIM / 32));
-            // Alias 72 MiB of MTP prefill buffers onto dead target prefill buffers (streams & branch_arena):
-            // mtp_res (0..24 MiB) and mtp_h_in (24..48 MiB) live in streams (72 MiB); mtp_pf_h lives in branch_arena.
-            st.mtp_res     = st.streams;
-            st.mtp_h_in    = st.streams + (size_t) PREFILL_MAX_B * N;
-            st.mtp_pf_h    = reinterpret_cast<float*>(st.branch_arena);
             st.mtp_h_save  = st.alloc<float>((size_t) MAX_VERIFY_B * N);
             st.mtp_h_cur   = st.alloc<float>(N);
             st.mtp_h_draft = st.alloc<float>(N);
-            st.d_mtp_toks  = st.alloc<int32_t>(PREFILL_MAX_B);
             ck(cudaHostAlloc((void**) &st.h_mtp_args, 2 * sizeof(int32_t), cudaHostAllocMapped | cudaHostAllocPortable), "cudaHostAlloc(h_mtp_args)");
             ck(cudaHostGetDevicePointer((void**) &st.d_mtp_args, st.h_mtp_args, 0), "cudaHostGetDevicePointer(h_mtp_args)");
             ck(cudaHostAlloc((void**) &st.h_mtp_sync_toks, (size_t) MAX_VERIFY_B * sizeof(int32_t), cudaHostAllocMapped | cudaHostAllocPortable), "cudaHostAlloc(h_mtp_sync_toks)");
             ck(cudaHostGetDevicePointer((void**) &st.d_mtp_sync_toks, st.h_mtp_sync_toks, 0), "cudaHostGetDevicePointer(h_mtp_sync_toks)");
             st.d_draft_rows = st.alloc<int32_t>(VOCAB_CARD);
+        }
+        if (prefix_cache_) {
+            size_t page_b = 0;
+            for (const KvSeg& g : kv_page_segments(c)) page_b += g.page_bytes;
+            ck(cudaStreamCreateWithFlags(&st.save_stream, cudaStreamNonBlocking), "cudaStreamCreate(save)");
+            if (page_b > 0) ck(cudaHostAlloc((void**) &st.h_save_pages, SAVE_PAGES * page_b, cudaHostAllocPortable), "cudaHostAlloc(save pages)");
+            ck(cudaHostAlloc((void**) &st.h_save_ckpt, std::max<size_t>(1, ckpt_card_bytes()), cudaHostAllocPortable), "cudaHostAlloc(save ckpt)");
         }
     }
 
@@ -693,6 +812,8 @@ NcEngine::NcEngine(NcModel& model, int max_ctx) : model_(model), max_ctx_(max_ct
             const int peer = 1 - c;
             cs_[c]->p2p_peer_buf = cs_[peer]->p2p_my_buf;
             cs_[c]->p2p_peer_fl  = cs_[peer]->p2p_my_fl;
+            cs_[c]->lane1.p2p_peer_buf = cs_[peer]->lane1.p2p_my_buf;
+            cs_[c]->lane1.p2p_peer_fl  = cs_[peer]->lane1.p2p_my_fl;
         }
     }
 
@@ -715,8 +836,21 @@ NcEngine::NcEngine(NcModel& model, int max_ctx) : model_(model), max_ctx_(max_ct
     }
 }
 
+static std::array<size_t, 6> kv_layer_bytes(int n_tokens) {   // in the order of CardState::kv_elastic
+    const size_t n_t = (size_t) n_tokens;
+    return {
+        n_t * HD,
+        n_t * (HD / 32) * sizeof(uint16_t),
+        n_t * HD,
+        n_t * (HD / 32) * sizeof(uint16_t),
+        n_t * IDX_DIM,
+        n_t * (IDX_DIM / 32) * sizeof(uint16_t),
+    };
+}
+
 NcEngine::~NcEngine() {
-    if (verify_prof_) dump_and_reset_prof("dtor");
+    wait_prefix_save();
+    if (verify_prof_ || prefill_prof_) dump_and_reset_prof("dtor");
     bar_.abort();
     {
         std::lock_guard<std::mutex> lk(cmd_mu_);
@@ -803,9 +937,11 @@ void NcEngine::worker_loop(int c) {
                 if (ar_resync_) {
                     const uint64_t seq = ar_epoch_ << 32;  // above every tag used so far, so an old flag cannot match
                     ck(cudaMemcpy(st.d_ar_seq, &seq, sizeof(seq), cudaMemcpyHostToDevice), "resync ar_seq");
+                    if (st.lane1.d_ar_seq) ck(cudaMemcpy(st.lane1.d_ar_seq, &seq, sizeof(seq), cudaMemcpyHostToDevice), "resync ar_seq lane1");
                 }
                 if (elastic_kv_) {
-                    for (auto& eb : st.kv_elastic) eb.trim(0);
+                    const auto keep = kv_layer_bytes(reset_keep_tokens_);
+                    for (size_t i = 0; i < st.kv_elastic.size(); ++i) st.kv_elastic[i].trim(i < st.kv_elastic.size() / 6 * 6 ? keep[i % 6] : 0);
                 }
             } else if (cmd == Cmd::RollbackVerify) {
                 rollback_gdp_card(c, cur_rollback_keep_);
@@ -1004,6 +1140,15 @@ static void gemm_q8s(
         }
         return;
     }
+#if defined(__HIP_PLATFORM_AMD__) || defined(FNX_HIP)
+    if (nc_fast_paths() && B >= 64 && n_out < 128 && (n_in & 63) == 0 && y_offset == 0 && y_stride == n_out && scale == 1.0f && !add_to_y && !apply_relu2 &&
+        strata_wmma_gfx11_device()) {   // the GDP gates: a handful of rows
+        if (!x_ready_f16) {
+            k_f32_to_f16_batch<<<grid_256(B * n_in), 256, 0, s>>>(x, st.x_f16, B * n_in);
+        }
+        if (strata_pf_hcdown_q8_f16_nk(reinterpret_cast<const uint16_t*>(st.x_f16), W.q, W.d, y, B, n_out, n_in, s)) return;
+    }
+#endif
     if (B >= 32 && n_out >= 128 && (!apply_relu2 || y_stride == n_out)) {
         if (!x_ready_f16) {
             k_f32_to_f16_batch<<<grid_256(B * n_in), 256, 0, s>>>(x, st.x_f16, B * n_in);
@@ -1382,12 +1527,45 @@ void NcEngine::run_forward_verify_body(int c, bool long_ctx, bool full_logits) {
         k_inc_u64<<<1, 1, 0, s>>>(st.d_ar_seq);
     }
 #endif
+    // The experts read the streams as they are before the layer's attention or GDP branch, so they can run next to it.
+    const bool fork = st.moe_stream && !do_prof;
+    float*  router_lg   = fork ? st.vm_router_lg   : st.router_lg;
+    float*  router_prob = fork ? st.vm_router_prob : st.router_prob;
+    int8_t* lat_xq      = fork ? st.vm_lat_xq      : st.moe_lat_xq;
+    float*  lat_xd      = fork ? st.vm_lat_xd      : st.moe_lat_xd;
+    int8_t* h_xq        = fork ? st.vm_h_xq        : st.moe_h_xq;
+    float*  h_xd        = fork ? st.vm_h_xd        : st.moe_h_xd;
+    float*  v_part_dn   = fork ? st.vm_part_dn
+                               : reinterpret_cast<float*>(reinterpret_cast<uint8_t*>(st.moe_h_f16) + ((size_t) 48 << 20));
+    auto run_experts = [&](const NcLayerMeta& lm, const NcLayerW& lw, cudaStream_t q) {
+        (void) lm;
+        if (cpu_experts_ && st.h_cpu_mb) {
+            const NcExpertCache& ec = model_.card(c).ecache;
+            const uintptr_t hpd = (uintptr_t) ec.h_pool_dev;
+            const size_t hpb    = (size_t) ec.n_host_slots * EXP_SLOT_BYTES;
+            if (!fork) k_cpu_moe_kick<B_VAL><<<1, 128, 0, q>>>(
+                lw.d_ep_up, st.d_topk_id, st.d_topk_w, lat_xq, lat_xd,
+                hpd, hpb, st.d_cpu_mb, st.d_cpu_seq, st.d_cpu_n_miss);
+            k_mxfp4_moe_up_relu2_q8_out_batch<B_VAL><<<SMALL_B_GROUPS, 256, 0, q>>>(
+                lw.d_ep_up, st.d_topk_id, lat_xq, lat_xd, h_xq, h_xd, hpd, hpb);
+            k_mxfp4_moe_down_q8_batch_10<B_VAL><<<SMALL_B_GROUPS, 128, 0, q>>>(
+                lw.d_ep_dn, st.d_topk_id, st.d_topk_w, h_xq, h_xd, v_part_dn, hpd + EXP_UP_BYTES, hpb);
+            if (!fork) k_cpu_moe_wait_accum<<<1, 256, 0, q>>>(
+                st.d_cpu_mb, st.d_cpu_seq, st.d_cpu_n_miss, v_part_dn, st.d_ar_err);
+        } else {
+            k_mxfp4_moe_up_relu2_q8_out_batch<B_VAL><<<SMALL_B_GROUPS, 256, 0, q>>>(
+                lw.d_ep_up, st.d_topk_id, lat_xq, lat_xd, h_xq, h_xd);
+            k_mxfp4_moe_down_q8_batch_10<B_VAL><<<SMALL_B_GROUPS, 128, 0, q>>>(
+                lw.d_ep_dn, st.d_topk_id, st.d_topk_w, h_xq, h_xd, v_part_dn);
+        }
+    };
     bool cur_ready  = false;
     bool pair_ready = false;
     bool head_ready = false;
     prof_mark(0);
     k_embd_init_streams_batch<<<dim3((unsigned) grid_256(N), (unsigned) B_VAL), 256, 0, s>>>(
         model_.embd_dev_ptr(c), st.d_verify_args, st.streams);
+    constexpr int MOE_UPD_STRIDE = N + MOE_LATENT;
     for (int l = 0; l < NL; ++l) {
         const NcLayerMeta& lm = arch.layers[l];
         const NcLayerW& lw = cw.L[l];
@@ -1410,6 +1588,24 @@ void NcEngine::run_forward_verify_body(int c, bool long_ctx, bool full_logits) {
             }
             pair_ready = false;
             cur_ready = false;
+        }
+
+        if (fork && lm.ffn_exp > 0) {
+            cudaStream_t q = st.moe_stream;
+            ck(cudaEventRecord(st.moe_fork_ev, s), "moe fork record");
+            ck(cudaStreamWaitEvent(q, st.moe_fork_ev, 0), "moe fork wait");
+            k_moe_prep_3way_batch<B_VAL, 1><<<((NEXP + 7) / 8) + (MOE_LATENT / 32), 256, 0, q>>>(
+                lw.ffn_gate_inp, lw.exp_probs_b, st.shortcut, arch.router_bias_on_logits, router_lg, router_prob,
+                nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
+                lw.ffn_latent_down.q, lw.ffn_latent_down.d, st.shortcut_xq, st.shortcut_xd, lat_xq, lat_xd);
+            const NcExpertCache& ec = model_.card(c).ecache;
+            k_router_topk_kick_batch<B_VAL><<<B_VAL, 512, 0, q>>>(
+                router_lg, router_prob, arch.expert_norm, arch.expert_scale, st.d_topk_id, st.d_topk_w,
+                st.d_step_topk + (size_t) lm.moe_idx * B_VAL * TOPK, st.vm_topk_done,
+                lw.d_ep_up, lat_xq, lat_xd, (uintptr_t) ec.h_pool_dev, (size_t) ec.n_host_slots * EXP_SLOT_BYTES,
+                cpu_experts_ ? st.d_cpu_mb : nullptr, st.d_cpu_seq, st.d_cpu_n_miss);
+            run_experts(lm, lw, q);
+            ck(cudaEventRecord(st.moe_join_ev, q), "moe join record");
         }
 
         const bool has_ffn = (lm.ffn_dense > 0 || lm.ffn_exp > 0);
@@ -1469,8 +1665,7 @@ void NcEngine::run_forward_verify_body(int c, bool long_ctx, bool full_logits) {
                 desc.q[1] = lw.mqa_wk.q; desc.d[1] = lw.mqa_wk.d; desc.out[1] = st.mqa_k;     desc.out_stride[1] = HD;               desc.end[1] = desc.end[0] + HD;
                 desc.q[2] = lw.mqa_wv.q; desc.d[2] = lw.mqa_wv.d; desc.out[2] = st.mqa_v;     desc.out_stride[2] = HD;               desc.end[2] = desc.end[1] + HD;
                 desc.q[3] = lw.idx_wk.q; desc.d[3] = lw.idx_wk.d; desc.out[3] = st.idx_k_raw; desc.out_stride[3] = IDX_DIM;          desc.end[3] = desc.end[2] + IDX_DIM;
-                constexpr int RW = (B_VAL <= 4) ? 2 : 1;
-                k_q8s_gemm_segs_small_b_sudot4<4, B_VAL><<<(desc.end[3] + 4 * RW - 1) / (4 * RW), 128, 0, s>>>(desc, st.act_xq, st.act_xd, N);
+                k_q8s_gemm_segs_small_b_sudot4<4, B_VAL><<<SMALL_B_GROUPS, 128, 0, s>>>(desc, st.act_xq, st.act_xd, N);
 
                 k_mqa_ln_store_kv_q8_batch_dpos<false><<<B_VAL, 512, 0, s>>>(
                     st.mqa_k, st.mqa_v, st.idx_k_raw, lw.idx_k_norm, lw.idx_k_norm_b,
@@ -1493,8 +1688,7 @@ void NcEngine::run_forward_verify_body(int c, bool long_ctx, bool full_logits) {
                 desc.q[2] = lw.mqa_wv.q;   desc.d[2] = lw.mqa_wv.d;   desc.out[2] = st.mqa_v;     desc.out_stride[2] = HD;               desc.end[2] = desc.end[1] + HD;
                 desc.q[3] = lw.idx_wk.q;   desc.d[3] = lw.idx_wk.d;   desc.out[3] = st.idx_k_raw; desc.out_stride[3] = IDX_DIM;          desc.end[3] = desc.end[2] + IDX_DIM;
                 desc.q[4] = lw.idx_proj.q; desc.d[4] = lw.idx_proj.d; desc.out[4] = st.idx_w;     desc.out_stride[4] = IDX_HEADS;        desc.end[4] = desc.end[3] + IDX_HEADS;
-                constexpr int RW = (B_VAL <= 4) ? 2 : 1;
-                k_q8s_gemm_segs_small_b_sudot4<5, B_VAL><<<(desc.end[4] + 4 * RW - 1) / (4 * RW), 128, 0, s>>>(desc, st.act_xq, st.act_xd, N, IDX_W_SCALE);
+                k_q8s_gemm_segs_small_b_sudot4<5, B_VAL><<<SMALL_B_GROUPS, 128, 0, s>>>(desc, st.act_xq, st.act_xd, N, IDX_W_SCALE);
 
                 k_mqa_ln_store_kv_q8_batch_dpos<true><<<B_VAL, 512, 0, s>>>(
                     st.mqa_k, st.mqa_v, st.idx_k_raw, lw.idx_k_norm, lw.idx_k_norm_b,
@@ -1574,8 +1768,7 @@ void NcEngine::run_forward_verify_body(int c, bool long_ctx, bool full_logits) {
             desc.q[3] = lw.gdp_wg.q;    desc.d[3] = lw.gdp_wg.d;    desc.out[3] = st.gdp_gate;       desc.out_stride[3] = GDP_H_CARD * GDP_V; desc.end[3] = desc.end[2] + GDP_H_CARD * GDP_V;
             desc.q[4] = lw.gdp_alpha.q; desc.d[4] = lw.gdp_alpha.d; desc.out[4] = alpha_buf;         desc.out_stride[4] = GDP_H_CARD;         desc.end[4] = desc.end[3] + GDP_H_CARD;
             desc.q[5] = lw.gdp_beta.q;  desc.d[5] = lw.gdp_beta.d;  desc.out[5] = beta_buf;          desc.out_stride[5] = GDP_R * GDP_H_CARD; desc.end[5] = desc.end[4] + GDP_R * GDP_H_CARD;
-            constexpr int RW = (B_VAL <= 4) ? 2 : 1;
-            k_q8s_gemm_segs_small_b_sudot4<6, B_VAL><<<(desc.end[5] + 4 * RW - 1) / (4 * RW), 128, 0, s>>>(desc, st.act_xq, st.act_xd, N);
+            k_q8s_gemm_segs_small_b_sudot4<6, B_VAL><<<SMALL_B_GROUPS, 128, 0, s>>>(desc, st.act_xq, st.act_xd, N);
 
             prof_mark(7);
             k_gdp_fused_verify<B_VAL><<<GDP_H_CARD, 512, 0, s>>>(
@@ -1638,7 +1831,6 @@ void NcEngine::run_forward_verify_body(int c, bool long_ctx, bool full_logits) {
                 allreduce_hc_write_card(c, lw.hc_ffn_mix, lw.hc_ffn_write, B_VAL, N, ar_call);
             }
         } else if (lm.ffn_exp > 0) {
-            constexpr int MOE_UPD_STRIDE = N + MOE_LATENT;
             prof_mark(10);
             if (!cur_ready) {
                 k_hc_read_rmsnorm_q8_batch<<<B_VAL, 512, 0, s>>>(
@@ -1646,46 +1838,39 @@ void NcEngine::run_forward_verify_body(int c, bool long_ctx, bool full_logits) {
             }
             cur_ready = false;
 
-            constexpr int PREP_BLKS = ((NEXP + 7) / 8) + (FF_SH_CARD / 32) + (MOE_LATENT / 32);
-            k_moe_prep_3way_batch<B_VAL><<<PREP_BLKS, 256, 0, s>>>(
-                lw.ffn_gate_inp, lw.exp_probs_b, st.shortcut, arch.router_bias_on_logits,
-                st.router_lg, st.router_prob,
-                lw.ffn_up_shexp.q, lw.ffn_up_shexp.d, st.act_xq, st.act_xd, st.sh_xq, st.sh_xd,
-                lw.ffn_latent_down.q, lw.ffn_latent_down.d, st.shortcut_xq, st.shortcut_xd, st.moe_lat_xq, st.moe_lat_xd);
-
             constexpr int RW_SH = (B_VAL <= 4) ? 2 : 1;
-            k_router_topk_and_shexp_down_batch<B_VAL><<<B_VAL + (N / (4 * RW_SH)), 128, 0, s>>>(
-                st.router_lg, st.router_prob, arch.expert_norm, arch.expert_scale, st.d_topk_id, st.d_topk_w,
-                lw.ffn_down_shexp.q, lw.ffn_down_shexp.d, st.sh_xq, st.sh_xd, st.upd, MOE_UPD_STRIDE,
-                st.d_step_topk + (size_t) lm.moe_idx * B_VAL * TOPK);
-            float* v_part_dn = reinterpret_cast<float*>(reinterpret_cast<uint8_t*>(st.moe_h_f16) + ((size_t) 48 << 20));
-            prof_mark(11);
-            if (cpu_experts_ && st.h_cpu_mb) {
-                const NcExpertCache& ec = model_.card(c).ecache;
-                const uintptr_t hpd = (uintptr_t) ec.h_pool_dev;
-                const size_t hpb    = (size_t) ec.n_host_slots * EXP_SLOT_BYTES;
-                k_cpu_moe_kick<B_VAL><<<1, 128, 0, s>>>(
-                    lw.d_ep_up, st.d_topk_id, st.d_topk_w, st.moe_lat_xq, st.moe_lat_xd,
-                    hpd, hpb, st.d_cpu_mb, st.d_cpu_seq, st.d_cpu_n_miss);
-                k_mxfp4_moe_up_relu2_q8_out_batch<B_VAL><<<dim3((unsigned) (FF_EXP_CARD / 32), (unsigned) (B_VAL * TOPK)), 256, 0, s>>>(
-                    lw.d_ep_up, st.d_topk_id, st.moe_lat_xq, st.moe_lat_xd, st.moe_h_xq, st.moe_h_xd, hpd, hpb);
-                k_mxfp4_moe_down_q8_batch_10<B_VAL><<<dim3((unsigned) (MOE_LATENT / 8), (unsigned) (B_VAL * TOPK)), 128, 0, s>>>(
-                    lw.d_ep_dn, st.d_topk_id, st.d_topk_w, st.moe_h_xq, st.moe_h_xd, v_part_dn, hpd + EXP_UP_BYTES, hpb);
-                k_cpu_moe_wait_accum<<<1, 256, 0, s>>>(
-                    st.d_cpu_mb, st.d_cpu_seq, st.d_cpu_n_miss, v_part_dn, st.d_ar_err);
+            if (fork) {
+                k_moe_prep_3way_batch<B_VAL, 2><<<FF_SH_CARD / 32, 256, 0, s>>>(
+                    nullptr, nullptr, nullptr, false, nullptr, nullptr,
+                    lw.ffn_up_shexp.q, lw.ffn_up_shexp.d, st.act_xq, st.act_xd, st.sh_xq, st.sh_xd,
+                    nullptr, nullptr, nullptr, nullptr, nullptr, nullptr);
+                k_router_topk_and_shexp_down_batch<B_VAL, 2><<<N / (4 * RW_SH), 128, 0, s>>>(
+                    nullptr, nullptr, false, 0.0f, nullptr, nullptr,
+                    lw.ffn_down_shexp.q, lw.ffn_down_shexp.d, st.sh_xq, st.sh_xd, st.upd, MOE_UPD_STRIDE);
+                ck(cudaStreamWaitEvent(s, st.moe_join_ev, 0), "moe join wait");
             } else {
-                k_mxfp4_moe_up_relu2_q8_out_batch<B_VAL><<<dim3((unsigned) (FF_EXP_CARD / 32), (unsigned) (B_VAL * TOPK)), 256, 0, s>>>(
-                    lw.d_ep_up, st.d_topk_id, st.moe_lat_xq, st.moe_lat_xd, st.moe_h_xq, st.moe_h_xd);
-                k_mxfp4_moe_down_q8_batch_10<B_VAL><<<dim3((unsigned) (MOE_LATENT / 8), (unsigned) (B_VAL * TOPK)), 128, 0, s>>>(
-                    lw.d_ep_dn, st.d_topk_id, st.d_topk_w, st.moe_h_xq, st.moe_h_xd, v_part_dn);
+                constexpr int PREP_BLKS = ((NEXP + 7) / 8) + (FF_SH_CARD / 32) + (MOE_LATENT / 32);
+                k_moe_prep_3way_batch<B_VAL><<<PREP_BLKS, 256, 0, s>>>(
+                    lw.ffn_gate_inp, lw.exp_probs_b, st.shortcut, arch.router_bias_on_logits,
+                    router_lg, router_prob,
+                    lw.ffn_up_shexp.q, lw.ffn_up_shexp.d, st.act_xq, st.act_xd, st.sh_xq, st.sh_xd,
+                    lw.ffn_latent_down.q, lw.ffn_latent_down.d, st.shortcut_xq, st.shortcut_xd, lat_xq, lat_xd);
+
+                k_router_topk_and_shexp_down_batch<B_VAL><<<B_VAL + (N / (4 * RW_SH)), 128, 0, s>>>(
+                    router_lg, router_prob, arch.expert_norm, arch.expert_scale, st.d_topk_id, st.d_topk_w,
+                    lw.ffn_down_shexp.q, lw.ffn_down_shexp.d, st.sh_xq, st.sh_xd, st.upd, MOE_UPD_STRIDE,
+                    st.d_step_topk + (size_t) lm.moe_idx * B_VAL * TOPK);
+                prof_mark(11);
+                run_experts(lm, lw, s);
             }
 
             prof_mark(12);
             if (peer_on_) {
                 k_p2p_allreduce_f32_moe_latent_q8_batch_bblk<TOPK><<<B_VAL, 512, 0, s>>>(
-                    st.upd, lw.ffn_routed_norm, arch.rms_eps, st.moe_lat_xq, st.moe_lat_xd, c,
+                    st.upd, lw.ffn_routed_norm, arch.rms_eps, lat_xq, lat_xd, c,
                     st.p2p_my_buf, st.p2p_peer_buf, st.p2p_my_fl, st.p2p_peer_fl,
-                    AR_CHUNK, P2P_AR_BLKS, st.d_ar_seq, ar_call++, st.d_ar_err, v_part_dn);
+                    AR_CHUNK, P2P_AR_BLKS, st.d_ar_seq, ar_call++, st.d_ar_err, v_part_dn,
+                    (fork && cpu_experts_) ? st.d_cpu_mb : nullptr, st.d_cpu_seq, st.d_cpu_n_miss);
             } else {
                 k_zero_moe_upd<<<dim3((unsigned) ((MOE_LATENT + 255) / 256), (unsigned) B_VAL), 256, 0, s>>>(
                     st.upd, MOE_UPD_STRIDE);
@@ -1696,11 +1881,11 @@ void NcEngine::run_forward_verify_body(int c, bool long_ctx, bool full_logits) {
                 allreduce_card(c, st.upd, B_VAL * MOE_UPD_STRIDE, ar_call);
                 k_rmsnorm_batch<<<B_VAL, 256, 0, s>>>(st.upd, MOE_UPD_STRIDE, N, lw.ffn_routed_norm, MOE_LATENT, arch.rms_eps, st.latent_n);
                 k_quantize_q8_1_batch<<<dim3((unsigned) ((EXP_UP_NB + 3) / 4), (unsigned) B_VAL), 128, 0, s>>>(
-                    st.latent_n, st.moe_lat_xq, st.moe_lat_xd, MOE_LATENT, EXP_UP_NB);
+                    st.latent_n, lat_xq, lat_xd, MOE_LATENT, EXP_UP_NB);
             }
 
             k_q8s_gemm_add_hc_write_batch<B_VAL><<<N / 8, 256, 0, s>>>(
-                lw.ffn_latent_up.q, lw.ffn_latent_up.d, st.moe_lat_xq, st.moe_lat_xd,
+                lw.ffn_latent_up.q, lw.ffn_latent_up.d, lat_xq, lat_xd,
                 MOE_LATENT, st.streams, lw.hc_ffn_mix, lw.hc_ffn_write, st.upd, MOE_UPD_STRIDE);
         }
     }
@@ -1748,6 +1933,600 @@ void NcEngine::run_forward_verify_dispatch(int c, int B, bool long_ctx, bool ful
         case 7: run_forward_verify_body<7>(c, long_ctx, full_logits); break;
         default: run_forward_verify_body<8>(c, long_ctx, full_logits); break;
     }
+}
+
+// MQA attention of B tokens over q8 keys and values (topk: the indexer's picks, or null for all tokens before each one)
+static void mqa_attn_batch(cudaStream_t s, int B, const float* q, const int8_t* k_q, const uint16_t* k_d, const int8_t* v_q,
+                           const uint16_t* v_d, const int32_t* topk, int pos0, int n_sel, float* out) {
+#if defined(__HIP_PLATFORM_AMD__) || defined(FNX_HIP)
+    if (nc_fast_paths() && B >= 32 && strata_wmma_gfx11_device()) {
+        k_mqa_attn_wmma_q8<<<B, 128, 0, s>>>(q, k_q, k_d, v_q, v_d, topk, pos0, n_sel, out);
+        return;
+    }
+#endif
+    k_mqa_attn_shared_q8<<<B, 256, 0, s>>>(q, k_q, k_d, v_q, v_d, topk, pos0, n_sel, out);
+}
+
+// Queues one eager pass over B tokens on the card's current lane. Role First and Second are the two halves of a paired
+// prefill: Second runs at the same time, one step behind, and waits for First where a layer's state passes from token to token.
+void NcEngine::enqueue_pass_card(int c, const int32_t* tokens, int B, int pos0, bool need_logits, int ckpt_off, PassRole role) {
+    CardState& st = *cs_[c];
+    const NcCardW& cw = model_.card(c);
+    const NcArch& arch = model_.arch();
+    cudaStream_t s = st.stream;
+    const bool verify_mode = cur_verify_mode_;
+    auto pass_on = [&](cudaEvent_t ev) {
+        if (role == PassRole::First) ck(cudaEventRecord(ev, s), "pair record");
+    };
+    auto take_over = [&](cudaEvent_t ev) {
+        if (role == PassRole::Second) ck(cudaStreamWaitEvent(s, ev, 0), "pair wait");
+    };
+    if (verify_mode && arch.n_gdp_layers > 0) {
+        const size_t conv_bytes  = (size_t) arch.n_gdp_layers * 3 * GDP_C_CARD * sizeof(float);
+        const size_t state_bytes = (size_t) arch.n_gdp_layers * GDP_H_CARD * GDP_D * GDP_V * sizeof(float);
+        ck(cudaMemcpyAsync(st.gdp_conv_bak, st.gdp_conv_state_buf, conv_bytes, cudaMemcpyDeviceToDevice, s), "backup gdp conv");
+        ck(cudaMemcpyAsync(st.gdp_state_bak, st.gdp_state_buf, state_bytes, cudaMemcpyDeviceToDevice, s), "backup gdp state");
+    }
+
+    int ar_call = 0;
+#if defined(__HIP_PLATFORM_AMD__) || defined(FNX_HIP)
+    if (peer_on_) {
+        if (role != PassRole::Second) *st.h_ar_err = 0;
+        k_inc_u64<<<1, 1, 0, s>>>(st.d_ar_seq);
+    }
+#endif
+
+    const bool pf_prof = prefill_prof_ && c == 0 && !verify_mode && B >= 256 && role != PassRole::Second;
+    auto pf_mark = [&](int bkt) {
+        if (pf_prof && st.prof_ev_n < CardState::PROF_MAX_EV) {
+            (void) cudaEventRecord(st.prof_ev[st.prof_ev_n], s);
+            st.prof_ev_bkt[st.prof_ev_n++] = bkt;
+        }
+    };
+    if (pf_prof) { st.prof_ev_n = 0; st.prof_pf_tokens = B; }
+    pf_mark(PF_NORM);
+
+    // 1. Stage token IDs & embedding -> 3 HC streams [B, 3, N]
+    std::memcpy(st.h_tokens, tokens, (size_t) B * sizeof(int32_t));
+    ck(cudaMemcpyAsync(st.d_tokens, st.h_tokens, (size_t) B * sizeof(int32_t), cudaMemcpyHostToDevice, s), "tokens H2D");
+    k_embd_init_streams_batch<<<dim3((unsigned) grid_256(N), (unsigned) B), 256, 0, s>>>(
+        model_.embd_dev_ptr(c), st.d_tokens, st.streams);
+
+    // Prefill: a branch's stream write waits for the next stream read, and both go over the streams together.
+#if defined(__HIP_PLATFORM_AMD__) || defined(FNX_HIP)
+    const bool fuse_hc = nc_fast_paths() && B >= 64 && !verify_mode && strata_wmma_gfx11_device();
+#else
+    constexpr bool fuse_hc = false;
+#endif
+    struct { const HcMix9* mix = nullptr; const HcVec3* w = nullptr; int stride = 0; } pending;
+    __half* const x_f16 = st.x_f16;
+    __half* const shortcut_f16 = reinterpret_cast<__half*>(st.shortcut);   // fused: the shortcut is only ever read as fp16
+    auto write_streams = [&](const HcMix9& mix, const HcVec3& w, int stride) {
+        if (fuse_hc) {
+            pending = {&mix, &w, stride};
+        } else {
+            k_hc_write_batch<<<dim3((unsigned) grid_256(N), (unsigned) B), 256, 0, s>>>(st.streams, mix, w, st.upd, stride);
+        }
+    };
+    auto read_streams_fused = [&](const HcVec3& w, const float* norm, float* out_f32, const HcVec3* w2, const float* norm2) {
+        k_hc_write_read_f16_batch<<<B, 256, 0, s>>>(
+            st.streams, pending.mix ? *pending.mix : HcMix9{}, pending.w ? *pending.w : HcVec3{},
+            pending.mix ? st.upd : nullptr, pending.stride,
+            w, norm, out_f32, x_f16, w2 ? *w2 : HcVec3{}, norm2, w2 ? shortcut_f16 : nullptr, arch.rms_eps);
+        pending = {};
+    };
+
+    // Router and top-k. The router reads the streams as they are before the attention branch, so this can also run first.
+#if defined(__HIP_PLATFORM_AMD__) || defined(FNX_HIP)
+    constexpr bool router_f16 = true;
+#else
+    constexpr bool router_f16 = false;
+#endif
+    auto route = [&](const NcLayerMeta& lm, const NcLayerW& lw, int32_t* topk_id_ptr) {
+        (void) lm;
+        if (B >= 32) {
+#if defined(__HIP_PLATFORM_AMD__) || defined(FNX_HIP)
+            if (fuse_hc) st.x_f16 = shortcut_f16;   // until the latent projection below
+            else k_f32_to_f16_batch<<<grid_256(B * N), 256, 0, s>>>(st.shortcut, st.x_f16, B * N);
+            bool ok = false;
+            if (B >= 64) {
+                ok = strata_pf_gemm_f16(
+                    reinterpret_cast<const uint16_t*>(st.x_f16),
+                    lw.ffn_gate_inp,
+                    st.router_lg, B, NEXP, N, NEXP, 0.0f, s);
+            }
+            if (!ok) {
+                ok = strata_wmma_gemm_f16(
+                    reinterpret_cast<const uint16_t*>(st.x_f16),
+                    lw.ffn_gate_inp,
+                    st.router_lg, B, NEXP, N, NEXP, 0.0f, s);
+            }
+            if (!ok) {
+                const float one = 1.0f, zero = 0.0f;
+                if (hipblasGemmEx(st.blas, HIPBLAS_OP_T, HIPBLAS_OP_N,
+                                  NEXP, B, N,
+                                  &one,
+                                  lw.ffn_gate_inp, HIP_R_16F, N,
+                                  st.x_f16, HIP_R_16F, N,
+                                  &zero,
+                                  st.router_lg, HIP_R_32F, NEXP,
+                                  HIPBLAS_COMPUTE_32F, HIPBLAS_GEMM_DEFAULT) != HIPBLAS_STATUS_SUCCESS) {
+                    throw std::runtime_error("nemochonk: hipblasGemmEx router failed");
+                }
+            }
+#else
+            k_f32_router_logits_batch<<<grid_gemm(NEXP, B), 128, 0, s>>>(
+                lw.ffn_gate_inp, st.shortcut, st.router_lg, N, NEXP, B);
+#endif
+        } else {
+            k_f32_router_logits_batch<<<grid_gemm(NEXP, B), 128, 0, s>>>(
+                lw.ffn_gate_inp, st.shortcut, st.router_lg, N, NEXP, B);
+        }
+        k_router_topk_batch<<<B, 32, 0, s>>>(
+            st.router_lg, lw.exp_probs_b, arch.router_bias_on_logits,
+            arch.expert_norm, arch.expert_scale, topk_id_ptr, st.d_topk_w);
+    };
+    auto group_tokens = [&](const NcLayerMeta& lm, const int32_t* topk_id_ptr) {
+        k_moe_group_tokens<<<1, NEXP, 0, s>>>(
+            topk_id_ptr, st.d_topk_w, B * TOPK,
+            st.moe_n_act, st.moe_act_exp, st.moe_act_off, st.moe_act_cnt,
+            st.moe_grp_tk, st.moe_grp_w, st.moe_pf_hist + (size_t) lm.moe_idx * NEXP,
+            st.moe_n_tiles, st.moe_tile_exp, st.moe_tile_off, st.moe_tile_cnt);
+    };
+    const bool fetch = fuse_hc && st.fetch_stream && !moe_pf_i8_;
+
+    // 2. 40 Transformer/GDP+MoE blocks
+    for (int l = 0; l < NL; ++l) {
+        const NcLayerMeta& lm = arch.layers[l];
+        const NcLayerW& lw = cw.L[l];
+
+        // Read attention/GDP input + pre-attention MoE shortcut (before attn writes streams!)
+        pf_mark(PF_NORM);
+        if (fuse_hc) {
+            const bool moe = lm.ffn_exp > 0;   // the indexer reads the fp32 values
+            read_streams_fused(lw.hc_attn_read, lw.attn_norm, lm.is_attn ? st.cur : nullptr,
+                               moe ? &lw.hc_moe_read : nullptr, moe ? lw.ffn_pre_exp_norm : nullptr);
+        } else {
+            k_hc_read_rmsnorm_batch<<<B, 256, 0, s>>>(st.streams, lw.hc_attn_read, lw.attn_norm, arch.rms_eps, st.cur);
+            if (lm.ffn_exp > 0) {
+                k_hc_read_rmsnorm_batch<<<B, 256, 0, s>>>(st.streams, lw.hc_moe_read, lw.ffn_pre_exp_norm, arch.rms_eps, st.shortcut);
+            }
+        }
+
+        const bool routed_early = fetch && lm.ffn_exp > 0;
+#if defined(__HIP_PLATFORM_AMD__) || defined(FNX_HIP)
+        if (routed_early) {
+            pf_mark(PF_ROUTER);
+            route(lm, lw, st.d_topk_id);
+            st.x_f16 = x_f16;
+            group_tokens(lm, st.d_topk_id);
+            const NcExpertCache& ec = cw.ecache;
+            k_moe_fetch_plan<<<1, NEXP, 0, s>>>(
+                st.d_topk_id, B * TOPK, lw.d_ep_up, lw.d_ep_dn, ec.h_pool_dev,
+                ec.h_pool_dev + (size_t) ec.n_host_slots * EXP_SLOT_BYTES, st.fetch_stage, model_.moe_fetch_slots(c),
+                st.fetch_ep_up, st.fetch_ep_dn, st.fetch_src, st.fetch_n);
+            ck(cudaEventRecord(st.fetch_plan_ev, s), "fetch plan record");
+            ck(cudaStreamWaitEvent(st.fetch_stream, st.fetch_plan_ev, 0), "fetch plan wait");
+            k_moe_fetch_copy<<<16, 64, 0, st.fetch_stream>>>(st.fetch_src, st.fetch_n, st.fetch_stage);
+            ck(cudaEventRecord(st.fetch_done_ev, st.fetch_stream), "fetch record");
+        }
+#endif
+
+        // Attention or GDP branch
+        if (lm.is_attn) {
+            pf_mark(PF_ATTN_PROJ);
+            if (B == 1) {
+                const int nb = N >> 5;
+                k_quantize_q8_1_batch<<<dim3((unsigned) ((nb + 3) / 4), 1), 128, 0, s>>>(st.cur, st.act_xq, st.act_xd, N, nb);
+                NcQ8SegDesc<4, 2> desc{};
+                desc.q[0] = lw.mqa_wq.q; desc.d[0] = lw.mqa_wq.d; desc.out[0] = st.mqa_q;     desc.end[0] = N_HEAD_CARD * HD;
+                desc.q[1] = lw.mqa_wk.q; desc.d[1] = lw.mqa_wk.d; desc.out[1] = st.mqa_k;     desc.end[1] = desc.end[0] + HD;
+                desc.q[2] = lw.mqa_wv.q; desc.d[2] = lw.mqa_wv.d; desc.out[2] = st.mqa_v;     desc.end[2] = desc.end[1] + HD;
+                desc.q[3] = lw.idx_wk.q; desc.d[3] = lw.idx_wk.d; desc.out[3] = st.idx_k_raw; desc.end[3] = desc.end[2] + IDX_DIM;
+                const int grid = (desc.end[3] + 15) / 16;
+                k_q8s_gemv_segs_sudot4<4, 2><<<grid, 256, 0, s>>>(desc, st.act_xq, st.act_xd, N);
+            } else {
+                const bool q8_ready = (B <= MAX_VERIFY_B);
+                const bool f16 = (B >= 32);
+                if (q8_ready) {
+                    const int nb = N >> 5;
+                    k_quantize_q8_1_batch<<<dim3((unsigned) ((nb + 3) / 4), (unsigned) B), 128, 0, s>>>(st.cur, st.act_xq, st.act_xd, N, nb);
+                } else if (f16 && !fuse_hc) {
+                    k_f32_to_f16_batch<<<grid_256(B * N), 256, 0, s>>>(st.cur, st.x_f16, B * N);
+                }
+                gemm_q8s(st, lw.mqa_wq, st.cur, st.mqa_q, N, N_HEAD_CARD * HD, B, N_HEAD_CARD * HD, 0, 1.0f, false, false, q8_ready, f16);
+                gemm_q8s(st, lw.mqa_wk, st.cur, st.mqa_k, N, HD, B, HD, 0, 1.0f, false, false, q8_ready, f16);
+                gemm_q8s(st, lw.mqa_wv, st.cur, st.mqa_v, N, HD, B, HD, 0, 1.0f, false, false, q8_ready, f16);
+                gemm_q8s(st, lw.idx_wk, st.cur, st.idx_k_raw, N, IDX_DIM, B, IDX_DIM, 0, 1.0f, false, false, q8_ready, f16);
+            }
+            k_layernorm_affine_batch<<<B, 256, 0, s>>>(
+                st.idx_k_raw, lw.idx_k_norm, lw.idx_k_norm_b, IDX_DIM, arch.ln_eps, st.idx_k);
+
+            const int ai = lm.attn_idx;
+            k_mqa_store_kv_q8_batch<<<B, 256, 0, s>>>(
+                st.mqa_k, st.mqa_v, st.idx_k,
+                st.k_cache_q[(size_t) ai], st.k_cache_d[(size_t) ai],
+                st.v_cache_q[(size_t) ai], st.v_cache_d[(size_t) ai],
+                st.k_idx_cache_q[(size_t) ai], st.k_idx_cache_d[(size_t) ai], pos0);
+            take_over(st.pair_state_ev[l]);
+            if (two_stage_idx_) {
+                const int p0 = pos0 / IDX_ENV_PAGE;
+                const int p1 = (pos0 + B - 1) / IDX_ENV_PAGE;
+                k_idx_env_update_range<<<p1 - p0 + 1, 128, 0, s>>>(
+                    st.k_idx_cache_q[(size_t) ai], st.k_idx_cache_d[(size_t) ai],
+                    st.idx_env_min[(size_t) ai], st.idx_env_max[(size_t) ai], p0, pos0 + B);
+            }
+
+            pass_on(st.pair_state_ev[l]);
+            pf_mark(pos0 + B <= IDX_TOP_K ? PF_MQA : PF_INDEXER);
+            if (pos0 + B <= IDX_TOP_K) {
+                if (B == 1 && (pos0 + 1) >= 128) {
+                    ck(cudaMemcpyAsync(st.d_pos, &pos0, sizeof(int32_t), cudaMemcpyHostToDevice, s), "eager d_pos");
+                    k_mqa_split_kv_shared_q8_decode<false><<<MQA_SPLIT_K, 256, 0, s>>>(
+                        st.mqa_q,
+                        st.k_cache_q[(size_t) ai], st.k_cache_d[(size_t) ai],
+                        st.v_cache_q[(size_t) ai], st.v_cache_d[(size_t) ai],
+                        nullptr, st.d_pos, st.mqa_part_out, st.mqa_part_m, st.mqa_part_l);
+                    k_mqa_combine<<<N_HEAD_CARD, 256, 0, s>>>(
+                        st.mqa_part_out, st.mqa_part_m, st.mqa_part_l, st.mqa_out);
+                } else {
+                    mqa_attn_batch(s, B, st.mqa_q, st.k_cache_q[(size_t) ai], st.k_cache_d[(size_t) ai], st.v_cache_q[(size_t) ai], st.v_cache_d[(size_t) ai], nullptr, pos0, 0, st.mqa_out);
+                }
+            } else {
+                // Zero-sync batched Lightning Indexer + GPU 4-pass Radix Top-2048 (sub-chunked <= IDX_SUB_B=64)
+                k_layernorm_affine_batch<<<B, 256, 0, s>>>(
+                    st.cur, lw.idx_q_norm, lw.idx_q_norm_b, N, arch.ln_eps, st.idx_q_in);
+                gemm_q8s(st, lw.idx_wq_b, st.idx_q_in, st.idx_q, N, IDX_HEADS * IDX_DIM, B, IDX_HEADS * IDX_DIM, 0, 1.0f, false, false);
+                constexpr float IDX_W_SCALE = 0.04419417382415922f; // 1 / sqrt(4 * 128 = 512)
+                gemm_q8s(st, lw.idx_proj, st.cur, st.idx_w, N, IDX_HEADS, B, IDX_HEADS, 0, IDX_W_SCALE, false, false);
+#ifdef FNX_NC_FAULT_INJECT
+                if (c == 0 && !g_test_idx_w.empty()) {
+                    ck(cudaStreamSynchronize(s), "test idx_w sync");
+                    ck(cudaMemcpy(g_test_idx_w.data() + (size_t) ai * IDX_HEADS, st.idx_w, IDX_HEADS * sizeof(float), cudaMemcpyDeviceToHost), "test idx_w");
+                }
+#endif
+
+                for (int t0 = 0; t0 < B; t0 += IDX_SUB_B) {
+                    const int sub = std::min(IDX_SUB_B, B - t0);
+                    const int max_nkv = pos0 + t0 + sub;
+                    bool ran_idx_wmma = false;
+#if defined(__HIP_PLATFORM_AMD__) || defined(FNX_HIP)
+                    if (strata_wmma_gfx11_device()) {
+                        k_indexer_scores_wmma_q8_batch<<<dim3((unsigned) ((max_nkv + 31) / 32), (unsigned) ((sub + 63) / 64)), 256, 0, s>>>(
+                            st.idx_q + (size_t) t0 * IDX_HEADS * IDX_DIM,
+                            st.idx_w + (size_t) t0 * IDX_HEADS,
+                            st.k_idx_cache_q[(size_t) ai], st.k_idx_cache_d[(size_t) ai],
+                            st.idx_scores, pos0 + t0, sub, max_nkv);
+                        ran_idx_wmma = true;
+                    }
+#endif
+                    if (!ran_idx_wmma) {
+                        k_indexer_scores_q8_batch<<<dim3((unsigned) grid_gemv(max_nkv), (unsigned) sub), 128, 0, s>>>(
+                            st.idx_q + (size_t) t0 * IDX_HEADS * IDX_DIM,
+                            st.idx_w + (size_t) t0 * IDX_HEADS,
+                            st.k_idx_cache_q[(size_t) ai], st.k_idx_cache_d[(size_t) ai],
+                            st.idx_scores, pos0 + t0, max_nkv);
+                    }
+                    k_indexer_topk_det_fast<<<sub, 256, 0, s>>>(
+                        st.idx_scores, pos0 + t0, max_nkv, st.idx_topk + (size_t) t0 * IDX_TOP_K);
+                }
+
+                pf_mark(PF_MQA);
+                if (B == 1) {
+                    ck(cudaMemcpyAsync(st.d_pos, &pos0, sizeof(int32_t), cudaMemcpyHostToDevice, s), "eager d_pos");
+                    k_mqa_split_kv_shared_q8_decode<true><<<MQA_SPLIT_K, 256, 0, s>>>(
+                        st.mqa_q,
+                        st.k_cache_q[(size_t) ai], st.k_cache_d[(size_t) ai],
+                        st.v_cache_q[(size_t) ai], st.v_cache_d[(size_t) ai],
+                        st.idx_topk, st.d_pos, st.mqa_part_out, st.mqa_part_m, st.mqa_part_l);
+                    k_mqa_combine<<<N_HEAD_CARD, 256, 0, s>>>(
+                        st.mqa_part_out, st.mqa_part_m, st.mqa_part_l, st.mqa_out);
+                } else {
+                    mqa_attn_batch(s, B, st.mqa_q, st.k_cache_q[(size_t) ai], st.k_cache_d[(size_t) ai], st.v_cache_q[(size_t) ai], st.v_cache_d[(size_t) ai], st.idx_topk, pos0, IDX_TOP_K, st.mqa_out);
+                }
+            }
+
+            pf_mark(PF_WO);
+            gemm_q8s(st, lw.mqa_wo, st.mqa_out, st.upd, N_HEAD_CARD * HD, N, B, N, 0, 1.0f, false, false);
+        } else {
+            // GDP recurrent layer
+            constexpr int Q_SZ = GDP_H_CARD * GDP_D;
+            constexpr int K_SZ = GDP_R * GDP_H_CARD * GDP_D;
+            constexpr int V_SZ = GDP_R * GDP_H_CARD * GDP_V;
+            const int gi = lm.gdp_idx;
+            float* qkv_buf   = st.gdp_qkv;
+            pf_mark(PF_GDP_PROJ);
+            float* alpha_buf = verify_mode ? (st.gdp_alpha_save + (size_t) gi * MAX_VERIFY_B * GDP_H_CARD)          : st.gdp_alpha;
+            float* beta_buf  = verify_mode ? (st.gdp_beta_save  + (size_t) gi * MAX_VERIFY_B * GDP_R * GDP_H_CARD)  : st.gdp_beta;
+            if (B == 1) {
+                const int nb = N >> 5;
+                k_quantize_q8_1_batch<<<dim3((unsigned) ((nb + 3) / 4), 1), 128, 0, s>>>(st.cur, st.act_xq, st.act_xd, N, nb);
+                NcQ8SegDesc<6, 2> desc{};
+                desc.q[0] = lw.gdp_wq.q;    desc.d[0] = lw.gdp_wq.d;    desc.out[0] = st.gdp_qkv;               desc.end[0] = Q_SZ;
+                desc.q[1] = lw.gdp_wk.q;    desc.d[1] = lw.gdp_wk.d;    desc.out[1] = st.gdp_qkv + Q_SZ;        desc.end[1] = desc.end[0] + K_SZ;
+                desc.q[2] = lw.gdp_wv.q;    desc.d[2] = lw.gdp_wv.d;    desc.out[2] = st.gdp_qkv + Q_SZ + K_SZ; desc.end[2] = desc.end[1] + V_SZ;
+                desc.q[3] = lw.gdp_wg.q;    desc.d[3] = lw.gdp_wg.d;    desc.out[3] = st.gdp_gate;              desc.end[3] = desc.end[2] + GDP_H_CARD * GDP_V;
+                desc.q[4] = lw.gdp_alpha.q; desc.d[4] = lw.gdp_alpha.d; desc.out[4] = st.gdp_alpha;             desc.end[4] = desc.end[3] + GDP_H_CARD;
+                desc.q[5] = lw.gdp_beta.q;  desc.d[5] = lw.gdp_beta.d;  desc.out[5] = st.gdp_beta;              desc.end[5] = desc.end[4] + GDP_R * GDP_H_CARD;
+                const int grid = (desc.end[5] + 15) / 16;
+                k_q8s_gemv_segs_sudot4<6, 2><<<grid, 256, 0, s>>>(desc, st.act_xq, st.act_xd, N);
+            } else {
+                const bool q8_ready = (B <= MAX_VERIFY_B);
+                const bool f16 = (B >= 32);
+                if (q8_ready) {
+                    const int nb = N >> 5;
+                    k_quantize_q8_1_batch<<<dim3((unsigned) ((nb + 3) / 4), (unsigned) B), 128, 0, s>>>(st.cur, st.act_xq, st.act_xd, N, nb);
+                } else if (f16 && !fuse_hc) {
+                    k_f32_to_f16_batch<<<grid_256(B * N), 256, 0, s>>>(st.cur, st.x_f16, B * N);
+                }
+                gemm_q8s(st, lw.gdp_wq, st.cur, qkv_buf, N, Q_SZ, B, GDP_C_CARD, 0, 1.0f, false, false, q8_ready, f16);
+                gemm_q8s(st, lw.gdp_wk, st.cur, qkv_buf, N, K_SZ, B, GDP_C_CARD, Q_SZ, 1.0f, false, false, q8_ready, f16);
+                gemm_q8s(st, lw.gdp_wv, st.cur, qkv_buf, N, V_SZ, B, GDP_C_CARD, Q_SZ + K_SZ, 1.0f, false, false, q8_ready, f16);
+                gemm_q8s(st, lw.gdp_alpha, st.cur, alpha_buf, N, GDP_H_CARD, B, GDP_H_CARD, 0, 1.0f, false, false, q8_ready, f16);
+                gemm_q8s(st, lw.gdp_beta, st.cur, beta_buf, N, GDP_R * GDP_H_CARD, B, GDP_R * GDP_H_CARD, 0, 1.0f, false, false, q8_ready, f16);
+                gemm_q8s(st, lw.gdp_wg, st.cur, st.gdp_gate, N, GDP_H_CARD * GDP_V, B, GDP_H_CARD * GDP_V, 0, 1.0f, false, false, q8_ready, f16);
+            }
+
+            if (ckpt_off > 0) {
+                ck(cudaMemcpyAsync(st.gdp_conv_bak + (size_t) gi * 3 * GDP_C_CARD, qkv_buf + (size_t) (ckpt_off - 3) * GDP_C_CARD,
+                                   (size_t) 3 * GDP_C_CARD * sizeof(float), cudaMemcpyDeviceToDevice, s), "ckpt conv");
+            }
+            if (verify_mode) {   // the convolution below works in place, and a rollback replays the raw projections
+                ck(cudaMemcpyAsync(st.gdp_qkv_save + (size_t) gi * MAX_VERIFY_B * GDP_C_CARD, qkv_buf,
+                                   (size_t) B * GDP_C_CARD * sizeof(float), cudaMemcpyDeviceToDevice, s), "save raw qkv");
+            }
+            pf_mark(PF_GDP_CONV);
+            const int n_tiles = (B + GDP_CONV_BT - 1) / GDP_CONV_BT;
+            take_over(st.pair_conv_ev[l]);
+            k_gdp_save_halos<<<grid_256(GDP_C_CARD), 256, 0, s>>>(
+                qkv_buf, B, n_tiles, st.gdp_conv_state[(size_t) gi], st.gdp_halo, GDP_C_CARD);
+            pass_on(st.pair_conv_ev[l]);
+            k_gdp_conv1d_silu_tiled_inplace<<<dim3((unsigned) ((GDP_C_CARD + 127) / 128), (unsigned) n_tiles), 128, 0, s>>>(
+                qkv_buf, lw.gdp_conv1d, st.gdp_halo, GDP_C_CARD, B);
+            k_gdp_l2norm_batch<<<dim3((unsigned) (GDP_H_CARD * 4), (unsigned) B), 128, 0, s>>>(
+                qkv_buf, B);
+            pf_mark(PF_GDP_SCAN);
+            auto scan = [&](int t0, int n) {
+#if defined(__HIP_PLATFORM_AMD__) || defined(FNX_HIP)
+                if (nc_fast_paths()) {
+                    float4* coef = st.gdp_coef + (size_t) t0 * GDP_H_CARD;
+                    k_gdp_scan_coef<<<grid_256(n * GDP_H_CARD), 256, 0, s>>>(
+                        alpha_buf + (size_t) t0 * GDP_H_CARD, beta_buf + (size_t) t0 * GDP_R * GDP_H_CARD,
+                        lw.gdp_ssm_a, lw.gdp_dt_b, arch.ssm_decay_min, coef, n);
+                    k_gdp_scan_cols2<<<dim3((unsigned) GDP_H_CARD, (unsigned) (GDP_V / 8)), 128, 0, s>>>(
+                        qkv_buf + (size_t) t0 * GDP_C_CARD, coef, st.gdp_state[(size_t) gi],
+                        st.gdp_out + (size_t) t0 * GDP_H_CARD * GDP_V, n);
+                    return;
+                }
+#endif
+                k_gdp_scan_wave32<<<dim3((unsigned) GDP_H_CARD, (unsigned) (GDP_V / 4)), 128, 0, s>>>(
+                    qkv_buf + (size_t) t0 * GDP_C_CARD, alpha_buf + (size_t) t0 * GDP_H_CARD,
+                    beta_buf + (size_t) t0 * GDP_R * GDP_H_CARD, lw.gdp_ssm_a, lw.gdp_dt_b,
+                    arch.ssm_decay_min, st.gdp_state[(size_t) gi], st.gdp_out + (size_t) t0 * GDP_H_CARD * GDP_V, n);
+            };
+            take_over(st.pair_state_ev[l]);
+            if (ckpt_off > 0) {
+                constexpr size_t STATE = (size_t) GDP_H_CARD * GDP_D * GDP_V;
+                scan(0, ckpt_off);
+                ck(cudaMemcpyAsync(st.gdp_state_bak + (size_t) gi * STATE, st.gdp_state[(size_t) gi],
+                                   STATE * sizeof(float), cudaMemcpyDeviceToDevice, s), "ckpt state");
+            }
+            scan(ckpt_off, B - ckpt_off);
+            pass_on(st.pair_state_ev[l]);
+            pf_mark(PF_WO);
+            k_gdp_out_norm_silu_batch<<<dim3((unsigned) GDP_H_CARD, (unsigned) B), GDP_V, 0, s>>>(
+                st.gdp_out, st.gdp_gate, lw.gdp_ssm_norm, arch.rms_eps);
+            gemm_q8s(st, lw.gdp_wo, st.gdp_out, st.upd, GDP_H_CARD * GDP_V, N, B, N, 0, 1.0f, false, false);
+        }
+
+        // AllReduce #1 (attention/GDP output) + HC write
+        pf_mark(PF_AR_ATTN);
+        auto reduce_and_write = [&](const HcMix9& mix, const HcVec3& w) {
+            if (fuse_hc) {
+                allreduce_card(c, st.upd, B * N, ar_call);
+                write_streams(mix, w, N);
+            } else {
+                allreduce_hc_write_card(c, mix, w, B, N, ar_call);
+            }
+        };
+        reduce_and_write(lw.hc_attn_mix, lw.hc_attn_write);
+
+        // FFN / MoE branch
+        if (lm.ffn_dense > 0) {
+            pf_mark(PF_DENSE);
+            if (fuse_hc) read_streams_fused(lw.hc_ffn_read, lw.ffn_norm, nullptr, nullptr, nullptr);
+            else k_hc_read_rmsnorm_batch<<<B, 256, 0, s>>>(st.streams, lw.hc_ffn_read, lw.ffn_norm, arch.rms_eps, st.cur);
+            gemm_q8s(st, lw.ffn_up, st.cur, st.ffn_h, N, FF_DENSE_CARD, B, FF_DENSE_CARD, 0, 1.0f, false, true, false, fuse_hc);
+            gemm_q8s(st, lw.ffn_down, st.ffn_h, st.upd, FF_DENSE_CARD, N, B, N, 0, 1.0f, false, false);
+            pf_mark(PF_AR_ATTN);
+            reduce_and_write(lw.hc_ffn_mix, lw.hc_ffn_write);
+        } else if (lm.ffn_exp > 0) {
+            constexpr int MOE_UPD_STRIDE = N + MOE_LATENT;
+            pf_mark(PF_ROUTER);
+            if (fuse_hc) read_streams_fused(lw.hc_ffn_read, lw.ffn_norm, nullptr, nullptr, nullptr);
+            else k_hc_read_rmsnorm_batch<<<B, 256, 0, s>>>(st.streams, lw.hc_ffn_read, lw.ffn_norm, arch.rms_eps, st.cur);
+
+            int32_t* topk_id_ptr = (B == 1) ? (st.d_step_topk + lm.moe_idx * TOPK) : st.d_topk_id;
+            const bool sc_f16 = B >= 32 && router_f16;
+            if (!routed_early) route(lm, lw, topk_id_ptr);
+            else if (fuse_hc) st.x_f16 = shortcut_f16;   // until the latent projection below
+
+            pf_mark(PF_SHEXP);
+            gemm_q8s(st, lw.ffn_latent_down, st.shortcut, st.latent_in, N, MOE_LATENT, B, MOE_LATENT, 0, 1.0f, false, false, false, sc_f16);
+            st.x_f16 = x_f16;
+            gemm_q8s(st, lw.ffn_up_shexp, st.cur, st.shexp_h, N, FF_SH_CARD, B, FF_SH_CARD, 0, 1.0f, false, true, false, fuse_hc);
+            gemm_q8s(st, lw.ffn_down_shexp, st.shexp_h, st.upd, FF_SH_CARD, N, B, MOE_UPD_STRIDE, 0, 1.0f, false, false);
+
+            pf_mark(PF_MOE_GROUP);
+            // Zero mid-layer ExpertCache syncs! Both VRAM & host-spill experts execute seamlessly via d_ep_up/d_ep_dn.
+            if (B == 1) {
+                k_quantize_q8_1_batch<<<dim3((unsigned) ((EXP_UP_NB + 3) / 4), (unsigned) B), 128, 0, s>>>(
+                    st.latent_in, st.moe_lat_xq, st.moe_lat_xd, MOE_LATENT, EXP_UP_NB);
+                k_mxfp4_moe_up_relu2_q8_out_decode<<<dim3((unsigned) (FF_EXP_CARD / 32), TOPK), 256, 0, s>>>(
+                    lw.d_ep_up, topk_id_ptr, st.moe_lat_xq, st.moe_lat_xd, st.moe_h_xq, st.moe_h_xd);
+                k_mxfp4_moe_down_q8_decode_parts<<<dim3((unsigned) ((MOE_LATENT + 7) / 8), 5), 128, 0, s>>>(
+                    lw.d_ep_dn, topk_id_ptr, st.d_topk_w, st.moe_h_xq, st.moe_h_xd, st.moe_dn_part);
+                k_mxfp4_moe_down_reduce<<<(MOE_LATENT + 255) / 256, 256, 0, s>>>(
+                    st.moe_dn_part, st.upd, MOE_UPD_STRIDE);
+            } else {
+                bool ran_wmma_moe = false;
+#if defined(__HIP_PLATFORM_AMD__) || defined(FNX_HIP)
+                if (B >= 16 && strata_wmma_gfx11_device() && moe_pf_i8_) {
+                    constexpr int TILE_STRIDE = MOE_MAX_TILES / 3;
+                    const int max_tb = std::min(TILE_STRIDE, (B * TOPK + 15) / 16 + 1);
+                    const int max_tb1 = std::min(TILE_STRIDE, (B * TOPK + 16) / 17 + 1);
+                    const int max_tb2 = std::min(TILE_STRIDE, (B * TOPK + 32) / 33 + 1);
+                    k_quantize_q8_1_batch<<<dim3((unsigned) ((EXP_UP_NB + 3) / 4), (unsigned) B), 128, 0, s>>>(
+                        st.latent_in, st.moe_lat_xq, st.moe_lat_xd, MOE_LATENT, EXP_UP_NB);
+                    k_moe_group_tokens_bucket<<<1, NEXP, 0, s>>>(
+                        topk_id_ptr, st.d_topk_w, B * TOPK, TILE_STRIDE,
+                        st.moe_b_n3, st.moe_tile_exp, st.moe_tile_off, st.moe_tile_cnt,
+                        st.moe_grp_tk, st.moe_grp_w, st.moe_pf_hist + (size_t) lm.moe_idx * NEXP);
+                    pf_mark(PF_MOE_UP);
+                    k_mxfp4_moe_up_wmma_i8_bucket<16><<<dim3((unsigned) (FF_EXP_CARD / 64), (unsigned) max_tb), 256, 0, s>>>(
+                        lw.d_ep_up, st.moe_b_n3 + 0, st.moe_tile_exp + 0 * TILE_STRIDE, st.moe_tile_off + 0 * TILE_STRIDE, st.moe_tile_cnt + 0 * TILE_STRIDE,
+                        st.moe_grp_tk, st.moe_lat_xq, st.moe_lat_xd, st.moe_h_xq, st.moe_h_xd);
+                    k_mxfp4_moe_up_wmma_i8_bucket<32><<<dim3((unsigned) (FF_EXP_CARD / 64), (unsigned) max_tb1), 256, 0, s>>>(
+                        lw.d_ep_up, st.moe_b_n3 + 1, st.moe_tile_exp + 1 * TILE_STRIDE, st.moe_tile_off + 1 * TILE_STRIDE, st.moe_tile_cnt + 1 * TILE_STRIDE,
+                        st.moe_grp_tk, st.moe_lat_xq, st.moe_lat_xd, st.moe_h_xq, st.moe_h_xd);
+                    k_mxfp4_moe_up_wmma_i8_bucket<64><<<dim3((unsigned) (FF_EXP_CARD / 64), (unsigned) max_tb2), 256, 0, s>>>(
+                        lw.d_ep_up, st.moe_b_n3 + 2, st.moe_tile_exp + 2 * TILE_STRIDE, st.moe_tile_off + 2 * TILE_STRIDE, st.moe_tile_cnt + 2 * TILE_STRIDE,
+                        st.moe_grp_tk, st.moe_lat_xq, st.moe_lat_xd, st.moe_h_xq, st.moe_h_xd);
+                    k_zero_moe_upd<<<dim3((unsigned) ((MOE_LATENT + 255) / 256), (unsigned) B), 256, 0, s>>>(
+                        st.upd, MOE_UPD_STRIDE);
+                    pf_mark(PF_MOE_DOWN);
+                    k_mxfp4_moe_down_wmma_i8_bucket<16><<<dim3((unsigned) (MOE_LATENT / 64), (unsigned) max_tb), 256, 0, s>>>(
+                        lw.d_ep_dn, st.moe_b_n3 + 0, st.moe_tile_exp + 0 * TILE_STRIDE, st.moe_tile_off + 0 * TILE_STRIDE, st.moe_tile_cnt + 0 * TILE_STRIDE,
+                        st.moe_grp_tk, st.moe_grp_w, st.moe_h_xq, st.moe_h_xd, st.upd, MOE_UPD_STRIDE);
+                    k_mxfp4_moe_down_wmma_i8_bucket<32><<<dim3((unsigned) (MOE_LATENT / 64), (unsigned) max_tb1), 256, 0, s>>>(
+                        lw.d_ep_dn, st.moe_b_n3 + 1, st.moe_tile_exp + 1 * TILE_STRIDE, st.moe_tile_off + 1 * TILE_STRIDE, st.moe_tile_cnt + 1 * TILE_STRIDE,
+                        st.moe_grp_tk, st.moe_grp_w, st.moe_h_xq, st.moe_h_xd, st.upd, MOE_UPD_STRIDE);
+                    k_mxfp4_moe_down_wmma_i8_bucket<64><<<dim3((unsigned) (MOE_LATENT / 64), (unsigned) max_tb2), 256, 0, s>>>(
+                        lw.d_ep_dn, st.moe_b_n3 + 2, st.moe_tile_exp + 2 * TILE_STRIDE, st.moe_tile_off + 2 * TILE_STRIDE, st.moe_tile_cnt + 2 * TILE_STRIDE,
+                        st.moe_grp_tk, st.moe_grp_w, st.moe_h_xq, st.moe_h_xd, st.upd, MOE_UPD_STRIDE);
+                    ran_wmma_moe = true;
+                } else if (B >= 16 && strata_wmma_gfx11_device()) {
+                    const int max_tiles = std::min(MOE_MAX_TILES, (B * TOPK + 63) / 64 + NEXP);
+                    k_f32_to_f16_batch<<<grid_256(B * MOE_LATENT), 256, 0, s>>>(
+                        st.latent_in, st.moe_lat_f16, B * MOE_LATENT);
+                    if (!routed_early) group_tokens(lm, topk_id_ptr);
+                    if (routed_early) ck(cudaStreamWaitEvent(s, st.fetch_done_ev, 0), "fetch wait");
+                    const char* const* ep_up = routed_early ? st.fetch_ep_up : lw.d_ep_up;
+                    const char* const* ep_dn = routed_early ? st.fetch_ep_dn : lw.d_ep_dn;
+                    pf_mark(PF_MOE_UP);
+                    if (nc_fast_paths()) {
+                        k_mxfp4_moe_wmma_tile<true><<<dim3((unsigned) (FF_EXP_CARD / MOE_TILE_ROWS), (unsigned) max_tiles), 256, 0, s>>>(
+                            ep_up, st.moe_n_tiles, st.moe_tile_exp, st.moe_tile_off, st.moe_tile_cnt,
+                            st.moe_grp_tk, nullptr, st.moe_lat_f16, st.moe_h_f16, nullptr, 0);
+                    } else {
+                        k_mxfp4_moe_up_wmma_f16_grouped<<<dim3((unsigned) (FF_EXP_CARD / 64), (unsigned) max_tiles), 256, 0, s>>>(
+                            ep_up, st.moe_n_tiles, st.moe_tile_exp, st.moe_tile_off, st.moe_tile_cnt,
+                            st.moe_grp_tk, st.moe_lat_f16, st.moe_h_f16);
+                    }
+                    k_zero_moe_upd<<<dim3((unsigned) ((MOE_LATENT + 255) / 256), (unsigned) B), 256, 0, s>>>(
+                        st.upd, MOE_UPD_STRIDE);
+                    pf_mark(PF_MOE_DOWN);
+                    if (nc_fast_paths()) {
+                        k_mxfp4_moe_wmma_tile<false><<<dim3((unsigned) (MOE_LATENT / MOE_TILE_ROWS), (unsigned) max_tiles), 256, 0, s>>>(
+                            ep_dn, st.moe_n_tiles, st.moe_tile_exp, st.moe_tile_off, st.moe_tile_cnt,
+                            st.moe_grp_tk, st.moe_grp_w, st.moe_h_f16, nullptr, st.upd, MOE_UPD_STRIDE);
+                    } else {
+                        k_mxfp4_moe_down_wmma_f16_grouped<<<dim3((unsigned) (MOE_LATENT / 64), (unsigned) max_tiles), 256, 0, s>>>(
+                            ep_dn, st.moe_n_tiles, st.moe_tile_exp, st.moe_tile_off, st.moe_tile_cnt,
+                            st.moe_grp_tk, st.moe_grp_w, st.moe_h_f16, st.upd, MOE_UPD_STRIDE);
+                    }
+                    ran_wmma_moe = true;
+                }
+#endif
+                if (!ran_wmma_moe) {
+                    const unsigned moe_gy = (unsigned) std::min(NEXP, B * TOPK);
+                    k_quantize_q8_1_batch<<<dim3((unsigned) ((EXP_UP_NB + 3) / 4), (unsigned) B), 128, 0, s>>>(
+                        st.latent_in, st.moe_lat_xq, st.moe_lat_xd, MOE_LATENT, EXP_UP_NB);
+                    k_moe_group_tokens<<<1, NEXP, 0, s>>>(
+                        topk_id_ptr, st.d_topk_w, B * TOPK,
+                        st.moe_n_act, st.moe_act_exp, st.moe_act_off, st.moe_act_cnt,
+                        st.moe_grp_tk, st.moe_grp_w,
+                        verify_mode ? nullptr : (st.moe_pf_hist + (size_t) lm.moe_idx * NEXP));
+                    k_mxfp4_moe_up_q8_grouped<<<dim3((unsigned) (FF_EXP_CARD / 32), moe_gy), 256, 0, s>>>(
+                        lw.d_ep_up, st.moe_n_act, st.moe_act_exp, st.moe_act_off, st.moe_act_cnt,
+                        st.moe_grp_tk, st.moe_lat_xq, st.moe_lat_xd, st.moe_h_xq, st.moe_h_xd);
+                    k_zero_moe_upd<<<dim3((unsigned) ((MOE_LATENT + 255) / 256), (unsigned) B), 256, 0, s>>>(
+                        st.upd, MOE_UPD_STRIDE);
+                    k_mxfp4_moe_down_grouped<<<dim3((unsigned) ((MOE_LATENT + 7) / 8), moe_gy), 128, 0, s>>>(
+                        lw.d_ep_dn, st.moe_n_act, st.moe_act_exp, st.moe_act_off, st.moe_act_cnt,
+                        st.moe_grp_tk, st.moe_grp_w, st.moe_h_xq, st.moe_h_xd, st.upd, MOE_UPD_STRIDE);
+                }
+            }
+
+            pf_mark(PF_AR_MOE);
+            // Combined AllReduce #2: reduces BOTH shared[0..N-1] and latent_out[N..N+MOE_LATENT-1]
+            allreduce_card(c, st.upd, B * MOE_UPD_STRIDE, ar_call);
+
+            pf_mark(PF_LATENT_UP);
+            k_rmsnorm_batch<<<B, 256, 0, s>>>(st.upd, MOE_UPD_STRIDE, N, lw.ffn_routed_norm, MOE_LATENT, arch.rms_eps, st.latent_n);
+            gemm_q8s(st, lw.ffn_latent_up, st.latent_n, st.upd, MOE_LATENT, N, B, MOE_UPD_STRIDE, 0, 1.0f, true, false);
+            write_streams(lw.hc_ffn_mix, lw.hc_ffn_write, MOE_UPD_STRIDE);
+        }
+    }
+    if (pending.mix) {
+        k_hc_write_batch<<<dim3((unsigned) grid_256(N), (unsigned) B), 256, 0, s>>>(
+            st.streams, *pending.mix, *pending.w, st.upd, pending.stride);
+    }
+
+    pf_mark(PF_HEAD);
+    // 3. Final head + vocabulary-split LM head (multi-row in verify_mode, else last token t = B - 1)
+    if (verify_mode) {
+        k_hc_read_rmsnorm_batch<<<B, 256, 0, s>>>(st.streams, cw.hc_head_read, cw.output_norm, arch.rms_eps, st.cur);
+        if (model_.has_mtp()) {
+            ck(cudaMemcpyAsync(st.mtp_h_save, st.cur, (size_t) B * N * sizeof(float), cudaMemcpyDeviceToDevice, s), "mtp h_save verify eager");
+        }
+        float* v_logits = reinterpret_cast<float*>(st.branch_arena); // [B, VOCAB_CARD] (<= 4 MiB, branch_arena idle after L39)
+        gemm_q8s(st, cw.output_w, st.cur, v_logits, N, VOCAB_CARD, B, VOCAB_CARD, 0, 1.0f, false, false);
+        if (!cur_verify_full_logits_) {
+            k_argmax_rows<<<B, 256, 0, s>>>(v_logits, VOCAB_CARD, st.d_argmax_id, st.d_argmax_val);
+            ck(cudaMemcpyAsync(st.h_argmax_id, st.d_argmax_id, (size_t) B * sizeof(int32_t), cudaMemcpyDeviceToHost, s), "argmax id D2H");
+            ck(cudaMemcpyAsync(st.h_argmax_val, st.d_argmax_val, (size_t) B * sizeof(float), cudaMemcpyDeviceToHost, s), "argmax val D2H");
+        } else {
+            for (int t = 0; t < B; ++t) {
+                ck(cudaMemcpyAsync(host_verify_logits_ + (size_t) t * VOCAB + (size_t) c * VOCAB_CARD,
+                                   v_logits + (size_t) t * VOCAB_CARD,
+                                   (size_t) VOCAB_CARD * sizeof(float), cudaMemcpyDeviceToHost, s), "verify logits D2H");
+            }
+        }
+    } else if (model_.has_mtp() && B > 1) {
+        // Compute final head hidden states for ALL B tokens in this prefill chunk, then advance MTP KV on shifted pairs
+        k_hc_read_rmsnorm_batch<<<B, 256, 0, s>>>(st.streams, cw.hc_head_read, cw.output_norm, arch.rms_eps, st.mtp_pf_h);
+        if (ckpt_off > 0) {   // row 1: run_mtp_prefill_chunk_card uses row 0
+            ck(cudaMemcpyAsync(st.mtp_h_save + N, st.mtp_pf_h + (size_t) (ckpt_off - 1) * N, (size_t) N * sizeof(float),
+                               cudaMemcpyDeviceToDevice, s), "ckpt mtp_h");
+        }
+        if (need_logits) {
+            const float* last_h = st.mtp_pf_h + (size_t) (B - 1) * N;
+            gemm_q8s(st, cw.output_w, last_h, st.logits, N, VOCAB_CARD, 1, VOCAB_CARD, 0, 1.0f, false, false);
+            ck(cudaMemcpyAsync(host_logits_ + (size_t) c * VOCAB_CARD, st.logits,
+                               (size_t) VOCAB_CARD * sizeof(float), cudaMemcpyDeviceToHost, s), "logits D2H");
+        }
+        take_over(st.pair_end_ev);   // the MTP layer starts from the last hidden row of the tokens before
+        run_mtp_prefill_chunk_card(c, tokens, B, pos0);
+    } else if (need_logits || (model_.has_mtp() && B == 1)) {
+        const float* last_stream = st.streams + (size_t) (B - 1) * (HC * N);
+        k_hc_read_rmsnorm_batch<<<1, 256, 0, s>>>(last_stream, cw.hc_head_read, cw.output_norm, arch.rms_eps, st.cur);
+        if (model_.has_mtp() && B == 1) {
+            ck(cudaMemcpyAsync(st.mtp_h_save, st.cur, (size_t) N * sizeof(float), cudaMemcpyDeviceToDevice, s), "mtp h_save eager1");
+        }
+        if (need_logits) {
+            gemm_q8s(st, cw.output_w, st.cur, st.logits, N, VOCAB_CARD, 1, VOCAB_CARD, 0, 1.0f, false, false);
+            ck(cudaMemcpyAsync(host_logits_ + (size_t) c * VOCAB_CARD, st.logits,
+                               (size_t) VOCAB_CARD * sizeof(float), cudaMemcpyDeviceToHost, s), "logits D2H");
+        }
+    }
+    if (B == 1 && arch.n_moe_layers > 0) {
+        ck(cudaMemcpyAsync(st.h_step_topk, st.d_step_topk,
+                           (size_t) arch.n_moe_layers * TOPK * sizeof(int32_t), cudaMemcpyDeviceToHost, s), "step_topk D2H");
+    }
+    pf_mark(PF_HEAD);
+    pass_on(st.pair_end_ev);
+    ck(cudaGetLastError(), "forward launch");
 }
 
 void NcEngine::run_forward_card(int c, const int32_t* tokens, int B, int pos0, bool need_logits) {
@@ -1887,435 +2666,32 @@ void NcEngine::run_forward_card(int c, const int32_t* tokens, int B, int pos0, b
         return;
     }
 
-    if (verify_mode && arch.n_gdp_layers > 0) {
-        const size_t conv_bytes  = (size_t) arch.n_gdp_layers * 3 * GDP_C_CARD * sizeof(float);
-        const size_t state_bytes = (size_t) arch.n_gdp_layers * GDP_H_CARD * GDP_D * GDP_V * sizeof(float);
-        ck(cudaMemcpyAsync(st.gdp_conv_bak, st.gdp_conv_state_buf, conv_bytes, cudaMemcpyDeviceToDevice, s), "backup gdp conv");
-        ck(cudaMemcpyAsync(st.gdp_state_bak, st.gdp_state_buf, state_bytes, cudaMemcpyDeviceToDevice, s), "backup gdp state");
-    }
-
-    int ar_call = 0;
-#if defined(__HIP_PLATFORM_AMD__) || defined(FNX_HIP)
-    if (peer_on_) {
-        *st.h_ar_err = 0;
-        k_inc_u64<<<1, 1, 0, s>>>(st.d_ar_seq);
-    }
-#endif
-
-    // 1. Stage token IDs & embedding -> 3 HC streams [B, 3, N]
-    std::memcpy(st.h_tokens, tokens, (size_t) B * sizeof(int32_t));
-    ck(cudaMemcpyAsync(st.d_tokens, st.h_tokens, (size_t) B * sizeof(int32_t), cudaMemcpyHostToDevice, s), "tokens H2D");
-    k_embd_init_streams_batch<<<dim3((unsigned) grid_256(N), (unsigned) B), 256, 0, s>>>(
-        model_.embd_dev_ptr(c), st.d_tokens, st.streams);
-
-    // 2. 40 Transformer/GDP+MoE blocks
-    for (int l = 0; l < NL; ++l) {
-        const NcLayerMeta& lm = arch.layers[l];
-        const NcLayerW& lw = cw.L[l];
-
-        // Read attention/GDP input + pre-attention MoE shortcut (before attn writes streams!)
-        k_hc_read_rmsnorm_batch<<<B, 256, 0, s>>>(st.streams, lw.hc_attn_read, lw.attn_norm, arch.rms_eps, st.cur);
-        if (lm.ffn_exp > 0) {
-            k_hc_read_rmsnorm_batch<<<B, 256, 0, s>>>(st.streams, lw.hc_moe_read, lw.ffn_pre_exp_norm, arch.rms_eps, st.shortcut);
+    if (cur_batch2_ > 0) {
+        // Both passes wait for each other's card inside their own kernels, so they must be queued in the same order on both cards.
+        enqueue_pass_card(c, tokens, B, pos0, false, 0, PassRole::First);
+        {
+            struct UseLane1 {
+                CardState& st;
+                explicit UseLane1(CardState& x) : st(x) { std::swap(static_cast<LaneScratch&>(st), st.lane1); }
+                ~UseLane1() { std::swap(static_cast<LaneScratch&>(st), st.lane1); }
+            } lane(st);
+            enqueue_pass_card(c, tokens + B, cur_batch2_, pos0 + B, need_logits, cur_ckpt_off_, PassRole::Second);
         }
-
-        // Attention or GDP branch
-        if (lm.is_attn) {
-            if (B == 1) {
-                const int nb = N >> 5;
-                k_quantize_q8_1_batch<<<dim3((unsigned) ((nb + 3) / 4), 1), 128, 0, s>>>(st.cur, st.act_xq, st.act_xd, N, nb);
-                NcQ8SegDesc<4, 2> desc{};
-                desc.q[0] = lw.mqa_wq.q; desc.d[0] = lw.mqa_wq.d; desc.out[0] = st.mqa_q;     desc.end[0] = N_HEAD_CARD * HD;
-                desc.q[1] = lw.mqa_wk.q; desc.d[1] = lw.mqa_wk.d; desc.out[1] = st.mqa_k;     desc.end[1] = desc.end[0] + HD;
-                desc.q[2] = lw.mqa_wv.q; desc.d[2] = lw.mqa_wv.d; desc.out[2] = st.mqa_v;     desc.end[2] = desc.end[1] + HD;
-                desc.q[3] = lw.idx_wk.q; desc.d[3] = lw.idx_wk.d; desc.out[3] = st.idx_k_raw; desc.end[3] = desc.end[2] + IDX_DIM;
-                const int grid = (desc.end[3] + 15) / 16;
-                k_q8s_gemv_segs_sudot4<4, 2><<<grid, 256, 0, s>>>(desc, st.act_xq, st.act_xd, N);
-            } else {
-                const bool q8_ready = (B <= MAX_VERIFY_B);
-                const bool f16 = (B >= 32);
-                if (q8_ready) {
-                    const int nb = N >> 5;
-                    k_quantize_q8_1_batch<<<dim3((unsigned) ((nb + 3) / 4), (unsigned) B), 128, 0, s>>>(st.cur, st.act_xq, st.act_xd, N, nb);
-                } else if (f16) {
-                    k_f32_to_f16_batch<<<grid_256(B * N), 256, 0, s>>>(st.cur, st.x_f16, B * N);
-                }
-                gemm_q8s(st, lw.mqa_wq, st.cur, st.mqa_q, N, N_HEAD_CARD * HD, B, N_HEAD_CARD * HD, 0, 1.0f, false, false, q8_ready, f16);
-                gemm_q8s(st, lw.mqa_wk, st.cur, st.mqa_k, N, HD, B, HD, 0, 1.0f, false, false, q8_ready, f16);
-                gemm_q8s(st, lw.mqa_wv, st.cur, st.mqa_v, N, HD, B, HD, 0, 1.0f, false, false, q8_ready, f16);
-                gemm_q8s(st, lw.idx_wk, st.cur, st.idx_k_raw, N, IDX_DIM, B, IDX_DIM, 0, 1.0f, false, false, q8_ready, f16);
-            }
-            k_layernorm_affine_batch<<<B, 256, 0, s>>>(
-                st.idx_k_raw, lw.idx_k_norm, lw.idx_k_norm_b, IDX_DIM, arch.ln_eps, st.idx_k);
-
-            const int ai = lm.attn_idx;
-            k_mqa_store_kv_q8_batch<<<B, 256, 0, s>>>(
-                st.mqa_k, st.mqa_v, st.idx_k,
-                st.k_cache_q[(size_t) ai], st.k_cache_d[(size_t) ai],
-                st.v_cache_q[(size_t) ai], st.v_cache_d[(size_t) ai],
-                st.k_idx_cache_q[(size_t) ai], st.k_idx_cache_d[(size_t) ai], pos0);
-            if (two_stage_idx_) {
-                const int p0 = pos0 / IDX_ENV_PAGE;
-                const int p1 = (pos0 + B - 1) / IDX_ENV_PAGE;
-                k_idx_env_update_range<<<p1 - p0 + 1, 128, 0, s>>>(
-                    st.k_idx_cache_q[(size_t) ai], st.k_idx_cache_d[(size_t) ai],
-                    st.idx_env_min[(size_t) ai], st.idx_env_max[(size_t) ai], p0, pos0 + B);
-            }
-
-            if (pos0 + B <= IDX_TOP_K) {
-                if (B == 1 && (pos0 + 1) >= 128) {
-                    ck(cudaMemcpyAsync(st.d_pos, &pos0, sizeof(int32_t), cudaMemcpyHostToDevice, s), "eager d_pos");
-                    k_mqa_split_kv_shared_q8_decode<false><<<MQA_SPLIT_K, 256, 0, s>>>(
-                        st.mqa_q,
-                        st.k_cache_q[(size_t) ai], st.k_cache_d[(size_t) ai],
-                        st.v_cache_q[(size_t) ai], st.v_cache_d[(size_t) ai],
-                        nullptr, st.d_pos, st.mqa_part_out, st.mqa_part_m, st.mqa_part_l);
-                    k_mqa_combine<<<N_HEAD_CARD, 256, 0, s>>>(
-                        st.mqa_part_out, st.mqa_part_m, st.mqa_part_l, st.mqa_out);
-                } else {
-                    k_mqa_attn_shared_q8<<<B, 256, 0, s>>>(
-                        st.mqa_q,
-                        st.k_cache_q[(size_t) ai], st.k_cache_d[(size_t) ai],
-                        st.v_cache_q[(size_t) ai], st.v_cache_d[(size_t) ai],
-                        nullptr, pos0, 0, st.mqa_out);
-                }
-            } else {
-                // Zero-sync batched Lightning Indexer + GPU 4-pass Radix Top-2048 (sub-chunked <= IDX_SUB_B=64)
-                k_layernorm_affine_batch<<<B, 256, 0, s>>>(
-                    st.cur, lw.idx_q_norm, lw.idx_q_norm_b, N, arch.ln_eps, st.idx_q_in);
-                gemm_q8s(st, lw.idx_wq_b, st.idx_q_in, st.idx_q, N, IDX_HEADS * IDX_DIM, B, IDX_HEADS * IDX_DIM, 0, 1.0f, false, false);
-                constexpr float IDX_W_SCALE = 0.04419417382415922f; // 1 / sqrt(4 * 128 = 512)
-                gemm_q8s(st, lw.idx_proj, st.cur, st.idx_w, N, IDX_HEADS, B, IDX_HEADS, 0, IDX_W_SCALE, false, false);
-#ifdef FNX_NC_FAULT_INJECT
-                if (c == 0 && !g_test_idx_w.empty()) {
-                    ck(cudaStreamSynchronize(s), "test idx_w sync");
-                    ck(cudaMemcpy(g_test_idx_w.data() + (size_t) ai * IDX_HEADS, st.idx_w, IDX_HEADS * sizeof(float), cudaMemcpyDeviceToHost), "test idx_w");
-                }
-#endif
-
-                for (int t0 = 0; t0 < B; t0 += IDX_SUB_B) {
-                    const int sub = std::min(IDX_SUB_B, B - t0);
-                    const int max_nkv = pos0 + t0 + sub;
-                    bool ran_idx_wmma = false;
-#if defined(__HIP_PLATFORM_AMD__) || defined(FNX_HIP)
-                    if (strata_wmma_gfx11_device()) {
-                        k_indexer_scores_wmma_q8_batch<<<dim3((unsigned) ((max_nkv + 31) / 32), (unsigned) ((sub + 63) / 64)), 256, 0, s>>>(
-                            st.idx_q + (size_t) t0 * IDX_HEADS * IDX_DIM,
-                            st.idx_w + (size_t) t0 * IDX_HEADS,
-                            st.k_idx_cache_q[(size_t) ai], st.k_idx_cache_d[(size_t) ai],
-                            st.idx_scores, pos0 + t0, sub, max_nkv);
-                        ran_idx_wmma = true;
-                    }
-#endif
-                    if (!ran_idx_wmma) {
-                        k_indexer_scores_q8_batch<<<dim3((unsigned) grid_gemv(max_nkv), (unsigned) sub), 128, 0, s>>>(
-                            st.idx_q + (size_t) t0 * IDX_HEADS * IDX_DIM,
-                            st.idx_w + (size_t) t0 * IDX_HEADS,
-                            st.k_idx_cache_q[(size_t) ai], st.k_idx_cache_d[(size_t) ai],
-                            st.idx_scores, pos0 + t0, max_nkv);
-                    }
-                    k_indexer_topk_det_fast<<<sub, 256, 0, s>>>(
-                        st.idx_scores, pos0 + t0, max_nkv, st.idx_topk + (size_t) t0 * IDX_TOP_K);
-                }
-
-                if (B == 1) {
-                    ck(cudaMemcpyAsync(st.d_pos, &pos0, sizeof(int32_t), cudaMemcpyHostToDevice, s), "eager d_pos");
-                    k_mqa_split_kv_shared_q8_decode<true><<<MQA_SPLIT_K, 256, 0, s>>>(
-                        st.mqa_q,
-                        st.k_cache_q[(size_t) ai], st.k_cache_d[(size_t) ai],
-                        st.v_cache_q[(size_t) ai], st.v_cache_d[(size_t) ai],
-                        st.idx_topk, st.d_pos, st.mqa_part_out, st.mqa_part_m, st.mqa_part_l);
-                    k_mqa_combine<<<N_HEAD_CARD, 256, 0, s>>>(
-                        st.mqa_part_out, st.mqa_part_m, st.mqa_part_l, st.mqa_out);
-                } else {
-                    k_mqa_attn_shared_q8<<<B, 256, 0, s>>>(
-                        st.mqa_q,
-                        st.k_cache_q[(size_t) ai], st.k_cache_d[(size_t) ai],
-                        st.v_cache_q[(size_t) ai], st.v_cache_d[(size_t) ai],
-                        st.idx_topk, pos0, IDX_TOP_K, st.mqa_out);
-                }
-            }
-
-            gemm_q8s(st, lw.mqa_wo, st.mqa_out, st.upd, N_HEAD_CARD * HD, N, B, N, 0, 1.0f, false, false);
-        } else {
-            // GDP recurrent layer
-            constexpr int Q_SZ = GDP_H_CARD * GDP_D;
-            constexpr int K_SZ = GDP_R * GDP_H_CARD * GDP_D;
-            constexpr int V_SZ = GDP_R * GDP_H_CARD * GDP_V;
-            const int gi = lm.gdp_idx;
-            float* qkv_buf   = st.gdp_qkv;
-            float* alpha_buf = verify_mode ? (st.gdp_alpha_save + (size_t) gi * MAX_VERIFY_B * GDP_H_CARD)          : st.gdp_alpha;
-            float* beta_buf  = verify_mode ? (st.gdp_beta_save  + (size_t) gi * MAX_VERIFY_B * GDP_R * GDP_H_CARD)  : st.gdp_beta;
-            if (B == 1) {
-                const int nb = N >> 5;
-                k_quantize_q8_1_batch<<<dim3((unsigned) ((nb + 3) / 4), 1), 128, 0, s>>>(st.cur, st.act_xq, st.act_xd, N, nb);
-                NcQ8SegDesc<6, 2> desc{};
-                desc.q[0] = lw.gdp_wq.q;    desc.d[0] = lw.gdp_wq.d;    desc.out[0] = st.gdp_qkv;               desc.end[0] = Q_SZ;
-                desc.q[1] = lw.gdp_wk.q;    desc.d[1] = lw.gdp_wk.d;    desc.out[1] = st.gdp_qkv + Q_SZ;        desc.end[1] = desc.end[0] + K_SZ;
-                desc.q[2] = lw.gdp_wv.q;    desc.d[2] = lw.gdp_wv.d;    desc.out[2] = st.gdp_qkv + Q_SZ + K_SZ; desc.end[2] = desc.end[1] + V_SZ;
-                desc.q[3] = lw.gdp_wg.q;    desc.d[3] = lw.gdp_wg.d;    desc.out[3] = st.gdp_gate;              desc.end[3] = desc.end[2] + GDP_H_CARD * GDP_V;
-                desc.q[4] = lw.gdp_alpha.q; desc.d[4] = lw.gdp_alpha.d; desc.out[4] = st.gdp_alpha;             desc.end[4] = desc.end[3] + GDP_H_CARD;
-                desc.q[5] = lw.gdp_beta.q;  desc.d[5] = lw.gdp_beta.d;  desc.out[5] = st.gdp_beta;              desc.end[5] = desc.end[4] + GDP_R * GDP_H_CARD;
-                const int grid = (desc.end[5] + 15) / 16;
-                k_q8s_gemv_segs_sudot4<6, 2><<<grid, 256, 0, s>>>(desc, st.act_xq, st.act_xd, N);
-            } else {
-                const bool q8_ready = (B <= MAX_VERIFY_B);
-                const bool f16 = (B >= 32);
-                if (q8_ready) {
-                    const int nb = N >> 5;
-                    k_quantize_q8_1_batch<<<dim3((unsigned) ((nb + 3) / 4), (unsigned) B), 128, 0, s>>>(st.cur, st.act_xq, st.act_xd, N, nb);
-                } else if (f16) {
-                    k_f32_to_f16_batch<<<grid_256(B * N), 256, 0, s>>>(st.cur, st.x_f16, B * N);
-                }
-                gemm_q8s(st, lw.gdp_wq, st.cur, qkv_buf, N, Q_SZ, B, GDP_C_CARD, 0, 1.0f, false, false, q8_ready, f16);
-                gemm_q8s(st, lw.gdp_wk, st.cur, qkv_buf, N, K_SZ, B, GDP_C_CARD, Q_SZ, 1.0f, false, false, q8_ready, f16);
-                gemm_q8s(st, lw.gdp_wv, st.cur, qkv_buf, N, V_SZ, B, GDP_C_CARD, Q_SZ + K_SZ, 1.0f, false, false, q8_ready, f16);
-                gemm_q8s(st, lw.gdp_alpha, st.cur, alpha_buf, N, GDP_H_CARD, B, GDP_H_CARD, 0, 1.0f, false, false, q8_ready, f16);
-                gemm_q8s(st, lw.gdp_beta, st.cur, beta_buf, N, GDP_R * GDP_H_CARD, B, GDP_R * GDP_H_CARD, 0, 1.0f, false, false, q8_ready, f16);
-                gemm_q8s(st, lw.gdp_wg, st.cur, st.gdp_gate, N, GDP_H_CARD * GDP_V, B, GDP_H_CARD * GDP_V, 0, 1.0f, false, false, q8_ready, f16);
-            }
-
-            const int ckpt_off = verify_mode ? 0 : cur_ckpt_off_;
-            if (ckpt_off > 0) {
-                ck(cudaMemcpyAsync(st.gdp_conv_bak + (size_t) gi * 3 * GDP_C_CARD, qkv_buf + (size_t) (ckpt_off - 3) * GDP_C_CARD,
-                                   (size_t) 3 * GDP_C_CARD * sizeof(float), cudaMemcpyDeviceToDevice, s), "ckpt conv");
-            }
-            if (verify_mode) {   // the convolution below works in place, and a rollback replays the raw projections
-                ck(cudaMemcpyAsync(st.gdp_qkv_save + (size_t) gi * MAX_VERIFY_B * GDP_C_CARD, qkv_buf,
-                                   (size_t) B * GDP_C_CARD * sizeof(float), cudaMemcpyDeviceToDevice, s), "save raw qkv");
-            }
-            const int n_tiles = (B + GDP_CONV_BT - 1) / GDP_CONV_BT;
-            k_gdp_save_halos<<<grid_256(GDP_C_CARD), 256, 0, s>>>(
-                qkv_buf, B, n_tiles, st.gdp_conv_state[(size_t) gi], st.gdp_halo, GDP_C_CARD);
-            k_gdp_conv1d_silu_tiled_inplace<<<dim3((unsigned) ((GDP_C_CARD + 127) / 128), (unsigned) n_tiles), 128, 0, s>>>(
-                qkv_buf, lw.gdp_conv1d, st.gdp_halo, GDP_C_CARD, B);
-            k_gdp_l2norm_batch<<<dim3((unsigned) (GDP_H_CARD * 4), (unsigned) B), 128, 0, s>>>(
-                qkv_buf, B);
-            auto scan = [&](int t0, int n) {
-                k_gdp_scan_wave32<<<dim3((unsigned) GDP_H_CARD, (unsigned) (GDP_V / 4)), 128, 0, s>>>(
-                    qkv_buf + (size_t) t0 * GDP_C_CARD, alpha_buf + (size_t) t0 * GDP_H_CARD,
-                    beta_buf + (size_t) t0 * GDP_R * GDP_H_CARD, lw.gdp_ssm_a, lw.gdp_dt_b,
-                    arch.ssm_decay_min, st.gdp_state[(size_t) gi], st.gdp_out + (size_t) t0 * GDP_H_CARD * GDP_V, n);
-            };
-            if (ckpt_off > 0) {
-                constexpr size_t STATE = (size_t) GDP_H_CARD * GDP_D * GDP_V;
-                scan(0, ckpt_off);
-                ck(cudaMemcpyAsync(st.gdp_state_bak + (size_t) gi * STATE, st.gdp_state[(size_t) gi],
-                                   STATE * sizeof(float), cudaMemcpyDeviceToDevice, s), "ckpt state");
-            }
-            scan(ckpt_off, B - ckpt_off);
-            k_gdp_out_norm_silu_batch<<<dim3((unsigned) GDP_H_CARD, (unsigned) B), GDP_V, 0, s>>>(
-                st.gdp_out, st.gdp_gate, lw.gdp_ssm_norm, arch.rms_eps);
-            gemm_q8s(st, lw.gdp_wo, st.gdp_out, st.upd, GDP_H_CARD * GDP_V, N, B, N, 0, 1.0f, false, false);
-        }
-
-        // AllReduce #1 (attention/GDP output) + HC write
-        allreduce_hc_write_card(c, lw.hc_attn_mix, lw.hc_attn_write, B, N, ar_call);
-
-        // FFN / MoE branch
-        if (lm.ffn_dense > 0) {
-            k_hc_read_rmsnorm_batch<<<B, 256, 0, s>>>(st.streams, lw.hc_ffn_read, lw.ffn_norm, arch.rms_eps, st.cur);
-            gemm_q8s(st, lw.ffn_up, st.cur, st.ffn_h, N, FF_DENSE_CARD, B, FF_DENSE_CARD, 0, 1.0f, false, true);
-            gemm_q8s(st, lw.ffn_down, st.ffn_h, st.upd, FF_DENSE_CARD, N, B, N, 0, 1.0f, false, false);
-            allreduce_hc_write_card(c, lw.hc_ffn_mix, lw.hc_ffn_write, B, N, ar_call);
-        } else if (lm.ffn_exp > 0) {
-            constexpr int MOE_UPD_STRIDE = N + MOE_LATENT;
-            k_hc_read_rmsnorm_batch<<<B, 256, 0, s>>>(st.streams, lw.hc_ffn_read, lw.ffn_norm, arch.rms_eps, st.cur);
-
-            int32_t* topk_id_ptr = (B == 1) ? (st.d_step_topk + lm.moe_idx * TOPK) : st.d_topk_id;
-            bool sc_f16 = false;
-            if (B >= 32) {
-#if defined(__HIP_PLATFORM_AMD__) || defined(FNX_HIP)
-                k_f32_to_f16_batch<<<grid_256(B * N), 256, 0, s>>>(st.shortcut, st.x_f16, B * N);
-                sc_f16 = true;
-                bool ok = false;
-                if (B >= 64) {
-                    ok = strata_pf_gemm_f16(
-                        reinterpret_cast<const uint16_t*>(st.x_f16),
-                        lw.ffn_gate_inp,
-                        st.router_lg, B, NEXP, N, NEXP, 0.0f, s);
-                }
-                if (!ok) {
-                    ok = strata_wmma_gemm_f16(
-                        reinterpret_cast<const uint16_t*>(st.x_f16),
-                        lw.ffn_gate_inp,
-                        st.router_lg, B, NEXP, N, NEXP, 0.0f, s);
-                }
-                if (!ok) {
-                    const float one = 1.0f, zero = 0.0f;
-                    if (hipblasGemmEx(st.blas, HIPBLAS_OP_T, HIPBLAS_OP_N,
-                                      NEXP, B, N,
-                                      &one,
-                                      lw.ffn_gate_inp, HIP_R_16F, N,
-                                      st.x_f16, HIP_R_16F, N,
-                                      &zero,
-                                      st.router_lg, HIP_R_32F, NEXP,
-                                      HIPBLAS_COMPUTE_32F, HIPBLAS_GEMM_DEFAULT) != HIPBLAS_STATUS_SUCCESS) {
-                        throw std::runtime_error("nemochonk: hipblasGemmEx router failed");
-                    }
-                }
-#else
-                k_f32_router_logits_batch<<<grid_gemm(NEXP, B), 128, 0, s>>>(
-                    lw.ffn_gate_inp, st.shortcut, st.router_lg, N, NEXP, B);
-#endif
-            } else {
-                k_f32_router_logits_batch<<<grid_gemm(NEXP, B), 128, 0, s>>>(
-                    lw.ffn_gate_inp, st.shortcut, st.router_lg, N, NEXP, B);
-            }
-            k_router_topk_batch<<<B, 32, 0, s>>>(
-                st.router_lg, lw.exp_probs_b, arch.router_bias_on_logits,
-                arch.expert_norm, arch.expert_scale, topk_id_ptr, st.d_topk_w);
-
-            gemm_q8s(st, lw.ffn_latent_down, st.shortcut, st.latent_in, N, MOE_LATENT, B, MOE_LATENT, 0, 1.0f, false, false, false, sc_f16);
-            gemm_q8s(st, lw.ffn_up_shexp, st.cur, st.shexp_h, N, FF_SH_CARD, B, FF_SH_CARD, 0, 1.0f, false, true);
-            gemm_q8s(st, lw.ffn_down_shexp, st.shexp_h, st.upd, FF_SH_CARD, N, B, MOE_UPD_STRIDE, 0, 1.0f, false, false);
-
-            // Zero mid-layer ExpertCache syncs! Both VRAM & host-spill experts execute seamlessly via d_ep_up/d_ep_dn.
-            if (B == 1) {
-                k_quantize_q8_1_batch<<<dim3((unsigned) ((EXP_UP_NB + 3) / 4), (unsigned) B), 128, 0, s>>>(
-                    st.latent_in, st.moe_lat_xq, st.moe_lat_xd, MOE_LATENT, EXP_UP_NB);
-                k_mxfp4_moe_up_relu2_q8_out_decode<<<dim3((unsigned) (FF_EXP_CARD / 32), TOPK), 256, 0, s>>>(
-                    lw.d_ep_up, topk_id_ptr, st.moe_lat_xq, st.moe_lat_xd, st.moe_h_xq, st.moe_h_xd);
-                k_mxfp4_moe_down_q8_decode_parts<<<dim3((unsigned) ((MOE_LATENT + 7) / 8), 5), 128, 0, s>>>(
-                    lw.d_ep_dn, topk_id_ptr, st.d_topk_w, st.moe_h_xq, st.moe_h_xd, st.moe_dn_part);
-                k_mxfp4_moe_down_reduce<<<(MOE_LATENT + 255) / 256, 256, 0, s>>>(
-                    st.moe_dn_part, st.upd, MOE_UPD_STRIDE);
-            } else {
-                bool ran_wmma_moe = false;
-#if defined(__HIP_PLATFORM_AMD__) || defined(FNX_HIP)
-                if (B >= 16 && strata_wmma_gfx11_device() && moe_pf_i8_) {
-                    constexpr int TILE_STRIDE = MOE_MAX_TILES / 3;
-                    const int max_tb = std::min(TILE_STRIDE, (B * TOPK + 15) / 16 + 1);
-                    const int max_tb1 = std::min(TILE_STRIDE, (B * TOPK + 16) / 17 + 1);
-                    const int max_tb2 = std::min(TILE_STRIDE, (B * TOPK + 32) / 33 + 1);
-                    k_quantize_q8_1_batch<<<dim3((unsigned) ((EXP_UP_NB + 3) / 4), (unsigned) B), 128, 0, s>>>(
-                        st.latent_in, st.moe_lat_xq, st.moe_lat_xd, MOE_LATENT, EXP_UP_NB);
-                    k_moe_group_tokens_bucket<<<1, NEXP, 0, s>>>(
-                        topk_id_ptr, st.d_topk_w, B * TOPK, TILE_STRIDE,
-                        st.moe_b_n3, st.moe_tile_exp, st.moe_tile_off, st.moe_tile_cnt,
-                        st.moe_grp_tk, st.moe_grp_w, st.moe_pf_hist + (size_t) lm.moe_idx * NEXP);
-                    k_mxfp4_moe_up_wmma_i8_bucket<16><<<dim3((unsigned) (FF_EXP_CARD / 64), (unsigned) max_tb), 256, 0, s>>>(
-                        lw.d_ep_up, st.moe_b_n3 + 0, st.moe_tile_exp + 0 * TILE_STRIDE, st.moe_tile_off + 0 * TILE_STRIDE, st.moe_tile_cnt + 0 * TILE_STRIDE,
-                        st.moe_grp_tk, st.moe_lat_xq, st.moe_lat_xd, st.moe_h_xq, st.moe_h_xd);
-                    k_mxfp4_moe_up_wmma_i8_bucket<32><<<dim3((unsigned) (FF_EXP_CARD / 64), (unsigned) max_tb1), 256, 0, s>>>(
-                        lw.d_ep_up, st.moe_b_n3 + 1, st.moe_tile_exp + 1 * TILE_STRIDE, st.moe_tile_off + 1 * TILE_STRIDE, st.moe_tile_cnt + 1 * TILE_STRIDE,
-                        st.moe_grp_tk, st.moe_lat_xq, st.moe_lat_xd, st.moe_h_xq, st.moe_h_xd);
-                    k_mxfp4_moe_up_wmma_i8_bucket<64><<<dim3((unsigned) (FF_EXP_CARD / 64), (unsigned) max_tb2), 256, 0, s>>>(
-                        lw.d_ep_up, st.moe_b_n3 + 2, st.moe_tile_exp + 2 * TILE_STRIDE, st.moe_tile_off + 2 * TILE_STRIDE, st.moe_tile_cnt + 2 * TILE_STRIDE,
-                        st.moe_grp_tk, st.moe_lat_xq, st.moe_lat_xd, st.moe_h_xq, st.moe_h_xd);
-                    k_zero_moe_upd<<<dim3((unsigned) ((MOE_LATENT + 255) / 256), (unsigned) B), 256, 0, s>>>(
-                        st.upd, MOE_UPD_STRIDE);
-                    k_mxfp4_moe_down_wmma_i8_bucket<16><<<dim3((unsigned) (MOE_LATENT / 64), (unsigned) max_tb), 256, 0, s>>>(
-                        lw.d_ep_dn, st.moe_b_n3 + 0, st.moe_tile_exp + 0 * TILE_STRIDE, st.moe_tile_off + 0 * TILE_STRIDE, st.moe_tile_cnt + 0 * TILE_STRIDE,
-                        st.moe_grp_tk, st.moe_grp_w, st.moe_h_xq, st.moe_h_xd, st.upd, MOE_UPD_STRIDE);
-                    k_mxfp4_moe_down_wmma_i8_bucket<32><<<dim3((unsigned) (MOE_LATENT / 64), (unsigned) max_tb1), 256, 0, s>>>(
-                        lw.d_ep_dn, st.moe_b_n3 + 1, st.moe_tile_exp + 1 * TILE_STRIDE, st.moe_tile_off + 1 * TILE_STRIDE, st.moe_tile_cnt + 1 * TILE_STRIDE,
-                        st.moe_grp_tk, st.moe_grp_w, st.moe_h_xq, st.moe_h_xd, st.upd, MOE_UPD_STRIDE);
-                    k_mxfp4_moe_down_wmma_i8_bucket<64><<<dim3((unsigned) (MOE_LATENT / 64), (unsigned) max_tb2), 256, 0, s>>>(
-                        lw.d_ep_dn, st.moe_b_n3 + 2, st.moe_tile_exp + 2 * TILE_STRIDE, st.moe_tile_off + 2 * TILE_STRIDE, st.moe_tile_cnt + 2 * TILE_STRIDE,
-                        st.moe_grp_tk, st.moe_grp_w, st.moe_h_xq, st.moe_h_xd, st.upd, MOE_UPD_STRIDE);
-                    ran_wmma_moe = true;
-                } else if (B >= 16 && strata_wmma_gfx11_device()) {
-                    const int max_tiles = std::min(MOE_MAX_TILES, (B * TOPK + 63) / 64 + NEXP);
-                    k_f32_to_f16_batch<<<grid_256(B * MOE_LATENT), 256, 0, s>>>(
-                        st.latent_in, st.moe_lat_f16, B * MOE_LATENT);
-                    k_moe_group_tokens<<<1, NEXP, 0, s>>>(
-                        topk_id_ptr, st.d_topk_w, B * TOPK,
-                        st.moe_n_act, st.moe_act_exp, st.moe_act_off, st.moe_act_cnt,
-                        st.moe_grp_tk, st.moe_grp_w, st.moe_pf_hist + (size_t) lm.moe_idx * NEXP,
-                        st.moe_n_tiles, st.moe_tile_exp, st.moe_tile_off, st.moe_tile_cnt);
-                    k_mxfp4_moe_up_wmma_f16_grouped<<<dim3((unsigned) (FF_EXP_CARD / 64), (unsigned) max_tiles), 256, 0, s>>>(
-                        lw.d_ep_up, st.moe_n_tiles, st.moe_tile_exp, st.moe_tile_off, st.moe_tile_cnt,
-                        st.moe_grp_tk, st.moe_lat_f16, st.moe_h_f16);
-                    k_zero_moe_upd<<<dim3((unsigned) ((MOE_LATENT + 255) / 256), (unsigned) B), 256, 0, s>>>(
-                        st.upd, MOE_UPD_STRIDE);
-                    k_mxfp4_moe_down_wmma_f16_grouped<<<dim3((unsigned) (MOE_LATENT / 64), (unsigned) max_tiles), 256, 0, s>>>(
-                        lw.d_ep_dn, st.moe_n_tiles, st.moe_tile_exp, st.moe_tile_off, st.moe_tile_cnt,
-                        st.moe_grp_tk, st.moe_grp_w, st.moe_h_f16, st.upd, MOE_UPD_STRIDE);
-                    ran_wmma_moe = true;
-                }
-#endif
-                if (!ran_wmma_moe) {
-                    const unsigned moe_gy = (unsigned) std::min(NEXP, B * TOPK);
-                    k_quantize_q8_1_batch<<<dim3((unsigned) ((EXP_UP_NB + 3) / 4), (unsigned) B), 128, 0, s>>>(
-                        st.latent_in, st.moe_lat_xq, st.moe_lat_xd, MOE_LATENT, EXP_UP_NB);
-                    k_moe_group_tokens<<<1, NEXP, 0, s>>>(
-                        topk_id_ptr, st.d_topk_w, B * TOPK,
-                        st.moe_n_act, st.moe_act_exp, st.moe_act_off, st.moe_act_cnt,
-                        st.moe_grp_tk, st.moe_grp_w,
-                        verify_mode ? nullptr : (st.moe_pf_hist + (size_t) lm.moe_idx * NEXP));
-                    k_mxfp4_moe_up_q8_grouped<<<dim3((unsigned) (FF_EXP_CARD / 32), moe_gy), 256, 0, s>>>(
-                        lw.d_ep_up, st.moe_n_act, st.moe_act_exp, st.moe_act_off, st.moe_act_cnt,
-                        st.moe_grp_tk, st.moe_lat_xq, st.moe_lat_xd, st.moe_h_xq, st.moe_h_xd);
-                    k_zero_moe_upd<<<dim3((unsigned) ((MOE_LATENT + 255) / 256), (unsigned) B), 256, 0, s>>>(
-                        st.upd, MOE_UPD_STRIDE);
-                    k_mxfp4_moe_down_grouped<<<dim3((unsigned) ((MOE_LATENT + 7) / 8), moe_gy), 128, 0, s>>>(
-                        lw.d_ep_dn, st.moe_n_act, st.moe_act_exp, st.moe_act_off, st.moe_act_cnt,
-                        st.moe_grp_tk, st.moe_grp_w, st.moe_h_xq, st.moe_h_xd, st.upd, MOE_UPD_STRIDE);
-                }
-            }
-
-            // Combined AllReduce #2: reduces BOTH shared[0..N-1] and latent_out[N..N+MOE_LATENT-1]
-            allreduce_card(c, st.upd, B * MOE_UPD_STRIDE, ar_call);
-
-            k_rmsnorm_batch<<<B, 256, 0, s>>>(st.upd, MOE_UPD_STRIDE, N, lw.ffn_routed_norm, MOE_LATENT, arch.rms_eps, st.latent_n);
-            gemm_q8s(st, lw.ffn_latent_up, st.latent_n, st.upd, MOE_LATENT, N, B, MOE_UPD_STRIDE, 0, 1.0f, true, false);
-            k_hc_write_batch<<<dim3((unsigned) grid_256(N), (unsigned) B), 256, 0, s>>>(
-                st.streams, lw.hc_ffn_mix, lw.hc_ffn_write, st.upd, MOE_UPD_STRIDE);
-        }
-    }
-
-    // 3. Final head + vocabulary-split LM head (multi-row in verify_mode, else last token t = B - 1)
-    if (verify_mode) {
-        k_hc_read_rmsnorm_batch<<<B, 256, 0, s>>>(st.streams, cw.hc_head_read, cw.output_norm, arch.rms_eps, st.cur);
-        if (model_.has_mtp()) {
-            ck(cudaMemcpyAsync(st.mtp_h_save, st.cur, (size_t) B * N * sizeof(float), cudaMemcpyDeviceToDevice, s), "mtp h_save verify eager");
-        }
-        float* v_logits = reinterpret_cast<float*>(st.branch_arena); // [B, VOCAB_CARD] (<= 4 MiB, branch_arena idle after L39)
-        gemm_q8s(st, cw.output_w, st.cur, v_logits, N, VOCAB_CARD, B, VOCAB_CARD, 0, 1.0f, false, false);
-        if (!cur_verify_full_logits_) {
-            k_argmax_rows<<<B, 256, 0, s>>>(v_logits, VOCAB_CARD, st.d_argmax_id, st.d_argmax_val);
-            ck(cudaMemcpyAsync(st.h_argmax_id, st.d_argmax_id, (size_t) B * sizeof(int32_t), cudaMemcpyDeviceToHost, s), "argmax id D2H");
-            ck(cudaMemcpyAsync(st.h_argmax_val, st.d_argmax_val, (size_t) B * sizeof(float), cudaMemcpyDeviceToHost, s), "argmax val D2H");
-        } else {
-            for (int t = 0; t < B; ++t) {
-                ck(cudaMemcpyAsync(host_verify_logits_ + (size_t) t * VOCAB + (size_t) c * VOCAB_CARD,
-                                   v_logits + (size_t) t * VOCAB_CARD,
-                                   (size_t) VOCAB_CARD * sizeof(float), cudaMemcpyDeviceToHost, s), "verify logits D2H");
-            }
-        }
-    } else if (model_.has_mtp() && B > 1) {
-        // Compute final head hidden states for ALL B tokens in this prefill chunk, then advance MTP KV on shifted pairs
-        k_hc_read_rmsnorm_batch<<<B, 256, 0, s>>>(st.streams, cw.hc_head_read, cw.output_norm, arch.rms_eps, st.mtp_pf_h);
-        if (cur_ckpt_off_ > 0) {   // row 1: run_mtp_prefill_chunk_card uses row 0
-            ck(cudaMemcpyAsync(st.mtp_h_save + N, st.mtp_pf_h + (size_t) (cur_ckpt_off_ - 1) * N, (size_t) N * sizeof(float),
-                               cudaMemcpyDeviceToDevice, s), "ckpt mtp_h");
-        }
-        if (need_logits) {
-            const float* last_h = st.mtp_pf_h + (size_t) (B - 1) * N;
-            gemm_q8s(st, cw.output_w, last_h, st.logits, N, VOCAB_CARD, 1, VOCAB_CARD, 0, 1.0f, false, false);
-            ck(cudaMemcpyAsync(host_logits_ + (size_t) c * VOCAB_CARD, st.logits,
-                               (size_t) VOCAB_CARD * sizeof(float), cudaMemcpyDeviceToHost, s), "logits D2H");
-        }
-        run_mtp_prefill_chunk_card(c, tokens, B, pos0);
-    } else if (need_logits || (model_.has_mtp() && B == 1)) {
-        const float* last_stream = st.streams + (size_t) (B - 1) * (HC * N);
-        k_hc_read_rmsnorm_batch<<<1, 256, 0, s>>>(last_stream, cw.hc_head_read, cw.output_norm, arch.rms_eps, st.cur);
-        if (model_.has_mtp() && B == 1) {
-            ck(cudaMemcpyAsync(st.mtp_h_save, st.cur, (size_t) N * sizeof(float), cudaMemcpyDeviceToDevice, s), "mtp h_save eager1");
-        }
-        if (need_logits) {
-            gemm_q8s(st, cw.output_w, st.cur, st.logits, N, VOCAB_CARD, 1, VOCAB_CARD, 0, 1.0f, false, false);
-            ck(cudaMemcpyAsync(host_logits_ + (size_t) c * VOCAB_CARD, st.logits,
-                               (size_t) VOCAB_CARD * sizeof(float), cudaMemcpyDeviceToHost, s), "logits D2H");
-        }
-    }
-    if (B == 1 && arch.n_moe_layers > 0) {
-        ck(cudaMemcpyAsync(st.h_step_topk, st.d_step_topk,
-                           (size_t) arch.n_moe_layers * TOPK * sizeof(int32_t), cudaMemcpyDeviceToHost, s), "step_topk D2H");
+        ck(cudaStreamSynchronize(st.lane1.stream), "forward sync lane1");
+    } else {
+        enqueue_pass_card(c, tokens, B, pos0, need_logits, verify_mode ? 0 : cur_ckpt_off_, PassRole::Single);
     }
     ck(cudaGetLastError(), "forward launch");
     ck(cudaStreamSynchronize(s), "forward sync");
+    if (st.prof_ev_n > 0 && prefill_prof_) {
+        for (int i = 0; i + 1 < st.prof_ev_n; ++i) {
+            float ems = 0.0f;
+            if (cudaEventElapsedTime(&ems, st.prof_ev[i], st.prof_ev[i + 1]) == cudaSuccess) pf_ms_[st.prof_ev_bkt[i]] += (double) ems;
+        }
+        st.prof_ev_n = 0;
+        pf_tokens_ += st.prof_pf_tokens;
+        ++pf_calls_;
+    }
 #if defined(__HIP_PLATFORM_AMD__) || defined(FNX_HIP)
     if (peer_on_ && *st.h_ar_err != 0) {
         const uint32_t eb = *st.h_ar_err;
@@ -2334,7 +2710,8 @@ void NcEngine::run_forward_card(int c, const int32_t* tokens, int B, int pos0, b
 }
 
 void NcEngine::reset() {
-    if (verify_prof_) dump_and_reset_prof("reset");
+    wait_prefix_save();
+    if (verify_prof_ || prefill_prof_) dump_and_reset_prof("reset");
     {
         std::lock_guard<std::mutex> lk(worker_err_mu_);
         worker_err_ = nullptr;
@@ -2352,18 +2729,6 @@ void NcEngine::reset() {
     if (model_.has_mtp() && draft_vocab_base_ > 0) {
         set_mtp_draft_vocab(draft_vocab_base_);
     }
-}
-
-static std::array<size_t, 6> kv_layer_bytes(int n_tokens) {   // in the order of CardState::kv_elastic
-    const size_t n_t = (size_t) n_tokens;
-    return {
-        n_t * HD,
-        n_t * (HD / 32) * sizeof(uint16_t),
-        n_t * HD,
-        n_t * (HD / 32) * sizeof(uint16_t),
-        n_t * IDX_DIM,
-        n_t * (IDX_DIM / 32) * sizeof(uint16_t),
-    };
 }
 
 size_t NcEngine::kv_bytes_for(int n_tokens) const {
@@ -2445,10 +2810,11 @@ size_t NcEngine::kv_mapped_bytes() const {
     return total;
 }
 
-const float* NcEngine::forward_batch(const int* token_ids, int B, bool compute_logits_last, int ckpt_off) {
-    if (B <= 0 || B > PREFILL_MAX_B) {
-        throw std::runtime_error("nemochonk: invalid batch size " + std::to_string(B));
+const float* NcEngine::forward_batch(const int* token_ids, int B1, bool compute_logits_last, int ckpt_off, int B2) {
+    if (B1 <= 0 || B1 > PREFILL_MAX_B || B2 < 0 || B2 > PREFILL_MAX_B || (B2 > 0 && (!pair_prefill_ || B1 < 32 || B2 < 32))) {
+        throw std::runtime_error("nemochonk: invalid batch size " + std::to_string(B1) + "+" + std::to_string(B2));
     }
+    const int B = B1 + B2;
     if (pos_ + B > max_ctx_) {
         throw std::runtime_error("nemochonk: context length exceeded max_context=" + std::to_string(max_ctx_));
     }
@@ -2464,7 +2830,8 @@ const float* NcEngine::forward_batch(const int* token_ids, int B, bool compute_l
         worker_err_ = nullptr;
     }
     bar_.reset_abort();
-    cur_batch_       = B;
+    cur_batch_       = B1;
+    cur_batch2_      = B2;
     cur_pos_         = pos_;
     cur_need_logits_ = compute_logits_last;
     cur_ckpt_off_    = ckpt_off;
@@ -2476,6 +2843,7 @@ const float* NcEngine::forward_batch(const int* token_ids, int B, bool compute_l
         for (int c = 0; c < NCARD; ++c) cs_[c]->cpu_worker.set_active(true);
     }
     dispatch_cmd(Cmd::Forward);
+    cur_batch2_ = 0;
     if (cpu_experts_ && B == 1) {
         for (int c = 0; c < NCARD; ++c) cs_[c]->cpu_worker.set_active(false);
     }
@@ -2640,6 +3008,12 @@ int NcEngine::eval_prompt(const std::vector<int>& tokens,
         throw std::runtime_error("nemochonk: prompt length " + std::to_string(tokens.size()) +
                                  " exceeds max_context=" + std::to_string(max_ctx_));
     }
+    wait_prefix_save();
+    struct KeepKv {   // a reset for this prompt leaves the KV memory mapped that the prompt will need
+        int& t;
+        ~KeepKv() { t = 0; }
+    } keep_kv{reset_keep_tokens_};
+    reset_keep_tokens_ = (int) tokens.size();
     int reused = 0;
     if (!dirty_state_ && !history_.empty() && history_.size() < tokens.size()) {
         bool match = true;
@@ -2662,6 +3036,7 @@ int NcEngine::eval_prompt(const std::vector<int>& tokens,
         reset();
     }
 
+    constexpr int P = NcPrefixCache::PAGE_TOKS;
     const int total = (int) tokens.size();
     kv_plan_tokens_ = total;
     if (kv_lend_) ensure_kv_mapped(total);   // take the lent memory back once, not at every chunk
@@ -2683,19 +3058,40 @@ int NcEngine::eval_prompt(const std::vector<int>& tokens,
         if (cancel_flag.load(std::memory_order_acquire)) break;
         int B = std::min(prefill_chunk_, total - i);
         if (pos_ < IDX_TOP_K && pos_ + B > IDX_TOP_K) B = IDX_TOP_K - pos_;
-        // The checkpoint at align_stop is taken inside the pass. It needs the last 3 inputs before it from this pass.
-        int ckpt_off = (align_stop > pos_ && pos_ + B > align_stop) ? (align_stop - pos_) : 0;
+        // Two passes at once, when there are enough tokens for a second one. The state after a multiple of 8192 tokens is
+        // saved between forwards, so such a boundary stays at the end of one.
+        int B2 = 0;
+        if (pair_prefill_) {
+            const int rest = total - (i + B);
+            if (rest == 0 && B >= PAIR_SPLIT_MIN) {
+                B2 = B / 2;
+                B -= B2;
+            } else if (rest >= PAIR_SECOND_MIN && B >= PAIR_SECOND_MIN && (i + B) % 8192 != 0) {
+                B2 = std::min(prefill_chunk_, rest);
+                if (pos_ + B < IDX_TOP_K && pos_ + B + B2 > IDX_TOP_K) B2 = IDX_TOP_K - (pos_ + B);
+            }
+        }
+        // The checkpoint at align_stop is taken inside the last pass. It needs the last 3 inputs before it from this pass.
+        // align_stop is at most a page before the end, so it is never in the first pass of a pair.
+        int& B_last = (B2 > 0) ? B2 : B;
+        const int p_last = pos_ + (B2 > 0 ? B : 0);
+        int ckpt_off = (align_stop > p_last && p_last + B_last > align_stop) ? (align_stop - p_last) : 0;
         if (ckpt_off > 0 && ckpt_off < 3) {
-            B = ckpt_off;
+            B_last = ckpt_off;
             ckpt_off = 0;
         }
-        const bool last = (i + B == total);
-        forward_batch(tokens.data() + i, B, last, ckpt_off);
-        i += B;
+        const bool last = (i + B + B2 == total);
+        forward_batch(tokens.data() + i, B, last, ckpt_off, B2);
+        i += B + B2;
         done = i;
-        if (prefix_cache_ && !cancel_flag.load(std::memory_order_acquire) && done > reused &&
-            (ckpt_off > 0 || done == align_stop || (done % 8192 == 0))) {
-            save_prefix_pages_and_ckpt(tokens.data(), cached_up_to, (ckpt_off > 0) ? align_stop : done, false, true, ckpt_off > 0);
+        if (prefix_cache_ && !cancel_flag.load(std::memory_order_acquire) && done > reused) {
+            const bool ckpt_now = ckpt_off > 0 || done == align_stop || done % 8192 == 0;
+            // The MTP KV of the last row comes with the next forward, so a page is complete one token after its end.
+            const int pages_to = (align_stop > 0) ? std::max(cached_up_to, std::min(align_stop, (done - 1) / P * P)) : cached_up_to;
+            if (ckpt_now || pages_to > cached_up_to) {
+                start_prefix_save(tokens.data(), cached_up_to, pages_to, !ckpt_now ? 0 : (ckpt_off > 0) ? align_stop : done, ckpt_off > 0);
+            }
+            cached_up_to = pages_to;
         }
         if (on_progress) {
             on_progress(done, total);
@@ -2711,11 +3107,6 @@ int NcEngine::eval_prompt(const std::vector<int>& tokens,
             promoted_early = true;
             last_promote_done = done;
         }
-    }
-    if (prefix_cache_ && align_stop > 0 && done == total && align_stop > cached_up_to &&
-        !cancel_flag.load(std::memory_order_acquire)) {
-        // Save KV pages after suffix [align_stop..total) finishes so MTP KV slot (align_stop - 1) is populated.
-        save_prefix_pages_and_ckpt(tokens.data(), cached_up_to, align_stop, true, false);
     }
     if (!cancel_flag.load(std::memory_order_acquire) && (done - last_promote_done) >= 64 && model_.arch().n_moe_layers > 0) {
         bar_.reset_abort();
@@ -3169,8 +3560,7 @@ void NcEngine::run_mtp_kv_only_batch_body(int c) {
         desc.q[0] = mw.mqa_wk.q; desc.d[0] = mw.mqa_wk.d; desc.out[0] = st.mqa_k;     desc.out_stride[0] = HD;      desc.end[0] = HD;
         desc.q[1] = mw.mqa_wv.q; desc.d[1] = mw.mqa_wv.d; desc.out[1] = st.mqa_v;     desc.out_stride[1] = HD;      desc.end[1] = desc.end[0] + HD;
         desc.q[2] = mw.idx_wk.q; desc.d[2] = mw.idx_wk.d; desc.out[2] = st.idx_k_raw; desc.out_stride[2] = IDX_DIM; desc.end[2] = desc.end[1] + IDX_DIM;
-        constexpr int RW = (B_VAL <= 4) ? 2 : 1;
-        k_q8s_gemm_segs_small_b_sudot4<3, B_VAL><<<(desc.end[2] + 4 * RW - 1) / (4 * RW), 128, 0, s>>>(desc, st.act_xq, st.act_xd, N);
+        k_q8s_gemm_segs_small_b_sudot4<3, B_VAL><<<SMALL_B_GROUPS, 128, 0, s>>>(desc, st.act_xq, st.act_xd, N);
 
         k_mqa_ln_store_kv_q8_batch_dpos<false><<<B_VAL, 512, 0, s>>>(
             st.mqa_k, st.mqa_v, st.idx_k_raw, mw.idx_k_norm, mw.idx_k_norm_b,
@@ -3317,8 +3707,7 @@ void NcEngine::run_mtp_forward_batch_card(int c, const int32_t* d_toks, const fl
             st.mtp_k_q, st.mtp_k_d, st.mtp_v_q, st.mtp_v_d, st.mtp_k_idx_q, st.mtp_k_idx_d, mtp_p0);
 
         if (mtp_p0 + B <= IDX_TOP_K) {
-            k_mqa_attn_shared_q8<<<B, 256, 0, s>>>(
-                st.mqa_q, st.mtp_k_q, st.mtp_k_d, st.mtp_v_q, st.mtp_v_d, nullptr, mtp_p0, 0, st.mqa_out);
+            mqa_attn_batch(s, B, st.mqa_q, st.mtp_k_q, st.mtp_k_d, st.mtp_v_q, st.mtp_v_d, nullptr, mtp_p0, 0, st.mqa_out);
         } else {
             k_layernorm_affine_batch<<<B, 256, 0, s>>>(st.cur, mw.idx_q_norm, mw.idx_q_norm_b, N, arch.ln_eps, st.idx_q_in);
             gemm_q8s(st, mw.idx_wq_b, st.idx_q_in, st.idx_q, N, IDX_HEADS * IDX_DIM, B, IDX_HEADS * IDX_DIM, 0, 1.0f, false, false);
@@ -3348,8 +3737,7 @@ void NcEngine::run_mtp_forward_batch_card(int c, const int32_t* d_toks, const fl
                 k_indexer_topk_det_fast<<<sub, 256, 0, s>>>(
                     st.idx_scores, mtp_p0 + t0, max_nkv, st.idx_topk + (size_t) t0 * IDX_TOP_K);
             }
-            k_mqa_attn_shared_q8<<<B, 256, 0, s>>>(
-                st.mqa_q, st.mtp_k_q, st.mtp_k_d, st.mtp_v_q, st.mtp_v_d, st.idx_topk, mtp_p0, IDX_TOP_K, st.mqa_out);
+            mqa_attn_batch(s, B, st.mqa_q, st.mtp_k_q, st.mtp_k_d, st.mtp_v_q, st.mtp_v_d, st.idx_topk, mtp_p0, IDX_TOP_K, st.mqa_out);
         }
         gemm_q8s(st, mw.mqa_wo, st.mqa_out, st.upd, N_HEAD_CARD * HD, N, B, N, 0, 1.0f, false, false);
         allreduce_card(c, st.upd, B * N, ar_call);
@@ -3422,14 +3810,26 @@ void NcEngine::run_mtp_forward_batch_card(int c, const int32_t* d_toks, const fl
                     st.moe_n_act, st.moe_act_exp, st.moe_act_off, st.moe_act_cnt,
                     st.moe_grp_tk, st.moe_grp_w, nullptr,
                     st.moe_n_tiles, st.moe_tile_exp, st.moe_tile_off, st.moe_tile_cnt);
-                k_mxfp4_moe_up_wmma_f16_grouped<<<dim3((unsigned) (FF_EXP_CARD / 64), (unsigned) max_tiles), 256, 0, s>>>(
-                    mw.d_ep_up, st.moe_n_tiles, st.moe_tile_exp, st.moe_tile_off, st.moe_tile_cnt,
-                    st.moe_grp_tk, st.moe_lat_f16, st.moe_h_f16);
+                if (nc_fast_paths()) {
+                    k_mxfp4_moe_wmma_tile<true><<<dim3((unsigned) (FF_EXP_CARD / MOE_TILE_ROWS), (unsigned) max_tiles), 256, 0, s>>>(
+                        mw.d_ep_up, st.moe_n_tiles, st.moe_tile_exp, st.moe_tile_off, st.moe_tile_cnt,
+                        st.moe_grp_tk, nullptr, st.moe_lat_f16, st.moe_h_f16, nullptr, 0);
+                } else {
+                    k_mxfp4_moe_up_wmma_f16_grouped<<<dim3((unsigned) (FF_EXP_CARD / 64), (unsigned) max_tiles), 256, 0, s>>>(
+                        mw.d_ep_up, st.moe_n_tiles, st.moe_tile_exp, st.moe_tile_off, st.moe_tile_cnt,
+                        st.moe_grp_tk, st.moe_lat_f16, st.moe_h_f16);
+                }
                 k_zero_moe_upd<<<dim3((unsigned) ((MOE_LATENT + 255) / 256), (unsigned) B), 256, 0, s>>>(
                     st.upd, MOE_UPD_STRIDE);
-                k_mxfp4_moe_down_wmma_f16_grouped<<<dim3((unsigned) (MOE_LATENT / 64), (unsigned) max_tiles), 256, 0, s>>>(
-                    mw.d_ep_dn, st.moe_n_tiles, st.moe_tile_exp, st.moe_tile_off, st.moe_tile_cnt,
-                    st.moe_grp_tk, st.moe_grp_w, st.moe_h_f16, st.upd, MOE_UPD_STRIDE);
+                if (nc_fast_paths()) {
+                    k_mxfp4_moe_wmma_tile<false><<<dim3((unsigned) (MOE_LATENT / MOE_TILE_ROWS), (unsigned) max_tiles), 256, 0, s>>>(
+                        mw.d_ep_dn, st.moe_n_tiles, st.moe_tile_exp, st.moe_tile_off, st.moe_tile_cnt,
+                        st.moe_grp_tk, st.moe_grp_w, st.moe_h_f16, nullptr, st.upd, MOE_UPD_STRIDE);
+                } else {
+                    k_mxfp4_moe_down_wmma_f16_grouped<<<dim3((unsigned) (MOE_LATENT / 64), (unsigned) max_tiles), 256, 0, s>>>(
+                        mw.d_ep_dn, st.moe_n_tiles, st.moe_tile_exp, st.moe_tile_off, st.moe_tile_cnt,
+                        st.moe_grp_tk, st.moe_grp_w, st.moe_h_f16, st.upd, MOE_UPD_STRIDE);
+                }
                 ran_wmma_moe = true;
             }
 #endif
@@ -3845,33 +4245,50 @@ void NcEngine::dump_and_reset_prof(const char* tag) {
         }
         std::fprintf(stderr, " SUM=%.3f ms/call\n", sum);
     }
+    if (pf_calls_ > 0) {
+        static const char* kPNames[PF_BUCKETS] = {
+            "norm", "attn_proj", "indexer", "mqa", "wo", "ar_attn", "gdp_proj", "gdp_conv", "gdp_scan", "dense",
+            "router", "shexp", "moe_group", "moe_up", "moe_down", "ar_moe", "latent_up", "head_mtp"
+        };
+        double sum = 0.0;
+        std::fprintf(stderr, "[prefill-prof %s] calls=%d tokens=%d", tag, pf_calls_, pf_tokens_);
+        for (int b = 0; b < PF_BUCKETS; ++b) {
+            const double v = pf_ms_[b] * 1000.0 / (double) pf_tokens_;
+            sum += v;
+            std::fprintf(stderr, " %s=%.1f", kPNames[b], v);
+            pf_ms_[b] = 0.0;
+        }
+        std::fprintf(stderr, " SUM=%.1f us/token\n", sum);
+        pf_calls_ = pf_tokens_ = 0;
+    }
     for (int b = 0; b < PROF_BUCKETS; ++b) prof_ms_[b] = 0.0;
     prof_verify_calls_ = 0;
     prof_mtp_calls_ = 0;
 }
 
 void NcEngine::clear_prefix_cache() {
+    wait_prefix_save();
     if (prefix_cache_) prefix_cache_->clear();
 }
 
 void NcEngine::save_decode_checkpoint() {
     if (!prefix_cache_ || dirty_state_ || pos_ <= NcPrefixCache::PAGE_TOKS) return;
     if ((pos_ % NcPrefixCache::PAGE_TOKS) != 0 || history_.size() != (size_t) pos_) return;
+    wait_prefix_save();
     const int page_end = pos_ - NcPrefixCache::PAGE_TOKS;
     const int p_start = (page_end > 0)
         ? prefix_cache_->first_missing_page_tokens(history_.data(), page_end)
         : 0;
-    if (page_end > p_start) {
-        save_prefix_pages_and_ckpt(history_.data(), p_start, page_end, true, false);
-    }
-    save_prefix_pages_and_ckpt(history_.data(), pos_, pos_, false, true);
+    start_prefix_save(history_.data(), p_start, page_end, pos_, false);
 }
 
 size_t NcEngine::prefix_cache_used_bytes() const {
+    wait_prefix_save();
     return prefix_cache_ ? prefix_cache_->used_bytes() : 0;
 }
 
 size_t NcEngine::prefix_cache_pages() const {
+    wait_prefix_save();
     return prefix_cache_ ? prefix_cache_->num_pages() : 0;
 }
 
@@ -3886,157 +4303,142 @@ struct NcEngine::StreamsIdleGuard {
     }
 };
 
+void NcEngine::wait_prefix_save() const {
+    if (prefix_save_.valid()) prefix_save_.get();
+}
+
+// Saves the KV pages of [p_start_tok, p_end_tok) and, with ckpt_tok > 0, the recurrent state after ckpt_tok tokens. The state is
+// copied before this returns. The pages follow on another thread and stream, next to the forwards that come after: KV rows do not
+// change once written, and everything that unmaps them or uses the cache waits for this first.
 // The cache only saves later work, so a failed save (host memory, usually) must not fail the request that ran it.
-void NcEngine::save_prefix_pages_and_ckpt(const int* tokens, int p_start_tok, int p_end_tok, bool save_pages, bool save_ckpt, bool from_pass) {
+void NcEngine::start_prefix_save(const int* tokens, int p_start_tok, int p_end_tok, int ckpt_tok, bool from_pass) {
+    wait_prefix_save();
+    if (!prefix_cache_) return;
     try {
 #ifdef FNX_NC_FAULT_INJECT
         if (g_fault_prefix_save.exchange(false)) throw std::bad_alloc();
 #endif
-        save_prefix_pages_and_ckpt_impl(tokens, p_start_tok, p_end_tok, save_pages, save_ckpt, from_pass);
+        std::vector<int> toks(tokens, tokens + std::max(p_end_tok, ckpt_tok));
+        const bool ckpt = ckpt_tok > 0 && stage_checkpoint(from_pass);
+        prefix_save_ = std::async(std::launch::async, [this, toks = std::move(toks), p_start_tok, p_end_tok, ckpt_tok, ckpt]() {
+            try {
+                if (ckpt) insert_checkpoint(toks.data(), ckpt_tok);
+                if (p_end_tok > p_start_tok) save_kv_pages(toks.data(), p_start_tok, p_end_tok);
+            } catch (const std::exception& e) {
+                std::fprintf(stderr, "nemochonk: prefix cache save at %d tokens skipped: %s\n", p_end_tok, e.what());
+            }
+        });
     } catch (const std::exception& e) {
-        std::fprintf(stderr, "nemochonk: prefix cache save at %d tokens skipped: %s\n", p_end_tok, e.what());
+        std::fprintf(stderr, "nemochonk: prefix cache save at %d tokens skipped: %s\n", std::max(p_end_tok, ckpt_tok), e.what());
     }
 }
 
-void NcEngine::save_prefix_pages_and_ckpt_impl(const int* tokens, int p_start_tok, int p_end_tok, bool save_pages, bool save_ckpt, bool from_pass) {
-    if (!prefix_cache_ || p_end_tok <= 0) return;
+std::vector<NcEngine::KvSeg> NcEngine::kv_page_segments(int c) const {
+    constexpr size_t P = NcPrefixCache::PAGE_TOKS;
+    const CardState& st = *cs_[c];
+    std::vector<KvSeg> segs;
+    auto add = [&](const auto* p, size_t per_tok) { segs.push_back({reinterpret_cast<const uint8_t*>(p), P * per_tok * sizeof(*p)}); };
+    for (size_t a = 0; a < (size_t) model_.arch().n_attn_layers; ++a) {
+        add(st.k_cache_q[a], HD);
+        add(st.k_cache_d[a], HD / 32);
+        add(st.v_cache_q[a], HD);
+        add(st.v_cache_d[a], HD / 32);
+        add(st.k_idx_cache_q[a], IDX_DIM);
+        add(st.k_idx_cache_d[a], IDX_DIM / 32);
+        if (two_stage_idx_) {   // one row per page
+            segs.push_back({reinterpret_cast<const uint8_t*>(st.idx_env_min[a]), IDX_DIM * sizeof(uint16_t)});
+            segs.push_back({reinterpret_cast<const uint8_t*>(st.idx_env_max[a]), IDX_DIM * sizeof(uint16_t)});
+        }
+    }
+    if (model_.has_mtp()) {
+        add(st.mtp_k_q, HD);
+        add(st.mtp_k_d, HD / 32);
+        add(st.mtp_v_q, HD);
+        add(st.mtp_v_d, HD / 32);
+        add(st.mtp_k_idx_q, IDX_DIM);
+        add(st.mtp_k_idx_d, IDX_DIM / 32);
+    }
+    return segs;
+}
+
+void NcEngine::save_kv_pages(const int* tokens, int p_start_tok, int p_end_tok) {
     constexpr int P = NcPrefixCache::PAGE_TOKS;
-    const int n_pages_total = p_end_tok / P;
-    if (n_pages_total <= 0) return;
     const auto hashes = NcPrefixCache::compute_page_hashes(tokens, p_end_tok);
-    const NcArch& arch = model_.arch();
-    const bool has_mtp = model_.has_mtp();
-    const int p0 = std::max(0, p_start_tok / P);
-
-    // Ensure GPU streams are idle before D2H snapshots
+    std::array<std::vector<KvSeg>, NCARD> segs;
+    size_t page_b = 0;
     for (int c = 0; c < NCARD; ++c) {
-        ck(cudaSetDevice(cs_[c]->dev), "prefix save setDevice");
-        ck(cudaStreamSynchronize(cs_[c]->stream), "prefix save sync");
+        segs[(size_t) c] = kv_page_segments(c);
+        for (const KvSeg& g : segs[(size_t) c]) page_b += g.page_bytes;
     }
-
-    if (save_pages) {
-        const size_t kq_b   = (size_t) P * HD;
-        const size_t kd_b   = (size_t) P * (HD / 32) * sizeof(uint16_t);
-        const size_t kiq_b  = (size_t) P * IDX_DIM;
-        const size_t kid_b  = (size_t) P * (IDX_DIM / 32) * sizeof(uint16_t);
-        const size_t env_b  = two_stage_idx_ ? ((size_t) IDX_DIM * sizeof(uint16_t)) : 0;
-        const size_t layer_b = 2 * (kq_b + kd_b) + kiq_b + kid_b + 2 * env_b;
-        const size_t mtp_b   = has_mtp ? (2 * (kq_b + kd_b) + kiq_b + kid_b) : 0;
-        const size_t page_b  = (size_t) NCARD * ((size_t) arch.n_attn_layers * layer_b + mtp_b);
-
-        const int n_save = n_pages_total - p0;
-        if (n_save > 0) {
-            const size_t off0_t = (size_t) p0 * P;
-            const size_t ns = (size_t) n_save;
-            struct CardDump {
-                std::vector<uint8_t> kq, kd, vq, vd, kiq, kid, emin, emax;
-                std::vector<uint8_t> mkq, mkd, mvq, mvd, mkiq, mkid;
-            };
-            std::vector<CardDump> dumps((size_t) NCARD);
-            StreamsIdleGuard idle{*this};
-            const size_t n_a = (size_t) arch.n_attn_layers;
-            for (int c = 0; c < NCARD; ++c) {
-                CardState& st = *cs_[c];
-                CardDump& d = dumps[(size_t) c];
-                ck(cudaSetDevice(st.dev), "prefix bulk setDevice");
-                d.kq.resize(n_a * ns * kq_b);   d.kd.resize(n_a * ns * kd_b);
-                d.vq.resize(n_a * ns * kq_b);   d.vd.resize(n_a * ns * kd_b);
-                d.kiq.resize(n_a * ns * kiq_b); d.kid.resize(n_a * ns * kid_b);
-                if (two_stage_idx_) { d.emin.resize(n_a * ns * env_b); d.emax.resize(n_a * ns * env_b); }
-                for (size_t a = 0; a < n_a; ++a) {
-                    ck(cudaMemcpyAsync(d.kq.data()  + a * ns * kq_b,  st.k_cache_q[a]     + off0_t * HD,       ns * kq_b,  cudaMemcpyDeviceToHost, st.stream), "pc b_kq");
-                    ck(cudaMemcpyAsync(d.kd.data()  + a * ns * kd_b,  st.k_cache_d[a]     + off0_t * (HD / 32), ns * kd_b, cudaMemcpyDeviceToHost, st.stream), "pc b_kd");
-                    ck(cudaMemcpyAsync(d.vq.data()  + a * ns * kq_b,  st.v_cache_q[a]     + off0_t * HD,       ns * kq_b,  cudaMemcpyDeviceToHost, st.stream), "pc b_vq");
-                    ck(cudaMemcpyAsync(d.vd.data()  + a * ns * kd_b,  st.v_cache_d[a]     + off0_t * (HD / 32), ns * kd_b, cudaMemcpyDeviceToHost, st.stream), "pc b_vd");
-                    ck(cudaMemcpyAsync(d.kiq.data() + a * ns * kiq_b, st.k_idx_cache_q[a] + off0_t * IDX_DIM,  ns * kiq_b, cudaMemcpyDeviceToHost, st.stream), "pc b_kiq");
-                    ck(cudaMemcpyAsync(d.kid.data() + a * ns * kid_b, st.k_idx_cache_d[a] + off0_t * (IDX_DIM / 32), ns * kid_b, cudaMemcpyDeviceToHost, st.stream), "pc b_kid");
-                    if (two_stage_idx_) {
-                        ck(cudaMemcpyAsync(d.emin.data() + a * ns * env_b, st.idx_env_min[a] + (size_t) p0 * IDX_DIM, ns * env_b, cudaMemcpyDeviceToHost, st.stream), "pc b_emin");
-                        ck(cudaMemcpyAsync(d.emax.data() + a * ns * env_b, st.idx_env_max[a] + (size_t) p0 * IDX_DIM, ns * env_b, cudaMemcpyDeviceToHost, st.stream), "pc b_emax");
-                    }
-                }
-                if (has_mtp) {
-                    d.mkq.resize(ns * kq_b); d.mkd.resize(ns * kd_b);
-                    d.mvq.resize(ns * kq_b); d.mvd.resize(ns * kd_b);
-                    d.mkiq.resize(ns * kiq_b); d.mkid.resize(ns * kid_b);
-                    ck(cudaMemcpyAsync(d.mkq.data(),  st.mtp_k_q     + off0_t * HD,       ns * kq_b,  cudaMemcpyDeviceToHost, st.stream), "pc b_mkq");
-                    ck(cudaMemcpyAsync(d.mkd.data(),  st.mtp_k_d     + off0_t * (HD / 32), ns * kd_b, cudaMemcpyDeviceToHost, st.stream), "pc b_mkd");
-                    ck(cudaMemcpyAsync(d.mvq.data(),  st.mtp_v_q     + off0_t * HD,       ns * kq_b,  cudaMemcpyDeviceToHost, st.stream), "pc b_mvq");
-                    ck(cudaMemcpyAsync(d.mvd.data(),  st.mtp_v_d     + off0_t * (HD / 32), ns * kd_b, cudaMemcpyDeviceToHost, st.stream), "pc b_mvd");
-                    ck(cudaMemcpyAsync(d.mkiq.data(), st.mtp_k_idx_q + off0_t * IDX_DIM,  ns * kiq_b, cudaMemcpyDeviceToHost, st.stream), "pc b_mkiq");
-                    ck(cudaMemcpyAsync(d.mkid.data(), st.mtp_k_idx_d + off0_t * (IDX_DIM / 32), ns * kid_b, cudaMemcpyDeviceToHost, st.stream), "pc b_mkid");
-                }
-            }
-            for (int c = 0; c < NCARD; ++c) {
-                ck(cudaSetDevice(cs_[c]->dev), "prefix bulk sync dev");
-                ck(cudaStreamSynchronize(cs_[c]->stream), "prefix bulk sync");
-            }
-            // Insert leaf-to-root and refresh earlier prefix pages so Page 0 always stays newest.
-            for (int p = n_pages_total - 1; p >= p0; --p) {
-                const uint64_t h = hashes[(size_t) p];
-                if (prefix_cache_->has_page(h)) continue;
-                const size_t rel = (size_t) (p - p0);
-                std::vector<uint8_t> buf(page_b);
-                uint8_t* dst = buf.data();
-                for (int c = 0; c < NCARD; ++c) {
-                    const CardDump& d = dumps[(size_t) c];
-                    for (size_t a = 0; a < n_a; ++a) {
-                        std::memcpy(dst, d.kq.data()  + (a * ns + rel) * kq_b,  kq_b);  dst += kq_b;
-                        std::memcpy(dst, d.kd.data()  + (a * ns + rel) * kd_b,  kd_b);  dst += kd_b;
-                        std::memcpy(dst, d.vq.data()  + (a * ns + rel) * kq_b,  kq_b);  dst += kq_b;
-                        std::memcpy(dst, d.vd.data()  + (a * ns + rel) * kd_b,  kd_b);  dst += kd_b;
-                        std::memcpy(dst, d.kiq.data() + (a * ns + rel) * kiq_b, kiq_b); dst += kiq_b;
-                        std::memcpy(dst, d.kid.data() + (a * ns + rel) * kid_b, kid_b); dst += kid_b;
-                        if (two_stage_idx_) {
-                            std::memcpy(dst, d.emin.data() + (a * ns + rel) * env_b, env_b); dst += env_b;
-                            std::memcpy(dst, d.emax.data() + (a * ns + rel) * env_b, env_b); dst += env_b;
-                        }
-                    }
-                    if (has_mtp) {
-                        std::memcpy(dst, d.mkq.data()  + rel * kq_b,  kq_b);  dst += kq_b;
-                        std::memcpy(dst, d.mkd.data()  + rel * kd_b,  kd_b);  dst += kd_b;
-                        std::memcpy(dst, d.mvq.data()  + rel * kq_b,  kq_b);  dst += kq_b;
-                        std::memcpy(dst, d.mvd.data()  + rel * kd_b,  kd_b);  dst += kd_b;
-                        std::memcpy(dst, d.mkiq.data() + rel * kiq_b, kiq_b); dst += kiq_b;
-                        std::memcpy(dst, d.mkid.data() + rel * kid_b, kid_b); dst += kid_b;
-                    }
-                }
-                prefix_cache_->put_page(h, std::move(buf));
-            }
-            if (p0 > 0) {
-                prefix_cache_->touch_prefix(tokens, p0 * P);
+    // Slices from the root on, each inserted leaf to root, then the pages before it are refreshed: page 0 stays the newest.
+    for (int p0 = p_start_tok / P; p0 < (int) hashes.size(); p0 += SAVE_PAGES) {
+        const size_t ns = std::min((size_t) SAVE_PAGES, hashes.size() - (size_t) p0);
+        for (int c = 0; c < NCARD; ++c) {
+            CardState& st = *cs_[c];
+            ck(cudaSetDevice(st.dev), "prefix pages dev");
+            uint8_t* dst = st.h_save_pages;
+            for (const KvSeg& g : segs[(size_t) c]) {
+                ck(cudaMemcpyAsync(dst, g.base + (size_t) p0 * g.page_bytes, ns * g.page_bytes, cudaMemcpyDeviceToHost, st.save_stream), "prefix pages copy");
+                dst += ns * g.page_bytes;
             }
         }
-    }
-
-    if (save_ckpt && n_pages_total > 0) {
-        const uint64_t ch = hashes[(size_t) (n_pages_total - 1)];
-        if (!prefix_cache_->has_checkpoint(ch)) {
-            const size_t conv_cnt  = (size_t) arch.n_gdp_layers * 3 * GDP_C_CARD;
-            const size_t state_cnt = (size_t) arch.n_gdp_layers * GDP_H_CARD * GDP_D * GDP_V;
-            const size_t mtp_h_b   = has_mtp ? ((size_t) N * sizeof(float)) : 0;
-            const size_t card_b    = (conv_cnt + state_cnt) * sizeof(float) + mtp_h_b;
-            std::vector<uint8_t> sbuf((size_t) NCARD * card_b);
-            uint8_t* dst = sbuf.data();
+        for (int c = 0; c < NCARD; ++c) {
+            ck(cudaSetDevice(cs_[c]->dev), "prefix pages dev");
+            ck(cudaStreamSynchronize(cs_[c]->save_stream), "prefix pages sync");
+        }
+        for (size_t rel = ns; rel-- > 0; ) {
+            const uint64_t h = hashes[(size_t) p0 + rel];
+            if (prefix_cache_->has_page(h)) continue;
+            std::vector<uint8_t> buf;
+            buf.reserve(page_b);
             for (int c = 0; c < NCARD; ++c) {
-                CardState& st = *cs_[c];
-                ck(cudaSetDevice(st.dev), "prefix ckpt setDevice");
-                if (conv_cnt > 0) {
-                    ck(cudaMemcpy(dst, from_pass ? st.gdp_conv_bak : st.gdp_conv_state_buf, conv_cnt * sizeof(float), cudaMemcpyDeviceToHost), "pc conv");
-                    dst += conv_cnt * sizeof(float);
-                }
-                if (state_cnt > 0) {
-                    ck(cudaMemcpy(dst, from_pass ? st.gdp_state_bak : st.gdp_state_buf, state_cnt * sizeof(float), cudaMemcpyDeviceToHost), "pc state");
-                    dst += state_cnt * sizeof(float);
-                }
-                if (has_mtp) {
-                    ck(cudaMemcpy(dst, from_pass ? st.mtp_h_save + N : st.mtp_h_cur, mtp_h_b, cudaMemcpyDeviceToHost), "pc mtp_h");
-                    dst += mtp_h_b;
+                const uint8_t* src = cs_[c]->h_save_pages;
+                for (const KvSeg& g : segs[(size_t) c]) {
+                    buf.insert(buf.end(), src + rel * g.page_bytes, src + (rel + 1) * g.page_bytes);
+                    src += ns * g.page_bytes;
                 }
             }
-            prefix_cache_->put_checkpoint(ch, n_pages_total * P, std::move(sbuf));
+            prefix_cache_->put_page(h, std::move(buf));
+        }
+        if (p0 > 0) prefix_cache_->touch_prefix(tokens, p0 * P);
+    }
+}
+
+size_t NcEngine::ckpt_card_bytes() const {
+    return (size_t) model_.arch().n_gdp_layers * (3 * GDP_C_CARD + GDP_H_CARD * GDP_D * GDP_V) * sizeof(float) +
+           (model_.has_mtp() ? (size_t) N * sizeof(float) : 0);
+}
+
+bool NcEngine::stage_checkpoint(bool from_pass) {
+    const size_t conv_b  = (size_t) model_.arch().n_gdp_layers * 3 * GDP_C_CARD * sizeof(float);
+    const size_t state_b = (size_t) model_.arch().n_gdp_layers * GDP_H_CARD * GDP_D * GDP_V * sizeof(float);
+    for (int c = 0; c < NCARD; ++c) {
+        CardState& st = *cs_[c];
+        uint8_t* dst = st.h_save_ckpt;
+        ck(cudaSetDevice(st.dev), "prefix ckpt dev");
+        if (conv_b > 0) {
+            ck(cudaMemcpyAsync(dst, from_pass ? st.gdp_conv_bak : st.gdp_conv_state_buf, conv_b, cudaMemcpyDeviceToHost, st.stream), "pc conv");
+            ck(cudaMemcpyAsync(dst + conv_b, from_pass ? st.gdp_state_bak : st.gdp_state_buf, state_b, cudaMemcpyDeviceToHost, st.stream), "pc state");
+        }
+        if (model_.has_mtp()) {
+            ck(cudaMemcpyAsync(dst + conv_b + state_b, from_pass ? st.mtp_h_save + N : st.mtp_h_cur, (size_t) N * sizeof(float),
+                               cudaMemcpyDeviceToHost, st.stream), "pc mtp_h");
         }
     }
+    for (int c = 0; c < NCARD; ++c) {
+        ck(cudaSetDevice(cs_[c]->dev), "prefix ckpt dev");
+        ck(cudaStreamSynchronize(cs_[c]->stream), "prefix ckpt sync");
+    }
+    return true;
+}
+
+void NcEngine::insert_checkpoint(const int* tokens, int n_tokens) {
+    const auto hashes = NcPrefixCache::compute_page_hashes(tokens, n_tokens);
+    if (hashes.empty() || prefix_cache_->has_checkpoint(hashes.back())) return;
+    std::vector<uint8_t> state;
+    state.reserve((size_t) NCARD * ckpt_card_bytes());
+    for (int c = 0; c < NCARD; ++c) state.insert(state.end(), cs_[c]->h_save_ckpt, cs_[c]->h_save_ckpt + ckpt_card_bytes());
+    prefix_cache_->put_checkpoint(hashes.back(), (int) hashes.size() * NcPrefixCache::PAGE_TOKS, std::move(state));
 }
 
 void NcEngine::upload_prefix_pages(const std::vector<const void*>& pages) {
