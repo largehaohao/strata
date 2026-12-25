@@ -5237,7 +5237,7 @@ class Service:
 
     def set_shared(self, defaults) -> dict:
         """The Chat settings every client gets for what it leaves out; {} / None = clients use their own again."""
-        self.shared = clean_shared_defaults(defaults, hy4=self.hy4, qwen4=(self.family == "qwen4"))
+        self.shared = clean_shared_defaults(defaults, hy4=self.hy4, qwen4=(self.family == "qwen4"), nemochonk=(self.family == "nemochonk"))
         if self.shared_path:
             try:
                 if self.shared:
@@ -6332,7 +6332,8 @@ class Service:
                                 if force:
                                     if any(ev.kind in ("tool_start", "tool_call") for ev in evs):
                                         force = None    # the model is writing a call of its own
-                                    elif parser.state == "content" and parser.clean and not detok.pending():
+                                    elif (parser.state == "content" and parser.clean and not detok.pending()
+                                          and not (self.family == "nemochonk" and parser.reasoning_now)):
                                         opens = True
                                         break
                         except EngineNonFinite:
@@ -9731,7 +9732,8 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
             cfg["reasoning_effort"] = q4_default
     if cfg.get("reasoning_effort") is not None:         # #1641: the thinking level of requests that name none
         try:
-            svc.config_effort = clean_shared_defaults({"reasoning_effort": cfg["reasoning_effort"]}, hy4=hy4_kind.is_hy4(cfg), qwen4=(svc.family == "qwen4")).get("reasoning_effort")
+            svc.config_effort = clean_shared_defaults({"reasoning_effort": cfg["reasoning_effort"]}, hy4=hy4_kind.is_hy4(cfg), qwen4=(svc.family == "qwen4"),
+                                                      nemochonk=(svc.family == "nemochonk")).get("reasoning_effort")
         except ValueError as e:
             raise SystemExit(f"[strata] config {e}")
         if svc.config_effort:
@@ -9885,7 +9887,7 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
         svc.config_path = a.config                      # #564: the web page's Settings view
     if a.config:                                        # the Chat settings shared with other apps, from last time
         svc.shared_path = str(Path(a.config).with_suffix("")) + ".shared-settings.json"
-        svc.shared = load_shared_settings(svc.shared_path, hy4=svc.hy4, qwen4=(svc.family == "qwen4"))   # #4933: one unknown key no longer clears the rest
+        svc.shared = load_shared_settings(svc.shared_path, hy4=svc.hy4, qwen4=(svc.family == "qwen4"), nemochonk=(svc.family == "nemochonk"))   # #4933: one unknown key no longer clears the rest
         if svc.shared:
             print("[strata] other apps use the Chat settings: " +
                   ", ".join(f"{k}={v}" for k, v in svc.shared.items()), flush=True)

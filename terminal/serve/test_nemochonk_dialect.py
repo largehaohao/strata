@@ -176,6 +176,34 @@ class NemoChonkDialectTests(unittest.TestCase):
         self.assertTrue(any(e.kind == "tool_start" for e in evs2))
         self.assertFalse(any(e.kind == "tool_call" for e in evs2))
 
+    def test_the_off_words_turn_thinking_off_and_the_rest_name_a_level(self):
+        for word in ("none", "off", "false", "0", "no", "no_think", "disabled", "Disabled "):
+            self.assertEqual(nemochonk_dialect.effort_kwargs(word), {"enable_thinking": False}, word)
+        for word, level in (("minimal", "low"), ("low", "low"), ("high", "high"), ("max", "max"), ("maximum", "max")):
+            self.assertEqual(nemochonk_dialect.effort_kwargs(word), {"reasoning_effort": level}, word)
+
+    def test_a_shared_effort_takes_this_familys_levels(self):
+        for word, want in (("max", "max"), ("xhigh", "max"), ("high", "high"), ("disabled", "none")):
+            self.assertEqual(http_api.clean_shared_defaults({"reasoning_effort": word}, nemochonk=True), {"reasoning_effort": want})
+        with self.assertRaises(ValueError):
+            http_api.clean_shared_defaults({"reasoning_effort": "max"})                 # the Qwen form has no max
+
+    def test_thinking_is_a_clean_point_and_a_held_tag_is_not(self):
+        p = frontend.NemoChonkOutputParser(stream_tools=True)
+        p.feed("[THINK]some thought")
+        self.assertTrue(p.reasoning_now and p.clean)
+        p.feed("[/TH")
+        self.assertFalse(p.clean)
+        p.feed("INK][TOOL_CALLS]todo[ARGS]")
+        self.assertFalse(p.reasoning_now or p.clean)
+
+    def test_a_broken_streamed_call_of_an_undeclared_tool_stays_text(self):
+        reply = '[TOOL_CALLS]nope[ARGS]{"list": ["a", "b"}, "op": 1}'
+        p = frontend.NemoChonkOutputParser(tools=[{"name": "todo", "parameters": {"type": "object"}}], stream_tools=True, declared_only=True)
+        events = [e for ch in reply for e in p.feed(ch)] + p.finish("stop")
+        self.assertEqual("".join(e.text or "" for e in events if e.kind == "content"), reply)
+        self.assertFalse([e for e in events if e.kind.startswith("tool")])
+
     def each_way(self, reply, reason="stop"):
         """The calls that run and the text of `reply`, read whole and streamed, in pieces of several sizes.  The streamed pieces of a call must add up to its arguments."""
         whole = nemochonk_dialect.call_text

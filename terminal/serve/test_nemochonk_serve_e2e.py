@@ -203,6 +203,29 @@ class NemochonkServeE2E(unittest.TestCase):
             kinds = ["r" if d.get("reasoning_content") else "c" for d in deltas if d.get("reasoning_content") or d.get("content")]
             self.assertEqual(kinds, sorted(kinds, key=lambda k: k == "c"))
 
+    def test_a_spent_thinking_budget_closes_the_thinking_and_gets_an_answer(self):
+        scripts = ["[THINK]" + "round and round " * 40, "The answer is 4." + EOS]
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as td, Harness(Path(td), scripts) as h:
+            r = post_json(f"{h.base}/v1/chat/completions", {"messages": [{"role": "user", "content": "2+2?"}], "reasoning_budget_tokens": 50})
+            self.assertEqual(r["choices"][0]["message"]["content"].strip(), "The answer is 4.")
+            gens = h.gens()
+            self.assertEqual(len(gens), 2)
+            self.assertTrue(gens[1][1].endswith("time to give my answer.[/THINK]"), gens[1][1][-80:])
+
+    def test_a_forced_call_waits_for_the_end_of_the_thinking(self):
+        scripts = ["[THINK]Look it up.[/THINK]Sure", '{"city": "Paris"}' + EOS]
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as td, Harness(Path(td), scripts) as h:
+            r = post_json(f"{h.base}/v1/chat/completions", {"messages": [{"role": "user", "content": "Weather?"}], "tools": TOOLS, "tool_choice": "required"})
+            msg = r["choices"][0]["message"]
+            self.assertIn("Look it up.[/THINK]", h.gens()[1][1])
+            self.assertTrue(h.gens()[1][1].endswith("[TOOL_CALLS]get_weather[ARGS]"), h.gens()[1][1][-80:])
+            self.assertEqual(json.loads(msg["tool_calls"][0]["function"]["arguments"]), {"city": "Paris"})
+
+    def test_a_config_may_ask_for_the_highest_effort(self):
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as td, Harness(Path(td), ["ok" + EOS], cfg_extra={"reasoning_effort": "max"}) as h:
+            post_json(f"{h.base}/v1/chat/completions", {"messages": [{"role": "user", "content": "a"}]})
+            self.assertIn('"reasoning_effort": "max"', h.gens()[0][1])
+
     def test_the_run_configs_effort_is_the_default_and_a_request_wins(self):
         scripts = ["[THINK]A[/THINK]Answer A." + EOS, "Answer B." + EOS]
         with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as td, Harness(Path(td), scripts, cfg_extra={"reasoning_effort": "low"}) as h:

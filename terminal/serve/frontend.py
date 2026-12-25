@@ -3195,6 +3195,8 @@ class NemoChonkOutputParser(JsonOutputParser):
                          declared_only=declared_only, deferred=deferred)
         from serve import nemochonk_dialect
         self._dialect = nemochonk_dialect.NemoChonkDialect(stream_tools=stream_tools)
+        self.wrap_up = nemochonk_dialect.WRAP_UP               # what closes the thinking when its budget is spent
+        self.wrap_up_short = nemochonk_dialect.WRAP_UP_SHORT   # ... and when the room left to answer is short
         self._nc_scall: ToolCall | None = None
 
     @property
@@ -3203,7 +3205,8 @@ class NemoChonkOutputParser(JsonOutputParser):
 
     @property
     def clean(self) -> bool:
-        return super().clean and not self._dialect.buf and self._dialect.state == "text"
+        """Nothing is held back and no call is open: a clean point to close the thinking at, or to open a forced call."""
+        return super().clean and not self._dialect.buf and self._dialect.state in ("text", "think")
 
     def _dispatch(self, chunks: list[tuple[str, str]]) -> list[Event]:
         out: list[Event] = []
@@ -3221,6 +3224,8 @@ class NemoChonkOutputParser(JsonOutputParser):
                 if self._nc_scall is not None and chunk:
                     out.append(Event("tool_args", chunk, call=self._nc_scall))
             elif kind == "tool_abort":
+                if self._nc_scall is None:                     # the client was not told of this call: its text goes out as written
+                    out.extend(super().feed(chunk))
                 self._nc_scall = None
             elif kind == "tool_end":
                 scall, self._nc_scall = self._nc_scall, None

@@ -332,7 +332,7 @@ SHARED_KEYS = ("reasoning_effort", "reasoning_budget_tokens", "temperature", "to
                "experimental_speed_projection")
 
 
-def load_shared_settings(path, warn=print, *, hy4: bool = False, qwen4: bool = False) -> dict:
+def load_shared_settings(path, warn=print, *, hy4: bool = False, qwen4: bool = False, nemochonk: bool = False) -> dict:
     """The Chat settings kept next to a config between starts, read so that one bad key cannot erase the others.
 
     The strict reader below belongs to POST /settings, where a client is there to be told which key is wrong and can
@@ -357,13 +357,13 @@ def load_shared_settings(path, warn=print, *, hy4: bool = False, qwen4: bool = F
     out = {}
     for key, value in doc.items():
         try:
-            out.update(clean_shared_defaults({key: value}, hy4=hy4, qwen4=qwen4))
+            out.update(clean_shared_defaults({key: value}, hy4=hy4, qwen4=qwen4, nemochonk=nemochonk))
         except ValueError as e:
             warn(f"[strata] one Chat setting in {path} is skipped ({e}); the others still apply")
     return out
 
 
-def clean_shared_defaults(d, hy4: bool = False, qwen4: bool = False) -> dict:
+def clean_shared_defaults(d, hy4: bool = False, qwen4: bool = False, nemochonk: bool = False) -> dict:
     """The Chat settings other apps get (POST /settings): only known keys, each checked; ValueError names a bad one."""
     if d is None:
         return {}
@@ -379,12 +379,14 @@ def clean_shared_defaults(d, hy4: bool = False, qwen4: bool = False) -> dict:
                 value = "none"                                  # Off in the words a config or a client writes: the one word the server keeps is none
             elif hy4 and value == "xhigh":
                 value = "max"
+            elif nemochonk and isinstance(value, str) and value.strip().lower() in ("xhigh", "maximum"):
+                value = "max"                                   # NemoChonk's levels are low, high and max
             elif hy4 and value == "no_think":
                 value = "none"
             elif qwen4 and isinstance(value, str) and value.strip().lower() == "max":
                 value = "xhigh"                                 # Qwen4 config/request max maps to xhigh (qwen4_dialect.EFFORT)
-            if value not in ("none", "low", "medium", "high") + (("max",) if hy4 else ()) + (("xhigh",) if qwen4 else ()):    # Hy4's template also has max, Qwen4-35B-A3B's thinking effort has xhigh
-                raise ValueError("reasoning_effort: none, off, low, medium, high or max" if hy4
+            if value not in ("none", "low", "medium", "high") + (("max",) if hy4 or nemochonk else ()) + (("xhigh",) if qwen4 else ()):    # Hy4's template also has max, Qwen4-35B-A3B's thinking effort has xhigh
+                raise ValueError("reasoning_effort: none, off, low, medium, high or max" if hy4 or nemochonk
                                  else "reasoning_effort: none, off, low, medium, high or xhigh" if qwen4
                                  else "reasoning_effort: none, off, low, medium or high")
         elif key == "temperature":

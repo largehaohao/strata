@@ -228,7 +228,7 @@ class NemochonkDialect:
     def _abort(self, out: list) -> None:
         """What the call consumed so far was no call: it is text as it was written."""
         if self._stream_open:
-            out.append(("tool_abort", self.name.strip()))
+            out.append(("tool_abort", self._call_text))
             self._stream_open, self._stream_sent = False, 0
         elif self._call_text:
             out.append(("content", self._call_text))
@@ -682,15 +682,6 @@ def template_kwargs(kwargs: dict | None) -> dict:
 
 # Backward-compatible aliases & constants expected by terminal/serve/{server,frontend}.py on this branch
 EOS_IDS = (2,)
-EFFORT = {
-    "none": "none",
-    "off": "none",
-    "low": "low",
-    "medium": "high",
-    "high": "high",
-    "xhigh": "max",
-    "max": "max",
-}
 NemoChonkDialect = NemochonkDialect
 
 
@@ -700,16 +691,11 @@ def is_nemochonk_template(source: str) -> bool:
 
 
 def effort_kwargs(value) -> dict:
+    """A client's reasoning effort -> the template's variables.  The off words are the ones effort_of() reads as off."""
     if value is None or value == "":
         return {}
-    if value is False:
+    if value is False or str(value).strip().lower() in _OFF:
         return {"enable_thinking": False}
-    key = str(value).strip().lower()
-    if key in ("none", "off", "false", "0"):
-        return {"enable_thinking": False}
-    if key in ("low", "minimal"):
-        return {"reasoning_effort": "low"}
-    if key in ("xhigh", "max"):
-        return {"reasoning_effort": "max"}
-    return {"reasoning_effort": "high"}
+    from strata_control import nemochonk_family as fam
+    return {"reasoning_effort": fam.reasoning_level(value)}
 
