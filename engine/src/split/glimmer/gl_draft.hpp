@@ -59,12 +59,22 @@ public:
         for (size_t i = text_.size(); i < prompt.size(); ++i) add(prompt[i]);
         for (Pass& p : passes_) p.plan.rows = 0;
     }
+    void reset() {
+        text_.reset();
+        contexts_.reset();
+        nexts_.reset();
+        for (Pass& p : passes_) p.plan.rows = 0;
+        turn_ = 0;
+    }
     void add(int token) {
+        if (token < 0 || token >= VOCAB) return;
         text_.append(token);
         const auto& h = text_.history();
         const size_t n = h.size();
         if (n < 3) return;
-        const uint64_t ctx = pair(h[n - 3], h[n - 2]);
+        const int a = h[n - 3], b = h[n - 2];
+        if (a < 0 || a >= VOCAB || b < 0 || b >= VOCAB) return;
+        const uint64_t ctx = pair(a, b);
         const uint32_t count = ++nexts_[next(ctx, token)];
         Context& c = contexts_[ctx];
         ++c.n;
@@ -98,6 +108,7 @@ private:
             return s.key ? &s.value : nullptr;
         }
         void clear() { std::fill(slots_.begin(), slots_.end(), Slot{}); used_ = 0; }
+        void reset() { std::vector<Slot>().swap(slots_); used_ = 0; }
     private:
         struct Slot { uint64_t key = 0; V value{}; };
         size_t place(uint64_t k) const {
@@ -126,11 +137,18 @@ private:
         const int   have = (int) t.size() + n;
         const auto  at = [&](int i) { return i < (int) t.size() ? t[(size_t) i] : path[i - (int) t.size()]; };
         if (have < 2) return h;
-        const uint64_t ctx = pair(at(have - 2), at(have - 1));
-        if (const Context* c = contexts_.find(ctx)) {
-            h.pairs = c->n;
-            std::copy(c->id, c->id + 2, h.after);
-            h.count = [this, ctx](int32_t token) { const uint32_t* k = nexts_.find(next(ctx, token)); return k ? *k : 0u; };
+        const int32_t p0 = at(have - 2), p1 = at(have - 1);
+        if (p0 >= 0 && p0 < VOCAB && p1 >= 0 && p1 < VOCAB) {
+            const uint64_t ctx = pair(p0, p1);
+            if (const Context* c = contexts_.find(ctx)) {
+                h.pairs = c->n;
+                std::copy(c->id, c->id + 2, h.after);
+                h.count = [this, ctx](int32_t token) {
+                    if (token < 0 || token >= VOCAB) return 0u;
+                    const uint32_t* k = nexts_.find(next(ctx, token));
+                    return k ? *k : 0u;
+                };
+            }
         }
         // Among equal matches the row at the nearest position counts, then the latest.
         int near = 0;

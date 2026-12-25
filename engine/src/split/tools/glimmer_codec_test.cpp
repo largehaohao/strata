@@ -132,9 +132,9 @@ void run(const char* name, uint32_t type, int block, std::vector<int> scales) {
         for (int t = 0; t < rows; ++t)
             for (int r = 0; r < N_OUT; ++r) {
                 const float v = y[(size_t) t * N_OUT + r];
-                worst_sent = std::max(worst_sent, (double) std::fabs(v - fp16_to_f32(a[(size_t) (r / 16) * 256 * TT + t * 16 + r % 16])) / std::max(1e-3f, std::fabs(v)));
+                worst_sent = std::max(worst_sent, (double) std::fabs(v - bf16_to_f32(a[(size_t) (r / 16) * 256 * TT + t * 16 + r % 16])) / std::max(1e-3f, std::fabs(v)));
             }
-        check(name, what_sent, worst_sent, 1e-3);
+        check(name, what_sent, worst_sent, 5e-3);
     };
     sending(std::integral_constant<int, 1>{}, 16, "sending", "sent");
     sending(std::integral_constant<int, 2>{}, ROWS, "sending 20", "sent 20");

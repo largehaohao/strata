@@ -74,6 +74,8 @@ int main(int argc, char** argv) {
     const std::atomic<bool> cancel{false};
     SampleParams sp;
     sp.temperature = 1.0f;
+    sp.top_p = 0.95f;
+    sp.top_k = 64;
     std::ofstream out;
     if (gen) out.open(argv[5]);
 

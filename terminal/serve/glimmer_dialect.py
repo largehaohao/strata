@@ -137,11 +137,24 @@ class GlimmerDialect:
     def in_think(self) -> bool:
         return self.state == "text" and self.to == "self"
 
-    def feed_channels(self, text: str = "", final: bool = False) -> list[tuple[str, str]]:
+    def feed_channels(self, text: str = "", final: bool = False, *, close_open: bool = False) -> list[tuple[str, str]]:
         self.buf += text
         out: list[tuple[str, str]] = []
         while self.buf and getattr(self, "_" + self.state)(out, final):
             pass
+        if final and close_open:
+            if self.state == "value":
+                if self.streams:
+                    out.append(("content", '"'))
+                else:
+                    done = self.convert(self.tool, self.param, self.value)
+                    if done is not None:
+                        self._key(out)
+                        out.append(("content", done.replace("<", "\\u003c")))
+                self.state = "tool"
+            if self.state == "tool" and self.tool:
+                self._close(out)
+                self.state = "header"
         return [(k, s) for k, s in out if s]
 
     def _begin(self, out, to: str) -> None:

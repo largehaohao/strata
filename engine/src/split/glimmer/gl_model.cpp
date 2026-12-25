@@ -201,13 +201,17 @@ void GlModel::parse_dflash_arch(const fnx::Gguf& g) {
     if (g.has("dflash.block_size"))              df_arch_.block_size     = (int) g.i("dflash.block_size");
     if (g.has("dflash.selector_rank"))           df_arch_.selector_rank  = (int) g.i("dflash.selector_rank");
     if (g.has("dflash.output_ids")) {
+        std::vector<uint8_t> seen_id(VOCAB, 0);
         for (int64_t id : g.ia("dflash.output_ids")) {
             if (id < 0 || id >= VOCAB) throw std::runtime_error("gl_model: dflash.output_ids holds no token " + std::to_string(id));
+            if (seen_id[(size_t) id]) throw std::runtime_error("gl_model: dflash.output_ids contains duplicate token " + std::to_string(id));
+            seen_id[(size_t) id] = 1;
             df_arch_.head_ids.push_back((int32_t) id);
         }
-        if (df_arch_.head_ids.size() % (NCARD * 256) || df_arch_.head_ids.empty() || !g.find("output.weight") ||
+        if (df_arch_.head_ids.size() > (size_t) VOCAB || df_arch_.head_ids.size() % (NCARD * 256) || df_arch_.head_ids.empty() || !g.find("output.weight") ||
             g.t("output.weight").nrows() != (int64_t) df_arch_.head_ids.size()) {
-            throw std::runtime_error("gl_model: dflash.output_ids must name a token for each row of the drafter's output.weight, a multiple of 512");
+            throw std::runtime_error("gl_model: dflash.output_ids must name a token for each row of the drafter's output.weight, a multiple of " +
+                                     std::to_string(NCARD * 256));
         }
     }
     if (g.has("dflash.selector_top_k"))          df_arch_.selector_topk  = (int) g.i("dflash.selector_top_k");
@@ -222,12 +226,21 @@ void GlModel::parse_dflash_arch(const fnx::Gguf& g) {
         df_arch_.logit_softcap = (float) g.num("dflash.final_logit_softcapping");
     if (g.has("tokenizer.ggml.mask_token_id"))
         df_arch_.mask_id = (int) g.i("tokenizer.ggml.mask_token_id");
+    if (df_arch_.mask_id < 0 || df_arch_.mask_id >= VOCAB) {
+        throw std::runtime_error("gl_model: invalid DFlash-2 mask_id=" + std::to_string(df_arch_.mask_id));
+    }
     if (g.has("dflash.target_layers")) {
         auto tl = g.ia("dflash.target_layers");
         if (tl.size() != DF_N_TAPS) {
             throw std::runtime_error("gl_model: dflash.target_layers must have 5 entries");
         }
-        for (int i = 0; i < DF_N_TAPS; ++i) df_arch_.target_layers[i] = (int) tl[i];
+        for (int i = 0; i < DF_N_TAPS; ++i) {
+            if (tl[i] < 1 || tl[i] > NL) {
+                throw std::runtime_error("gl_model: dflash.target_layers[" + std::to_string(i) +
+                                         "]=" + std::to_string(tl[i]) + " out of [1, " + std::to_string(NL) + "]");
+            }
+            df_arch_.target_layers[i] = (int) tl[i];
+        }
     }
 
     if (df_arch_.n_layers != DF_NL || df_arch_.n_embd != DF_N || df_arch_.n_ff != DF_FF ||
@@ -250,6 +263,11 @@ void GlModel::load_card(int c, const fnx::Gguf& g, const fnx::Gguf* df_g) {
         size_t  off;
         std::vector<float> host_data;
     };
+    struct I32Job {
+        int32_t** dst_ptr;
+        size_t    off;
+        std::vector<int32_t> host_data;
+    };
     struct MatJob {
         GlMatrix* dst;
         size_t    off;
@@ -261,6 +279,7 @@ void GlModel::load_card(int c, const fnx::Gguf& g, const fnx::Gguf* df_g) {
         int n_out;
     };
     std::vector<VecJob> vjobs;
+    std::vector<I32Job> ijobs;
     std::vector<MatJob> mjobs;
     vjobs.reserve(NL * 6 + 64);
     mjobs.reserve(NL * 8 + 64);
@@ -273,6 +292,10 @@ void GlModel::load_card(int c, const fnx::Gguf& g, const fnx::Gguf* df_g) {
     auto add_vec_raw = [&](float*& ptr, std::vector<float> v) {
         const size_t off = plan.reserve(v.size() * sizeof(float));
         vjobs.push_back(VecJob{&ptr, off, std::move(v)});
+    };
+    auto add_i32_vec = [&](int32_t*& ptr, std::vector<int32_t> v) {
+        const size_t off = plan.reserve(v.size() * sizeof(int32_t));
+        ijobs.push_back(I32Job{&ptr, off, std::move(v)});
     };
     auto validate_mat = [](const fnx::Tensor& t) {
         if (!is_supported_mat_type(t.type)) {
@@ -311,6 +334,7 @@ void GlModel::load_card(int c, const fnx::Gguf& g, const fnx::Gguf* df_g) {
     };
 
     // Target 52 layers
+    const int kv_row0 = kv_head_start(c) * HD;
     for (int l = 0; l < NL; ++l) {
         const std::string p = "blk." + std::to_string(l) + ".";
         GlLayerW& lw = cw.layers[l];
@@ -323,13 +347,8 @@ void GlModel::load_card(int c, const fnx::Gguf& g, const fnx::Gguf* df_g) {
 
         add_mat_rows(lw.wq,    g.t(p + "attn_q.weight"),    c * Q_DIM_CARD, Q_DIM_CARD, N);
         add_mat_rows(lw.wgate, g.t(p + "attn_gate.weight"), c * Q_DIM_CARD, Q_DIM_CARD, N);
-        if (KV_SHARDED) {
-            add_mat_rows(lw.wk, g.t(p + "attn_k.weight"), c * KV_DIM_CARD, KV_DIM_CARD, N);
-            add_mat_rows(lw.wv, g.t(p + "attn_v.weight"), c * KV_DIM_CARD, KV_DIM_CARD, N);
-        } else {
-            add_mat_full(lw.wk, g.t(p + "attn_k.weight"), N, KV_DIM_CARD);
-            add_mat_full(lw.wv, g.t(p + "attn_v.weight"), N, KV_DIM_CARD);
-        }
+        add_mat_rows(lw.wk,    g.t(p + "attn_k.weight"),    kv_row0,        KV_DIM_CARD, N);
+        add_mat_rows(lw.wv,    g.t(p + "attn_v.weight"),    kv_row0,        KV_DIM_CARD, N);
         add_mat_cols(lw.wo,        g.t(p + "attn_output.weight"), c * Q_DIM_CARD, Q_DIM_CARD, N);
         add_mat_rows(lw.wffn_gate, g.t(p + "ffn_gate.weight"),    c * FF_CARD,    FF_CARD,    N);
         add_mat_rows(lw.wffn_up,   g.t(p + "ffn_up.weight"),      c * FF_CARD,    FF_CARD,    N);
@@ -356,9 +375,9 @@ void GlModel::load_card(int c, const fnx::Gguf& g, const fnx::Gguf* df_g) {
             const int   rows = ids.empty() ? VOCAB_CARD : (int) ids.size() / NCARD;
             add_mat_rows(cw.df_head, df_g->t("output.weight"), c * rows, rows, DF_N);
             if (!ids.empty()) {
-                std::vector<float> raw(rows);
-                std::memcpy(raw.data(), ids.data() + c * rows, rows * sizeof(int32_t));
-                add_vec_raw(reinterpret_cast<float*&>(cw.df_head_ids), std::move(raw));      // the bits of the numbers
+                add_i32_vec(cw.df_head_ids, std::vector<int32_t>(ids.begin() + (ptrdiff_t) c * rows,
+                                                                 ids.begin() + (ptrdiff_t) (c + 1) * rows));
+                if (c == 0) add_i32_vec(cw.df_head_ids_all, ids);
             }
         }
 
@@ -418,6 +437,12 @@ void GlModel::load_card(int c, const fnx::Gguf& g, const fnx::Gguf* df_g) {
         *vj.dst_ptr = dptr;
         gl_ck(cudaMemcpy(dptr, vj.host_data.data(), vj.host_data.size() * sizeof(float),
                          cudaMemcpyHostToDevice), "cudaMemcpy(vec)");
+    }
+    for (const auto& ij : ijobs) {
+        int32_t* dptr = reinterpret_cast<int32_t*>(base + ij.off);
+        *ij.dst_ptr = dptr;
+        gl_ck(cudaMemcpy(dptr, ij.host_data.data(), ij.host_data.size() * sizeof(int32_t),
+                         cudaMemcpyHostToDevice), "cudaMemcpy(i32)");
     }
 
     std::vector<uint8_t> scratch;

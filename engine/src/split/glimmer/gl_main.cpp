@@ -143,7 +143,7 @@ void parse_id_token(const std::string& tok, std::vector<int>& out) {
     }
 }
 
-GenReq parse_gen(const std::string& line) {
+GenReq parse_gen(const std::string& line, int max_ctx) {
     std::istringstream ss(line);
     std::string cmd;
     ss >> cmd;
@@ -177,14 +177,16 @@ GenReq parse_gen(const std::string& line) {
             parse_id_token(tok, r.ids);
         }
     }
-    if (!std::isfinite(r.sp.temperature) || r.sp.temperature < 0.0f) r.sp.temperature = 0.0f;
+    if (!std::isfinite(r.sp.temperature) || r.sp.temperature < 1e-5f) r.sp.temperature = 0.0f;
     if (!std::isfinite(r.sp.top_p) || r.sp.top_p <= 0.0f || r.sp.top_p > 1.0f) r.sp.top_p = 1.0f;
     if (!std::isfinite(r.sp.min_p) || r.sp.min_p < 0.0f || r.sp.min_p > 1.0f) r.sp.min_p = 0.0f;
     if (r.sp.top_k < 0) r.sp.top_k = 0;
     if (!std::isfinite(r.sp.repeat_penalty) || r.sp.repeat_penalty <= 0.0f) r.sp.repeat_penalty = 1.0f;
     if (!std::isfinite(r.sp.presence_penalty)) r.sp.presence_penalty = 0.0f;
     if (!std::isfinite(r.sp.frequency_penalty)) r.sp.frequency_penalty = 0.0f;
-    if (r.sp.repeat_last_n < 1) r.sp.repeat_last_n = 1;
+    if (r.sp.repeat_last_n == -1) r.sp.repeat_last_n = max_ctx;
+    else if (r.sp.repeat_last_n < 0) r.sp.repeat_last_n = 0;
+    else if (r.sp.repeat_last_n > max_ctx) r.sp.repeat_last_n = max_ctx;
     if (r.max_new == 0) r.prefill_only = true;
     return r;
 }
@@ -280,7 +282,13 @@ int main(int argc, char** argv) {
             } else if (line == "RESET") {
                 cancel.store(true, std::memory_order_release);
                 join_gen();
-                engine.reset();
+                try {
+                    engine.sync();
+                    engine.reset();
+                    hints.reset();
+                } catch (const fnx::gl::GpuError& e) {
+                    exit_gpu_fatal(e.what());
+                }
                 say("OK");
             } else if (line == "VRAM" || line.rfind("VRAM ", 0) == 0) {
                 auto info = engine.vram_info();
@@ -315,7 +323,7 @@ int main(int argc, char** argv) {
                     int    drafts_offered  = 0;
                     double prompt_ms       = 0.0;
                     try {
-                        const GenReq req = parse_gen(req_line);
+                        const GenReq req = parse_gen(req_line, engine.max_ctx());
                         if (req.ids.empty()) {
                             say("ERR empty prompt");
                             return;
@@ -325,8 +333,18 @@ int main(int argc, char** argv) {
                                 " exceeds max_context=" + std::to_string(engine.max_ctx()));
                             return;
                         }
+                        const int vocab = model.vocab_size();
+                        for (int id : req.ids) {
+                            if (id < 0 || id >= vocab) {
+                                say("ERR GEN: token id " + std::to_string(id) +
+                                    " out of range [0, " + std::to_string(vocab) + ")");
+                                return;
+                            }
+                        }
                         if (!req.cache_prompt) {
+                            engine.sync();
                             engine.reset();
+                            hints.reset();
                         }
 
                         const auto t0 = std::chrono::steady_clock::now();
@@ -343,7 +361,7 @@ int main(int argc, char** argv) {
                                     std::chrono::steady_clock::now() - t0).count();
                                 say(format_pp(done, total, ms, done - resumed));
                             },
-                            &processed);
+                            &processed, !req.prefill_only);
                         const auto t1 = std::chrono::steady_clock::now();
                         prompt_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
 
@@ -399,7 +417,7 @@ int main(int argc, char** argv) {
                                 const int max_depth = std::min({active_n_draft, remain_ctx - 1, remain_gen});
                                 const fnx::gl::VerifyPlan plan = fnx::gl::plan_verify(
                                     drafts, next_tok, fnx::gl::MAX_VERIFY_B, max_depth, engine.can_verify_alternatives(), hints.lookup(), draw);
-                                engine.verify(plan, fnx::gl::verify_logits_for(req.sp));
+                                engine.verify_for(plan, req.sp, seen.data(), (int) seen.size() - 1);
                                 ++spec_steps;
 
                                 // Walk the plan along the target's own tokens. `row` is the last accepted one.

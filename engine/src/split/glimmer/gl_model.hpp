@@ -73,7 +73,8 @@ struct GlCardW {
     float*   df_output_norm = nullptr;// [DF_N] F32
     float*   df_mask_emb    = nullptr;// [DF_N] F32 (target token_embd[mask_id])
     GlMatrix df_head{};               // [VOCAB_CARD, DF_N] row-split; empty: the drafts use output_weight
-    int32_t* df_head_ids = nullptr;   // the token of each row of df_head, when it holds a part of the vocabulary
+    int32_t* df_head_ids = nullptr;   // the token of each row of df_head on this card, when it holds a part of the vocabulary
+    int32_t* df_head_ids_all = nullptr; // card 0: full token table across all cards for GPU-side P2P merge
     DfLayerW df_layers[DF_NL];
 
     // DFlash-2 selector tables (only resident on card 0)

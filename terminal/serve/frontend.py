@@ -3260,7 +3260,7 @@ class GlimmerOutputParser(JsonOutputParser):
         return self._dispatch(self._dialect.feed_channels(delta))
 
     def finish(self, reason: str | None = None) -> list[Event]:
-        return self._dispatch(self._dialect.feed_channels("", final=True)) + super().finish(reason)
+        return self._dispatch(self._dialect.feed_channels("", final=True, close_open=(reason != "length"))) + super().finish(reason)
 
 
 def parser_for_template(source: str | None):

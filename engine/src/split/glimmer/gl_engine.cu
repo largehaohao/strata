@@ -73,7 +73,7 @@ constexpr size_t W_F16_ELEMS = std::max((size_t) 3 * FF_CARD * N, (size_t) DF_N 
 constexpr size_t W_ATTN_ELEMS = (size_t) (3 * Q_DIM_CARD + 2 * KV_DIM_CARD) * N;
 constexpr int FFN_SLOT = 0, ATTN_SLOT = 1;
 constexpr auto SPIN_JOB  = std::chrono::milliseconds(2);
-constexpr auto SPIN_DONE = std::chrono::milliseconds(30);
+constexpr auto SPIN_DONE = std::chrono::milliseconds(2);
 
 inline void cpu_relax() {
 #if defined(__x86_64__) && !defined(__HIP_DEVICE_COMPILE__) && !defined(__CUDA_ARCH__)
@@ -123,28 +123,41 @@ struct GlEngine::CardState {
     cudaEvent_t  reduced[MAX_PARTS]  = {};      // per part: its branch holds the sum
     bool wmma = false;                  // the card runs the matrix (WMMA) kernels
 
-    // Peer AllReduce: receive slots and flags in this card's memory, the peer's, the call counter and the timeout word
+    // Peer AllReduce: receive slots and flags in this card's memory, the peer's, the call counter, arrival counter, and timeout word
     char*     p2p_buf    = nullptr;
     char*     p2p_peer   = nullptr;
     uint64_t* p2p_flag   = nullptr;
     uint64_t* p2p_pflag  = nullptr;
+    uint32_t* p2p_done   = nullptr;
     uint64_t  ar_tag     = 0;
-    uint32_t* d_err      = nullptr;
+    uint32_t* d_err      = nullptr;     // fine-grained ErrWord on HIP
 
     // project(): what q8_1 / x_f16 currently hold
     const float* q8_src = nullptr;
     const float* f16_src = nullptr;
 
-    // Target KV cache: 39 sliding layers (always FP16)
-    // + 13 full layers (FP16 when KvMode::Fp16, or Q8+fp16 scales when KvMode::Q8Full)
+    // Target KV cache: 39 sliding layers (always FP16, shiftable window of swa_kv_rows)
+    // + 13 full layers (FP16 when KvMode::Fp16, or Q8+fp16 scales when KvMode::Q8Full, full kv_rows)
     __half* cache_k[NL]    = {};
     __half* cache_v[NL]    = {};
     int8_t* cache_k_q8[NL] = {};
     __half* cache_k_s[NL]  = {};
     int8_t* cache_v_q8[NL] = {};
     __half* cache_v_s[NL]  = {};
-    void*   kv_pool        = nullptr;
-    size_t  kv_pool_b      = 0;
+    // Contiguous group pointers for fast row compaction on branched verify commit
+    __half* swa_k0              = nullptr;
+    __half* swa_v0              = nullptr;
+    size_t  swa_stride          = 0;
+    __half* full_k0             = nullptr;
+    __half* full_v0             = nullptr;
+    size_t  full_stride         = 0;
+    char*   full_q8_base        = nullptr;
+    size_t  full_q8_ks_off      = 0;
+    size_t  full_q8_v_off       = 0;
+    size_t  full_q8_vs_off      = 0;
+    size_t  full_q8_layer_bytes = 0;
+    void*   kv_pool             = nullptr;
+    size_t  kv_pool_b           = 0;
 
     // DFlash-2 KV cache: 5 sliding layers (DF_N_KV_CARD=4)
     __half* df_cache_k[DF_NL] = {};
@@ -181,14 +194,15 @@ struct GlEngine::CardState {
     block_q8_1* q8_1        = nullptr;  // [PREFILL_MAX_B, max(N, FF_CARD, DF_TAP_CARD)/32]
 
     // DFlash-2 scratch buffers
-    float*      taps         = nullptr; // [PREFILL_CHUNK, DF_TAP_CARD] this card's columns of the 5 concatenated taps
-    float*      df_ctx       = nullptr; // [PREFILL_MAX_B, DF_N]
-    float*      df_x        = nullptr;  // [DF_BLOCK_SIZE, DF_N]
-    float*      df_norm     = nullptr;  // [DF_BLOCK_SIZE, DF_N]
-    float*      df_delta    = nullptr;  // [DF_BLOCK_SIZE, DF_CONV_PROJ]
-    float*      df_prep     = nullptr;  // [DF_BLOCK_SIZE, DF_N]
-    float*      df_gate     = nullptr;  // [DF_DRAFT_K, DF_SEL_RANK]
-    float*              gqa_split  = nullptr; // [GQA_SPLIT_FLOATS]
+    float*              taps          = nullptr; // [PREFILL_CHUNK, DF_TAP_CARD] this card's columns of the 5 concatenated taps
+    float*              df_ctx        = nullptr; // [PREFILL_MAX_B, DF_N]
+    float*              df_x          = nullptr; // [DF_BLOCK_SIZE, DF_N]
+    float*              df_norm       = nullptr; // [DF_BLOCK_SIZE, DF_N]
+    float*              df_delta      = nullptr; // [DF_BLOCK_SIZE, DF_CONV_PROJ]
+    float*              df_prep       = nullptr; // [DF_BLOCK_SIZE, DF_N]
+    float*              df_gate       = nullptr; // [DF_DRAFT_K, DF_SEL_RANK]
+    kernels::DraftCand* df_merged_dev = nullptr; // [DF_DRAFT_K, DF_SEL_TOPK] card 0 VRAM staging for k_dflash_pairs
+    float*              gqa_split     = nullptr; // [GQA_SPLIT_FLOATS]
 };
 
 GlEngine::GlEngine(GlModel& model, int max_ctx, KvMode kv_mode)
@@ -216,10 +230,17 @@ GlEngine::GlEngine(GlModel& model, int max_ctx, KvMode kv_mode)
           "cudaHostAlloc(host_logits)");
     gl_ck(cudaHostAlloc(&host_verify_logits_, (size_t) MAX_VERIFY_B * VOCAB * sizeof(float), cudaHostAllocDefault),
           "cudaHostAlloc(host_verify_logits)");
+    gl_ck(cudaHostAlloc(&host_pen_ids_, (size_t) kernels::PEN_MAX_HIST * sizeof(int32_t), cudaHostAllocDefault),
+          "cudaHostAlloc(host_pen_ids)");
     sample_buf_.resize(VOCAB);
+    pen_counts_.assign(VOCAB, 0);
 
     const auto& arch = model_.arch();
     const bool has_df = model_.has_dflash();
+    const int swa_cap  = swa_kv_rows(arch.sliding_window, max_ctx_);
+    const int full_cap = kv_rows(max_ctx_);
+    swa_kv_.rows = swa_cap;
+    swa_kv_.base = 0;
 
     for (int c = 0; c < NCARD; ++c) {
         cs_[c] = std::make_unique<CardState>();
@@ -240,29 +261,58 @@ GlEngine::GlEngine(GlModel& model, int max_ctx, KvMode kv_mode)
 
         s.wmma = wmma_card();
 
+        // Lay out SWA layers contiguously first (shiftable window), then Full layers contiguously (full context).
         size_t kv_off = 0;
         auto align256 = [](size_t x) { return (x + 255u) & ~size_t(255u); };
         size_t k_offs[NL]{}, v_offs[NL]{}, ks_offs[NL]{}, vs_offs[NL]{};
+        const size_t swa_bytes = (size_t) swa_cap * N_KV_CARD * HD * sizeof(__half);
+        const size_t swa_a     = align256(swa_bytes);
+        size_t swa_base_off = 0;
+        bool has_swa_base = false;
         for (int l = 0; l < NL; ++l) {
-            const int cap = kv_rows(max_ctx_);
-            const bool use_q8 = (kv_mode_ == KvMode::Q8Full && arch.sw_pattern[l] == 0);
-            if (use_q8) {
-                const size_t q_bytes = (size_t) cap * N_KV_CARD * HD * sizeof(int8_t);
-                const size_t s_bytes = (size_t) cap * N_KV_CARD * 4 * sizeof(__half);
-                k_offs[l]  = kv_off; kv_off = align256(kv_off + q_bytes);
-                ks_offs[l] = kv_off; kv_off = align256(kv_off + s_bytes);
-                v_offs[l]  = kv_off; kv_off = align256(kv_off + q_bytes);
-                vs_offs[l] = kv_off; kv_off = align256(kv_off + s_bytes);
+            if (!arch.sw_pattern[l]) continue;
+            if (!has_swa_base) { swa_base_off = kv_off; has_swa_base = true; }
+            k_offs[l] = kv_off; kv_off += swa_a;
+            v_offs[l] = kv_off; kv_off += swa_a;
+        }
+        const size_t full_base_off = kv_off;
+        const size_t full_f16_a    = align256((size_t) full_cap * N_KV_CARD * HD * sizeof(__half));
+        const size_t full_q8_a     = align256((size_t) full_cap * N_KV_CARD * HD * sizeof(int8_t));
+        const size_t full_s_a      = align256((size_t) full_cap * N_KV_CARD * 4 * sizeof(__half));
+        for (int l = 0; l < NL; ++l) {
+            if (arch.sw_pattern[l]) continue;
+            if (kv_mode_ == KvMode::Q8Full) {
+                k_offs[l]  = kv_off; kv_off += full_q8_a;
+                ks_offs[l] = kv_off; kv_off += full_s_a;
+                v_offs[l]  = kv_off; kv_off += full_q8_a;
+                vs_offs[l] = kv_off; kv_off += full_s_a;
             } else {
-                const size_t bytes = (size_t) cap * N_KV_CARD * HD * sizeof(__half);
-                k_offs[l] = kv_off; kv_off = align256(kv_off + bytes);
-                v_offs[l] = kv_off; kv_off = align256(kv_off + bytes);
+                k_offs[l] = kv_off; kv_off += full_f16_a;
+                v_offs[l] = kv_off; kv_off += full_f16_a;
             }
         }
         s.kv_pool_b = kv_off;
         gl_ck(cudaMalloc(&s.kv_pool, s.kv_pool_b), "cudaMalloc(kv_pool)");
         gl_ck(cudaMemset(s.kv_pool, 0, s.kv_pool_b), "cudaMemset(kv_pool)");
         char* kbase = static_cast<char*>(s.kv_pool);
+        if (arch.n_sw_layers > 0) {
+            s.swa_k0     = reinterpret_cast<__half*>(kbase + swa_base_off);
+            s.swa_v0     = reinterpret_cast<__half*>(kbase + swa_base_off + swa_a);
+            s.swa_stride = (2 * swa_a) / sizeof(__half);
+        }
+        if (arch.n_full_layers > 0) {
+            if (kv_mode_ == KvMode::Q8Full) {
+                s.full_q8_base        = kbase + full_base_off;
+                s.full_q8_ks_off      = full_q8_a;
+                s.full_q8_v_off       = full_q8_a + full_s_a;
+                s.full_q8_vs_off      = 2 * full_q8_a + full_s_a;
+                s.full_q8_layer_bytes = 2 * full_q8_a + 2 * full_s_a;
+            } else {
+                s.full_k0     = reinterpret_cast<__half*>(kbase + full_base_off);
+                s.full_v0     = reinterpret_cast<__half*>(kbase + full_base_off + full_f16_a);
+                s.full_stride = (2 * full_f16_a) / sizeof(__half);
+            }
+        }
         for (int l = 0; l < NL; ++l) {
             const bool use_q8 = (kv_mode_ == KvMode::Q8Full && arch.sw_pattern[l] == 0);
             if (use_q8) {
@@ -321,20 +371,20 @@ GlEngine::GlEngine(GlModel& model, int max_ctx, KvMode kv_mode)
         const size_t o_xf16     = alloc_off(s.wmma ? (size_t) PREFILL_MAX_B * max_q8_in * sizeof(__half) : 0);
         const size_t o_wf16     = alloc_off(s.wmma ? W_F16_ELEMS * sizeof(__half) : 0);
         const size_t o_wattn    = alloc_off(s.wmma ? W_ATTN_ELEMS * sizeof(__half) : 0);
-        const size_t o_err      = alloc_off(16);     // kernels::ErrWord
         const size_t o_q8       = alloc_off((size_t) PREFILL_MAX_B * (max_q8_in / 32) * sizeof(block_q8_1));
         const size_t o_gqasplit = alloc_off((size_t) kernels::GQA_SPLIT_FLOATS * sizeof(float));
 
         size_t o_taps = 0, o_df_ctx = 0, o_df_x = 0, o_df_norm = 0, o_df_delta = 0, o_df_prep = 0;
-        size_t o_df_gate = 0;
+        size_t o_df_gate = 0, o_df_merged = 0;
         if (has_df) {
-            o_taps     = alloc_off((size_t) PREFILL_CHUNK * DF_TAP_CARD * sizeof(float));
-            o_df_ctx   = alloc_off((size_t) PREFILL_MAX_B * DF_N * sizeof(float));
-            o_df_x     = alloc_off((size_t) DF_BLOCK_SIZE * DF_N * sizeof(float));
-            o_df_norm  = alloc_off((size_t) DF_BLOCK_SIZE * DF_N * sizeof(float));
-            o_df_delta = alloc_off((size_t) DF_BLOCK_SIZE * DF_CONV_PROJ * sizeof(float));
-            o_df_prep  = alloc_off((size_t) DF_BLOCK_SIZE * DF_N * sizeof(float));
-            o_df_gate  = alloc_off((size_t) DF_DRAFT_K * DF_SEL_RANK * sizeof(float));
+            o_taps      = alloc_off((size_t) PREFILL_CHUNK * DF_TAP_CARD * sizeof(float));
+            o_df_ctx    = alloc_off((size_t) PREFILL_MAX_B * DF_N * sizeof(float));
+            o_df_x      = alloc_off((size_t) DF_BLOCK_SIZE * DF_N * sizeof(float));
+            o_df_norm   = alloc_off((size_t) DF_BLOCK_SIZE * DF_N * sizeof(float));
+            o_df_delta  = alloc_off((size_t) DF_BLOCK_SIZE * DF_CONV_PROJ * sizeof(float));
+            o_df_prep   = alloc_off((size_t) DF_BLOCK_SIZE * DF_N * sizeof(float));
+            o_df_gate   = alloc_off((size_t) DF_DRAFT_K * DF_SEL_RANK * sizeof(float));
+            o_df_merged = alloc_off((size_t) DF_DRAFT_K * DF_SEL_TOPK * sizeof(kernels::DraftCand));
         }
 
         s.ws_pool_b = wo;
@@ -345,15 +395,19 @@ GlEngine::GlEngine(GlModel& model, int max_ctx, KvMode kv_mode)
         s.slot[FFN_SLOT].cap  = W_F16_ELEMS;
         s.slot[ATTN_SLOT].w   = reinterpret_cast<__half*>(wb + o_wattn);
         s.slot[ATTN_SLOT].cap = W_ATTN_ELEMS;
-        s.d_err = reinterpret_cast<uint32_t*>(wb + o_err);
         gl_ck(cudaHostAlloc(&host_out_[c], sizeof(HostOut), cudaHostAllocDefault), "cudaHostAlloc(host_out)");
         *host_out_[c] = {};
 #if defined(FNX_HIP)
+        gl_ck(hipExtMallocWithFlags((void**) &s.d_err, sizeof(kernels::ErrWord), hipDeviceMallocFinegrained), "err word");
+        const kernels::ErrWord err_word{0, &host_out_[c]->err};
+        gl_ck(cudaMemcpy(s.d_err, &err_word, sizeof(err_word), cudaMemcpyHostToDevice), "cudaMemcpy(err)");
         if (peer_on_) {
             const size_t fl = (size_t) 2 * kernels::P2P_BLKS * sizeof(uint64_t);
             gl_ck(hipExtMallocWithFlags((void**) &s.p2p_buf, 2 * P2P_SLOT_BYTES, hipDeviceMallocFinegrained), "peer buffer");
             gl_ck(hipExtMallocWithFlags((void**) &s.p2p_flag, fl, hipDeviceMallocFinegrained), "peer flags");
+            gl_ck(hipExtMallocWithFlags((void**) &s.p2p_done, sizeof(uint32_t), hipDeviceMallocFinegrained), "peer done");
             gl_ck(cudaMemset(s.p2p_flag, 0, fl), "cudaMemset(peer flags)");
+            gl_ck(cudaMemset(s.p2p_done, 0, sizeof(uint32_t)), "cudaMemset(peer done)");
         }
 #endif
         s.res       = reinterpret_cast<float*>(wb + o_res);
@@ -371,24 +425,21 @@ GlEngine::GlEngine(GlModel& model, int max_ctx, KvMode kv_mode)
         s.q8_1      = reinterpret_cast<block_q8_1*>(wb + o_q8);
         s.gqa_split = reinterpret_cast<float*>(wb + o_gqasplit);
         if (has_df) {
-            s.taps      = reinterpret_cast<float*>(wb + o_taps);
-            s.df_ctx    = reinterpret_cast<float*>(wb + o_df_ctx);
-            s.df_x      = reinterpret_cast<float*>(wb + o_df_x);
-            s.df_norm   = reinterpret_cast<float*>(wb + o_df_norm);
-            s.df_delta  = reinterpret_cast<float*>(wb + o_df_delta);
-            s.df_prep   = reinterpret_cast<float*>(wb + o_df_prep);
-            s.df_gate   = reinterpret_cast<float*>(wb + o_df_gate);
+            s.taps          = reinterpret_cast<float*>(wb + o_taps);
+            s.df_ctx        = reinterpret_cast<float*>(wb + o_df_ctx);
+            s.df_x          = reinterpret_cast<float*>(wb + o_df_x);
+            s.df_norm       = reinterpret_cast<float*>(wb + o_df_norm);
+            s.df_delta      = reinterpret_cast<float*>(wb + o_df_delta);
+            s.df_prep       = reinterpret_cast<float*>(wb + o_df_prep);
+            s.df_gate       = reinterpret_cast<float*>(wb + o_df_gate);
+            s.df_merged_dev = reinterpret_cast<kernels::DraftCand*>(wb + o_df_merged);
         }
 
         if (s.wmma) tile_weights(c);    // overwrites ws_pool
-#if defined(FNX_HIP)
-        const kernels::ErrWord err_word{0, &host_out_[c]->err};
-        gl_ck(cudaMemcpy(s.d_err, &err_word, sizeof(err_word), cudaMemcpyHostToDevice), "cudaMemcpy(err)");
-#endif
 
-        std::fprintf(stderr, "[glimmer] card %d: kv=%.1f MiB (%s), df_kv=%.1f MiB, ws=%.1f MiB\n",
+        std::fprintf(stderr, "[glimmer] card %d: kv=%.1f MiB (%s, swa_win=%d), df_kv=%.1f MiB, ws=%.1f MiB\n",
                      c, s.kv_pool_b / 1048576.0,
-                     (kv_mode_ == KvMode::Q8Full ? "hybrid-q8" : "fp16"),
+                     (kv_mode_ == KvMode::Q8Full ? "hybrid-q8" : "fp16"), swa_cap,
                      s.df_kv_pool_b / 1048576.0, s.ws_pool_b / 1048576.0);
     }
 
@@ -431,6 +482,8 @@ void GlEngine::cleanup() noexcept {
                 if (cs_[c]->computed[h]) { cudaEventDestroy(cs_[c]->computed[h]); cs_[c]->computed[h] = nullptr; }
                 if (cs_[c]->reduced[h])  { cudaEventDestroy(cs_[c]->reduced[h]);  cs_[c]->reduced[h] = nullptr; }
             }
+            if (cs_[c]->p2p_done)   { cudaFree(cs_[c]->p2p_done);        cs_[c]->p2p_done = nullptr; }
+            if (cs_[c]->d_err)      { cudaFree(cs_[c]->d_err);           cs_[c]->d_err = nullptr; }
             if (cs_[c]->p2p_buf)    { cudaFree(cs_[c]->p2p_buf);         cs_[c]->p2p_buf = nullptr; }
             if (cs_[c]->p2p_flag)   { cudaFree(cs_[c]->p2p_flag);        cs_[c]->p2p_flag = nullptr; }
             if (cs_[c]->ws_pool)    { cudaFree(cs_[c]->ws_pool);         cs_[c]->ws_pool = nullptr; }
@@ -446,6 +499,7 @@ void GlEngine::cleanup() noexcept {
     if (host_emb_)           { cudaFreeHost(host_emb_);           host_emb_ = nullptr; }
     if (host_logits_)        { cudaFreeHost(host_logits_);        host_logits_ = nullptr; }
     if (host_verify_logits_) { cudaFreeHost(host_verify_logits_); host_verify_logits_ = nullptr; }
+    if (host_pen_ids_)       { cudaFreeHost(host_pen_ids_);       host_pen_ids_ = nullptr; }
 }
 
 GlEngine::~GlEngine() { cleanup(); }
@@ -453,9 +507,28 @@ GlEngine::~GlEngine() { cleanup(); }
 void GlEngine::reset() {
     pos_ = 0;
     df_pos_ = 0;
+    swa_kv_.base = 0;
     df_kv_.base = 0;
     history_.clear();
-    job_branched_ = job_move_ = false;      // a job that failed has left them set
+    job_branched_ = job_move_ = job_pen_gpu_ = verify_pen_gpu_ = false;      // a job that failed has left them set
+}
+
+void GlEngine::check_peer_err() const {
+    for (int c = 0; c < NCARD; ++c) {
+        if (host_out_[c] && *static_cast<const volatile uint32_t*>(&host_out_[c]->err)) {
+            throw GpuError("strata-split-glimmer: card " + std::to_string(c) + " waited 10 s for the other card");
+        }
+    }
+}
+
+void GlEngine::sync() {
+    for (int c = 0; c < NCARD; ++c) {
+        if (!cs_[c]) continue;
+        gl_ck(cudaSetDevice(cs_[c]->dev), "cudaSetDevice(sync)");
+        gl_ck(cudaGetLastError(), "kernel launch");
+        gl_ck(cudaStreamSynchronize(cs_[c]->stream), "sync");
+    }
+    check_peer_err();
 }
 
 void GlEngine::worker_loop(int c) {
@@ -494,6 +567,7 @@ void GlEngine::worker_loop(int c) {
 }
 
 void GlEngine::dispatch_job(JobKind kind) {
+    check_peer_err();
     ar_bar_.rearm();
     worker_err_ = nullptr;
     job_kind_ = kind;
@@ -532,6 +606,28 @@ void GlEngine::require_finite(int rows) {
     throw NonFiniteError("strata-split-glimmer: the logits are not finite");
 }
 
+// Makes the target's 39 SWA KV caches take `rows` more rows behind pos_. No job is running. K and V both keep 16 rows together,
+// so whole tiles move. Pieces of `shift` rows do not overlap their target.
+void GlEngine::make_swa_room(int rows) {
+    const int shift = swa_kv_.shift_for(pos_, rows);
+    if (shift == 0) return;
+    constexpr size_t ROW = (size_t) N_KV_CARD * HD;
+    const int used = (pos_ - swa_kv_.base + 15) & ~15;
+    const auto& arch = model_.arch();
+    for (auto& s : cs_) {
+        gl_ck(cudaSetDevice(s->dev), "cudaSetDevice");
+        for (int l = 0; l < NL; ++l) {
+            if (!arch.sw_pattern[l]) continue;
+            for (__half* a : {s->cache_k[l], s->cache_v[l]})
+                for (int at = shift; at < used; at += shift)
+                    gl_ck(cudaMemcpyAsync(a + (size_t) (at - shift) * ROW, a + (size_t) at * ROW,
+                                          (size_t) std::min(shift, used - at) * ROW * sizeof(__half),
+                                          cudaMemcpyDeviceToDevice, s->stream), "move SWA KV");
+        }
+    }
+    swa_kv_.base += shift;
+}
+
 // Makes the drafter's KV caches take `rows` more rows behind df_pos_. No job is running. K and V both keep 16 rows together, so whole
 // tiles move. Pieces of `shift` rows do not overlap their target.
 void GlEngine::make_draft_room(int rows) {
@@ -560,7 +656,8 @@ void GlEngine::recover() {
         (void) cudaStreamSynchronize(s->bus);
         (void) cudaStreamSynchronize(s->prep);
         (void) cudaStreamSynchronize(s->stream);
-        (void) cudaMemset(s->d_err, 0, sizeof(uint32_t));
+        if (s->d_err)    (void) cudaMemset(s->d_err, 0, sizeof(uint32_t));
+        if (s->p2p_done) (void) cudaMemset(s->p2p_done, 0, sizeof(uint32_t));
         s->ar_tag = tag;
     }
     for (HostOut* h : host_out_) if (h) h->err = 0;
@@ -569,6 +666,7 @@ void GlEngine::recover() {
 
 // Every job whose results the CPU reads ends here.
 void GlEngine::finish_job(int c) {
+    gl_ck(cudaGetLastError(), "kernel launch");
     gl_ck(cudaStreamSynchronize(cs_[c]->stream), "sync");
     if (*static_cast<volatile uint32_t*>(&host_out_[c]->err)) throw GpuError("strata-split-glimmer: card " + std::to_string(c) + " waited 10 s for the other card");
 }
@@ -632,9 +730,12 @@ void GlEngine::tile_weights(int c) {
     for (const DfLayerW& l : cw.df_layers) { group({&l.wq, &l.wk, &l.wv}); group({&l.wffn_gate, &l.wffn_up}); }
     size_t biggest = 0;
     for (const GlMatrix* m : model_.matrices(c)) biggest = std::max(biggest, m->bytes);
-    void* own = nullptr;
-    if (biggest > s.ws_pool_b) gl_ck(cudaMalloc(&own, biggest), "cudaMalloc(tile scratch)");
-    void* tmp = own ? own : s.ws_pool;
+    struct DevBuf {
+        void* p = nullptr;
+        ~DevBuf() noexcept { if (p) (void) cudaFree(p); }
+    } own;
+    if (biggest > s.ws_pool_b) gl_ck(cudaMalloc(&own.p, biggest), "cudaMalloc(tile scratch)");
+    void* tmp = own.p ? own.p : s.ws_pool;
     for (GlMatrix* m : model_.matrices(c)) {
         const bool quant = has_codec(m->ggml_type), bf16 = m->ggml_type == fnx::T_BF16, f16 = m->ggml_type == fnx::T_F16;
         if (m->tiled || std::find(mixed.begin(), mixed.end(), m) != mixed.end() || !(quant || bf16 || f16) || m->n_out % 16 != 0 || m->n_in % 256 != 0) continue;
@@ -651,7 +752,6 @@ void GlEngine::tile_weights(int c) {
         m->tiled = true;
     }
     gl_ck(cudaStreamSynchronize(s.stream), "tile sync");
-    if (own) gl_ck(cudaFree(own), "cudaFree(tile scratch)");
 #else
     (void) c;
 #endif
@@ -689,7 +789,7 @@ void* GlEngine::peer_slot(int c, const GlMatrix& m) const {
 }
 
 // The same for tiled matrices, on an FP16 input with ldx values per row. With `peer` (a peer_slot, one
-// matrix, up to 32 rows) the rows also go to the other card.
+// matrix, up to 32 rows) the rows also go to the other card and the last block raises the peer's single slot flag.
 void GlEngine::project_f16(int c, const __half* x, int ldx, int rows, std::initializer_list<Proj> ps, void* peer, bool half_out) {
 #if defined(FNX_HIP)
     auto& s = *cs_[c];
@@ -751,11 +851,13 @@ void GlEngine::project_f16(int c, const __half* x, int ldx, int rows, std::initi
                 else              launch(std::integral_constant<int, 4>{}, nt);
             };
             if (peer) {
+                const uint64_t next_tag = s.ar_tag + 1;
+                uint64_t* next_pflag = s.p2p_pflag + (next_tag & 1u) * kernels::P2P_BLKS;
                 const auto send = [&](auto tt) {
                     constexpr int TT = decltype(tt)::value;
                     with_codec(type, [&](auto codec) {
                         kernels::k_tiled_wmma<decltype(codec), TT, 1, true><<<tiles, 32 * kernels::column_waves<decltype(codec), TT, true>, 0, s.stream>>>(
-                            set, x, n_in, T, static_cast<uint4*>(peer));
+                            set, x, n_in, T, static_cast<uint4*>(peer), s.p2p_done, next_pflag, next_tag);
                     });
                 };
                 if (T <= 16) send(std::integral_constant<int, 1>{});
@@ -766,7 +868,7 @@ void GlEngine::project_f16(int c, const __half* x, int ldx, int rows, std::initi
         }
     }
 #else
-    (void) c; (void) x; (void) ldx; (void) rows; (void) ps; (void) half_out;
+    (void) c; (void) x; (void) ldx; (void) rows; (void) ps; (void) peer; (void) half_out;
 #endif
 }
 
@@ -787,7 +889,7 @@ void GlEngine::prefetch_ffn(int c, const Layer& l, bool wide) {
     for (const GlMatrix* m : {&l.wffn_gate, &l.wffn_up})
         kernels::k_prefetch<<<GROUPS, 128, 0, s.prep>>>(static_cast<const uint32_t*>(m->d_ptr), std::min(m->bytes, BYTES) / 128);
 #else
-    (void) c; (void) l;
+    (void) c; (void) l; (void) wide;
 #endif
 }
 
@@ -930,6 +1032,7 @@ void GlEngine::attend(int c, const __half* ck, const __half* cv, int pos0, int T
     } else
 #endif
     {
+        (void) map;
         kernels::k_gqa_attention_fp16_w32<<<dim3(n_head, T, splits), 32, 0, s.stream>>>(
             s.q, ck, cv, s.attn_out, s.gqa_split, pos0, kv_len, n_head, n_kv, sw_win, causal, scale, splits);
     }
@@ -952,6 +1055,42 @@ bool GlEngine::attend_block(int c, const __half* ck, const __half* cv, int pos0,
     return true;
 #else
     (void) c; (void) ck; (void) cv; (void) pos0; (void) T; (void) kv_len; (void) n_head; (void) n_kv; (void) sw_win; (void) causal; (void) gate; (void) map;
+    return false;
+#endif
+}
+
+void GlEngine::attend_q8(int c, const int8_t* ck, const __half* cks, const int8_t* cv, const __half* cvs,
+                         int pos0, int T, int kv_len, int n_head, int n_kv, bool causal, const kernels::RowMap& map) {
+    auto& s = *cs_[c];
+    const float scale  = 1.0f / std::sqrt((float) HD);
+    const int   splits = kernels::choose_gqa_splits(kv_len, T, n_head, s.wmma ? 16 : 1);
+#if defined(FNX_HIP)
+    if (s.wmma) {
+        kernels::k_attention_wmma_q8<1><<<dim3(n_head, (T + 15) / 16, splits), 32, 0, s.stream>>>(
+            s.q, ck, cks, cv, cvs, s.attn_out, s.gqa_split, pos0, T, kv_len, n_head, n_kv, causal, scale, splits, nullptr, nullptr, map);
+    } else
+#endif
+    {
+        (void) map;
+        kernels::k_gqa_attention_q8_w32<<<dim3(n_head, T, splits), 32, 0, s.stream>>>(
+            s.q, ck, cks, cv, cvs, s.attn_out, s.gqa_split, pos0, kv_len, n_head, n_kv, causal, scale, splits);
+    }
+    if (splits > 1) kernels::k_gqa_split_reduce<<<dim3(n_head, T), HD, 0, s.stream>>>(s.gqa_split, s.attn_out, n_head, splits, nullptr);
+}
+
+bool GlEngine::attend_block_q8(int c, const int8_t* ck, const __half* cks, const int8_t* cv, const __half* cvs,
+                               int pos0, int T, int kv_len, int n_head, int n_kv, bool causal, const float* gate, const kernels::RowMap& map) {
+#if defined(FNX_HIP)
+    auto& s = *cs_[c];
+    if (!s.wmma || T > MAX_VERIFY_B) return false;
+    const int blocks = (kv_len + 15) / 16 > ATTN_BLOCK_TILES ? ATTN_LONG_BLOCKS : 1;
+    kernels::k_attention_wmma_q8<ATTN_BLOCK_WAVES><<<dim3(n_head, (T + 15) / 16, blocks), 32 * ATTN_BLOCK_WAVES, 0, s.stream>>>(
+        s.q, ck, cks, cv, cvs, nullptr, s.gqa_split, pos0, T, kv_len, n_head, n_kv, causal, 1.0f / std::sqrt((float) HD), blocks * ATTN_BLOCK_WAVES,
+        gate, s.x_f16, map);
+    if (blocks > 1) kernels::k_gqa_split_reduce<<<dim3(n_head, T), HD, 0, s.stream>>>(s.gqa_split, s.x_f16, n_head, blocks, gate);
+    return true;
+#else
+    (void) c; (void) ck; (void) cks; (void) cv; (void) cvs; (void) pos0; (void) T; (void) kv_len; (void) n_head; (void) n_kv; (void) causal; (void) gate; (void) map;
     return false;
 #endif
 }
@@ -1063,8 +1202,8 @@ void GlEngine::run_target_forward(int c) {
 
     // Whether the matrix kernel in front of the coming fused AllReduce has sent the rows; if not, the AllReduce does.
     bool sent = false;
-    const auto send_to = [&](const GlMatrix& m) {
-        void* peer = fused && T > 1 ? peer_slot(c, m) : nullptr;
+    const auto send_to = [&](const GlMatrix& m, int rows) {
+        void* peer = fused && rows > 1 ? peer_slot(c, m) : nullptr;
         sent = peer != nullptr;
         return peer;
     };
@@ -1077,21 +1216,53 @@ void GlEngine::run_target_forward(int c) {
         allreduce_on(c, s.bus, branch, h.rows * N, h.half);
         gl_ck(cudaEventRecord(s.reduced[h.id], s.bus), "event(reduced)");
     };
+    // Build an inline TapSlice for the residual after layer `l` (fused into add_and_norm, avoiding cudaMemcpy2DAsync).
+    const auto make_tap = [&](const Part& h, int l) -> kernels::TapSlice {
+        kernels::TapSlice ts{};
+        if (!job_taps_ || !df.enabled) return ts;
+        for (int i = 0; i < DF_N_TAPS; ++i) {
+            if (df.target_layers[i] != l + 1) continue;
+            const int lo = std::max(i * N, c * DF_TAP_CARD), hi = std::min((i + 1) * N, (c + 1) * DF_TAP_CARD);
+            if (lo >= hi) continue;
+            ts.dst      = s.taps + (size_t) h.row * DF_TAP_CARD;
+            ts.res_i0   = (lo - i * N) >> 2;
+            ts.res_i1   = (hi - i * N) >> 2;
+            ts.dst_off4 = (lo - c * DF_TAP_CARD) >> 2;
+            return ts;
+        }
+        return ts;
+    };
+    // Fallback only if a GGUF lists the same layer more than once in target_layers (not the case for Muse-Glimmer).
+    const auto extra_tap = [&](const Part& h, int l) {
+        if (!job_taps_ || !df.enabled) return;
+        bool seen_one = false;
+        for (int i = 0; i < DF_N_TAPS; ++i) {
+            if (df.target_layers[i] != l + 1) continue;
+            const int lo = std::max(i * N, c * DF_TAP_CARD), hi = std::min((i + 1) * N, (c + 1) * DF_TAP_CARD);
+            if (lo >= hi) continue;
+            if (!seen_one) { seen_one = true; continue; }
+            gl_ck(cudaMemcpy2DAsync(s.taps + (size_t) h.row * DF_TAP_CARD + (lo - c * DF_TAP_CARD), (size_t) DF_TAP_CARD * sizeof(float),
+                                    s.res + (size_t) h.row * N + (lo - i * N), (size_t) N * sizeof(float),
+                                    (size_t) (hi - lo) * sizeof(float), (size_t) h.rows, cudaMemcpyDeviceToDevice, s.stream), "tap D2D");
+        }
+    };
     // Waits for the part's reduced branch, adds it to the residual and leaves the next stage's input in x_f16 (tiled weights)
     // or x_norm.
-    const auto add_and_norm = [&](const Part& h, const float* post_w, const float* next_w, bool f16) {
+    const auto add_and_norm = [&](const Part& h, const float* post_w, const float* next_w, bool f16, kernels::TapSlice tap = {}) {
+        float* res          = s.res + (size_t) h.row * N;
+        const float* branch = s.branch + (size_t) h.row * N;
 #if defined(FNX_HIP)
         if (fused) {
             const uint64_t tag = ++s.ar_tag;
             const auto launch = [&](auto half, auto pushed, auto* out) {
-                kernels::k_p2p_reduce_norm<decltype(half)::value, decltype(pushed)::value><<<T, 256, 0, s.stream>>>(s.branch, s.res, post_w, next_w, out,
-                    POST_NORM_EPS, arch.rms_eps, s.p2p_buf, s.p2p_peer, s.p2p_flag, s.p2p_pflag, P2P_SLOT_BYTES, tag, s.d_err);
+                kernels::k_p2p_reduce_norm<decltype(half)::value, decltype(pushed)::value><<<h.rows, 256, 0, s.stream>>>(branch, res, post_w, next_w, out,
+                    POST_NORM_EPS, arch.rms_eps, s.p2p_buf, s.p2p_peer, s.p2p_flag, s.p2p_pflag, P2P_SLOT_BYTES, tag, s.d_err, tap);
             };
             const auto by_mode = [&](auto* out) {
-                if (T == 1)       launch(std::false_type{}, std::integral_constant<int, 0>{}, out);
-                else if (!sent)   launch(std::true_type{}, std::integral_constant<int, 0>{}, out);
-                else if (T <= 16) launch(std::true_type{}, std::integral_constant<int, 1>{}, out);
-                else              launch(std::true_type{}, std::integral_constant<int, 2>{}, out);
+                if (h.rows == 1)       launch(std::false_type{}, std::integral_constant<int, 0>{}, out);
+                else if (!sent)        launch(std::true_type{}, std::integral_constant<int, 0>{}, out);
+                else if (h.rows <= 16) launch(std::true_type{}, std::integral_constant<int, 1>{}, out);
+                else                   launch(std::true_type{}, std::integral_constant<int, 2>{}, out);
             };
             if (f16) by_mode(s.x_f16);
             else     by_mode(s.x_norm);
@@ -1100,10 +1271,8 @@ void GlEngine::run_target_forward(int c) {
         }
 #endif
         if (pipelined) gl_ck(cudaStreamWaitEvent(s.stream, s.reduced[h.id], 0), "wait(reduced)");
-        float* res          = s.res + (size_t) h.row * N;
-        const float* branch = s.branch + (size_t) h.row * N;
         const auto launch = [&](auto* b, auto* out) {
-            kernels::k_residual_post_rmsnorm<<<h.rows, 256, 0, s.stream>>>(res, b, post_w, next_w, out, N, POST_NORM_EPS, arch.rms_eps);
+            kernels::k_residual_post_rmsnorm<<<h.rows, 256, 0, s.stream>>>(res, b, post_w, next_w, out, N, POST_NORM_EPS, arch.rms_eps, tap);
         };
         const auto from = [&](auto* b) { f16 ? launch(b, s.x_f16) : launch(b, s.x_norm); };
         h.half ? from(reinterpret_cast<const __half*>(branch)) : from(branch);
@@ -1119,25 +1288,23 @@ void GlEngine::run_target_forward(int c) {
         if (h.half) project_f16(c, s.x_f16, m.n_in, h.rows, {{&m, branch}}, nullptr, true);
         else        project_next(h, x, true, {{&m, branch}});
     };
-    // This card's columns of the residual after layer `l`, when the drafter reads that layer.
-    const auto tap = [&](const Part& h, int l) {
-        if (!job_taps_ || !df.enabled) return;
-        for (int i = 0; i < DF_N_TAPS; ++i) {
-            if (df.target_layers[i] != l + 1) continue;
-            const int lo = std::max(i * N, c * DF_TAP_CARD), hi = std::min((i + 1) * N, (c + 1) * DF_TAP_CARD);
-            if (lo >= hi) continue;
-            gl_ck(cudaMemcpy2DAsync(s.taps + (size_t) h.row * DF_TAP_CARD + (lo - c * DF_TAP_CARD), (size_t) DF_TAP_CARD * sizeof(float),
-                                    s.res + (size_t) h.row * N + (lo - i * N), (size_t) N * sizeof(float),
-                                    (size_t) (hi - lo) * sizeof(float), (size_t) h.rows, cudaMemcpyDeviceToDevice, s.stream), "tap D2D");
-        }
-    };
 
     const auto store_kv = [&](const Part& h, int l) {      // the keys and values alone, from x_f16
-        const auto& lw = cw.layers[l];
+        const auto& lw    = cw.layers[l];
+        const bool is_sw  = (arch.sw_pattern[l] != 0);
+        const int  pos0   = job_pos0_ + h.row;
         project_f16(c, s.x_f16, N, h.rows, {{&lw.wk, s.k}, {&lw.wv, s.v}});
-        kernels::k_qk_norm_rope_kv<<<dim3(N_KV_CARD, h.rows), HD / 2, 0, s.stream>>>(
-            nullptr, s.k, s.v, lw.q_norm, lw.k_norm, s.cache_k[l], s.cache_v[l], job_pos0_ + h.row, job_pos0_ + h.row,
-            N_HEAD_CARD, N_KV_CARD, HD, arch.rms_eps, arch.rope_base, arch.sw_pattern[l] != 0, true, map);
+        if (kv_mode_ == KvMode::Q8Full && !is_sw) {
+            kernels::k_qk_norm_nope_kv_q8<<<dim3(N_KV_CARD, h.rows), HD, 0, s.stream>>>(
+                nullptr, s.k, s.v, lw.q_norm, lw.k_norm,
+                s.cache_k_q8[l], s.cache_k_s[l], s.cache_v_q8[l], s.cache_v_s[l],
+                pos0, N_HEAD_CARD, N_KV_CARD, arch.rms_eps);
+        } else {
+            const int slot0 = is_sw ? (pos0 - swa_kv_.base) : pos0;
+            kernels::k_qk_norm_rope_kv<<<dim3(N_KV_CARD, h.rows), HD / 2, 0, s.stream>>>(
+                nullptr, s.k, s.v, lw.q_norm, lw.k_norm, s.cache_k[l], s.cache_v[l], pos0, slot0,
+                N_HEAD_CARD, N_KV_CARD, HD, arch.rms_eps, arch.rope_base, is_sw, true, map);
+        }
     };
     // With `normed`, x_f16 holds the stage's input already.
     const auto attention_stage = [&](const Part& h, int l, bool normed = false) {
@@ -1149,35 +1316,37 @@ void GlEngine::run_target_forward(int c) {
 
         if (normed) {
         } else if (l == 0) {
-            kernels::k_rmsnorm<<<R, 256, 0, s.stream>>>(s.res + (size_t) h.row * N, lw.attn_norm, s.x_norm, N, arch.rms_eps);
+            if (lw.wq.tiled) kernels::k_rmsnorm<__half><<<R, 256, 0, s.stream>>>(s.res + (size_t) h.row * N, lw.attn_norm, s.x_f16, N, arch.rms_eps);
+            else             kernels::k_rmsnorm<<<R, 256, 0, s.stream>>>(s.res + (size_t) h.row * N, lw.attn_norm, s.x_norm, N, arch.rms_eps);
         } else {
-            add_and_norm(h, cw.layers[l - 1].post_ffw_norm, lw.attn_norm, lw.wq.tiled);
-            tap(h, l - 1);
+            add_and_norm(h, cw.layers[l - 1].post_ffw_norm, lw.attn_norm, lw.wq.tiled, make_tap(h, l - 1));
+            extra_tap(h, l - 1);
         }
-        project_next(h, s.x_norm, l > 0, {{&lw.wq, s.q}, {&lw.wk, s.k}, {&lw.wv, s.v}, {&lw.wgate, s.attn_gate}});
+        project_next(h, s.x_norm, true, {{&lw.wq, s.q}, {&lw.wk, s.k}, {&lw.wv, s.v}, {&lw.wgate, s.attn_gate}});
         if (fused) prefetch_ffn(c, lw, !is_sw && pos0 > 8192);
 
         if (kv_mode_ == KvMode::Q8Full && !is_sw) {
-            const int splits = kernels::choose_gqa_splits(pos0 + R, R, N_HEAD_CARD, 1);
             kernels::k_qk_norm_nope_kv_q8<<<dim3(N_HEAD_CARD + N_KV_CARD, R), HD, 0, s.stream>>>(
                 s.q, s.k, s.v, lw.q_norm, lw.k_norm,
                 s.cache_k_q8[l], s.cache_k_s[l], s.cache_v_q8[l], s.cache_v_s[l],
                 pos0, N_HEAD_CARD, N_KV_CARD, arch.rms_eps);
-            kernels::k_gqa_attention_q8_w32<<<dim3(N_HEAD_CARD, R, splits), 32, 0, s.stream>>>(
-                s.q, s.cache_k_q8[l], s.cache_k_s[l], s.cache_v_q8[l], s.cache_v_s[l],
-                s.attn_out, s.gqa_split, pos0, pos0 + R,
-                N_HEAD_CARD, N_KV_CARD, true, 1.0f / std::sqrt((float) HD), splits);
-            if (splits > 1) kernels::k_gqa_split_reduce<<<dim3(N_HEAD_CARD, R), HD, 0, s.stream>>>(s.gqa_split, s.attn_out, N_HEAD_CARD, splits, nullptr);
-        } else {
-            kernels::k_qk_norm_rope_kv<<<dim3(N_HEAD_CARD + N_KV_CARD, R), HD / 2, 0, s.stream>>>(
-                s.q, s.k, s.v, lw.q_norm, lw.k_norm, s.cache_k[l], s.cache_v[l], pos0, pos0,
-                N_HEAD_CARD, N_KV_CARD, HD, arch.rms_eps, arch.rope_base, is_sw, true, map);
-            if (lw.wo.tiled && R <= MAX_VERIFY_B && attend_block(c, s.cache_k[l], s.cache_v[l], pos0, R, pos0 + R, N_HEAD_CARD, N_KV_CARD, sw_win, true, s.attn_gate, map)) {
-                project_f16(c, s.x_f16, lw.wo.n_in, R, {{&lw.wo, s.branch + (size_t) h.row * N}}, send_to(lw.wo));
+            if (lw.wo.tiled && R <= MAX_VERIFY_B && attend_block_q8(c, s.cache_k_q8[l], s.cache_k_s[l], s.cache_v_q8[l], s.cache_v_s[l], pos0, R, pos0 + R, N_HEAD_CARD, N_KV_CARD, true, s.attn_gate, map)) {
+                project_f16(c, s.x_f16, lw.wo.n_in, R, {{&lw.wo, s.branch + (size_t) h.row * N}}, send_to(lw.wo, R));
                 reduce(h);
                 return;
             }
-            attend(c, s.cache_k[l], s.cache_v[l], pos0, R, pos0 + R, N_HEAD_CARD, N_KV_CARD, sw_win, true, map);
+            attend_q8(c, s.cache_k_q8[l], s.cache_k_s[l], s.cache_v_q8[l], s.cache_v_s[l], pos0, R, pos0 + R, N_HEAD_CARD, N_KV_CARD, true, map);
+        } else {
+            const int slot0 = is_sw ? (pos0 - swa_kv_.base) : pos0;
+            kernels::k_qk_norm_rope_kv<<<dim3(N_HEAD_CARD + N_KV_CARD, R), HD / 2, 0, s.stream>>>(
+                s.q, s.k, s.v, lw.q_norm, lw.k_norm, s.cache_k[l], s.cache_v[l], pos0, slot0,
+                N_HEAD_CARD, N_KV_CARD, HD, arch.rms_eps, arch.rope_base, is_sw, true, map);
+            if (lw.wo.tiled && R <= MAX_VERIFY_B && attend_block(c, s.cache_k[l], s.cache_v[l], slot0, R, slot0 + R, N_HEAD_CARD, N_KV_CARD, sw_win, true, s.attn_gate, map)) {
+                project_f16(c, s.x_f16, lw.wo.n_in, R, {{&lw.wo, s.branch + (size_t) h.row * N}}, send_to(lw.wo, R));
+                reduce(h);
+                return;
+            }
+            attend(c, s.cache_k[l], s.cache_v[l], slot0, R, slot0 + R, N_HEAD_CARD, N_KV_CARD, sw_win, true, map);
         }
 
         const int gate_blocks = (R * Q_DIM_CARD / 4 + 255) / 256;
@@ -1191,7 +1360,7 @@ void GlEngine::run_target_forward(int c) {
         add_and_norm(h, lw.post_attn_norm, lw.ffn_norm, lw.wffn_gate.tiled);
 #if defined(FNX_HIP)
         if (h.rows <= MAX_VERIFY_B && can_fuse_ffn(lw)) {
-            fused_ffn(c, lw, N, FF_CARD, h.rows, s.branch + (size_t) h.row * N, send_to(lw.wffn_down));
+            fused_ffn(c, lw, N, FF_CARD, h.rows, s.branch + (size_t) h.row * N, send_to(lw.wffn_down, h.rows));
             reduce(h);
             return;
         }
@@ -1218,7 +1387,7 @@ void GlEngine::run_target_forward(int c) {
 
     // Of a prompt's last layer only the last row is read, and only where the prompt ends; the other rows leave their keys and values.
     const GlLayerW& top = cw.layers[NL - 1];
-    const bool trim = pipelined && !job_all_logits_ && kv_mode_ == KvMode::Fp16 && top.wq.tiled && top.wk.tiled && top.wv.tiled && top.wgate.tiled &&
+    const bool trim = T >= 2 && !job_all_logits_ && top.wq.tiled && top.wk.tiled && top.wv.tiled && top.wgate.tiled &&
                       !(job_taps_ && df.enabled && std::find(std::begin(df.target_layers), std::end(df.target_layers), NL) != std::end(df.target_layers));
     const auto fetch = [&](int slot, int l) {
         if (!ahead || l >= NL) return;
@@ -1243,8 +1412,8 @@ void GlEngine::run_target_forward(int c) {
     if (trim) {
         use_weights(c, ATTN_SLOT);
         for (int i = 0; i < n_parts; ++i) {
-            add_and_norm(parts[i], cw.layers[NL - 2].post_ffw_norm, top.attn_norm, true);
-            tap(parts[i], NL - 2);
+            add_and_norm(parts[i], cw.layers[NL - 2].post_ffw_norm, top.attn_norm, true, make_tap(parts[i], NL - 2));
+            extra_tap(parts[i], NL - 2);
             store_kv(parts[i], NL - 1);
         }
         if (job_logits_) {
@@ -1260,8 +1429,8 @@ void GlEngine::run_target_forward(int c) {
     s.cur_slot = FFN_SLOT;
     if (!trim || job_logits_) {
         for (int i = 0; i < n_parts; ++i) {   // the output head reads the last part's rows from x_norm
-            add_and_norm(parts[i], top.post_ffw_norm, cw.output_norm, false);
-            tap(parts[i], NL - 1);
+            add_and_norm(parts[i], top.post_ffw_norm, cw.output_norm, false, make_tap(parts[i], NL - 1));
+            extra_tap(parts[i], NL - 1);
         }
     }
 
@@ -1271,6 +1440,19 @@ void GlEngine::run_target_forward(int c) {
         project(c, logit_x, logit_rows, false, {{&cw.output_weight, s.logits}});
         kernels::k_softcap_scale<<<(((logit_rows * VOCAB_CARD + 3) >> 2) + 255) / 256, 256, 0, s.stream>>>(
             s.logits, logit_rows * VOCAB_CARD, arch.logit_scale, arch.logit_softcap);
+
+        if (job_pen_gpu_) {
+            kernels::PenPlan pp{};
+            for (int r = 0; r < T; ++r) {
+                pp.token[r]  = plan_.token[r];
+                pp.parent[r] = plan_.parent[r];
+                pp.at[r]     = plan_.at[r];
+            }
+            kernels::k_apply_penalties<<<logit_rows, 256, 0, s.stream>>>(
+                s.logits, host_pen_ids_, job_pen_len_, pp, job_pen_sp_.repeat_last_n,
+                job_pen_sp_.repeat_penalty, job_pen_sp_.presence_penalty, job_pen_sp_.frequency_penalty,
+                VOCAB_CARD, c * VOCAB_CARD);
+        }
 
         kernels::k_argmax_local<<<logit_rows, 256, 0, s.stream>>>(
             s.logits, reinterpret_cast<kernels::DraftCand*>(host_out_[c]->argmax), VOCAB_CARD, c * VOCAB_CARD);
@@ -1304,9 +1486,25 @@ void GlEngine::run_draft_ingest_taps(int c) {
     if (job_move_) {
         kernels::RowMoves m;
         for (int r = commit_row_; m.n < T; r = plan_.parent[r]) m.from[T - 1 - m.n++] = (int8_t) r;
-        const size_t stride = (size_t) (s.cache_k[1] - s.cache_k[0]);   // FP16 KV: every layer has the same size
-        kernels::k_move_kv_rows<<<NL * N_KV_CARD, HD, 0, s.stream>>>(s.cache_k[0], s.cache_v[0], stride, N_KV_CARD, df_pos, m);
-        if (!model_.has_dflash()) return;
+        const auto& arch = model_.arch();
+        if (arch.n_sw_layers > 0) {
+            kernels::k_move_kv_rows<<<arch.n_sw_layers * N_KV_CARD, HD, 0, s.stream>>>(
+                s.swa_k0, s.swa_v0, s.swa_stride, N_KV_CARD, df_pos - swa_kv_.base, m);
+        }
+        if (arch.n_full_layers > 0) {
+            if (kv_mode_ == KvMode::Q8Full) {
+                kernels::k_move_kv_rows_q8<<<arch.n_full_layers * N_KV_CARD, HD, 0, s.stream>>>(
+                    s.full_q8_base, s.full_q8_ks_off, s.full_q8_v_off, s.full_q8_vs_off,
+                    s.full_q8_layer_bytes, N_KV_CARD, df_pos, m);
+            } else {
+                kernels::k_move_kv_rows<<<arch.n_full_layers * N_KV_CARD, HD, 0, s.stream>>>(
+                    s.full_k0, s.full_v0, s.full_stride, N_KV_CARD, df_pos, m);
+            }
+        }
+        if (!model_.has_dflash()) {
+            gl_ck(cudaGetLastError(), "ingest move kernel launch");
+            return;
+        }
         kernels::k_move_rows<<<(DF_TAP_CARD / 4 + 255) / 256, 256, 0, s.stream>>>(s.taps, DF_TAP_CARD, m);
     }
     const auto project_taps = [&](int row, int rows, float* ctx) {
@@ -1332,6 +1530,7 @@ void GlEngine::run_draft_ingest_taps(int c) {
             store_kv(row, rows, s.df_ctx);
         }
         if (!s.slot[s.cur_slot].have.empty()) release_weights(c);
+        gl_ck(cudaGetLastError(), "ingest kernel launch");
         return;
     }
     // A long chunk: while the AllReduce of one part runs on `bus`, the next one is projected. The contexts lie in `branch`.
@@ -1354,6 +1553,7 @@ void GlEngine::run_draft_ingest_taps(int c) {
     }
     finish_part(n_parts - 1);
     if (!s.slot[s.cur_slot].have.empty()) release_weights(c);
+    gl_ck(cudaGetLastError(), "ingest kernel launch");
 }
 
 void GlEngine::run_draft_propose(int c) {
@@ -1411,10 +1611,11 @@ void GlEngine::run_draft_propose(int c) {
         kernels::k_rmsnorm<<<M, 256, 0, s.stream>>>(s.df_x, next_norm, s.df_norm, H, df.rms_eps);
     };
 
-    kernels::k_rmsnorm<<<M, 256, 0, s.stream>>>(s.df_x, cw.df_layers[0].attn_norm, s.df_norm, H, df.rms_eps);
+    if (fused) kernels::k_rmsnorm_dual<<<M, 256, 0, s.stream>>>(s.df_x, cw.df_layers[0].attn_norm, s.df_norm, s.x_f16, H, df.rms_eps);
+    else       kernels::k_rmsnorm<<<M, 256, 0, s.stream>>>(s.df_x, cw.df_layers[0].attn_norm, s.df_norm, H, df.rms_eps);
     for (int l = 0; l < DF_NL; ++l) {
         const auto& dl = cw.df_layers[l];
-        conv_in(dl.attn_conv_proj, dl.attn_conv_base, fused && l > 0, {{&dl.wq, s.q}, {&dl.wk, s.k}, {&dl.wv, s.v}});
+        conv_in(dl.attn_conv_proj, dl.attn_conv_base, fused, {{&dl.wq, s.q}, {&dl.wk, s.k}, {&dl.wv, s.v}});
 
         void* peer = nullptr;
         kernels::k_qk_norm_rope_kv<<<dim3(DF_N_HEAD_CARD + DF_N_KV_CARD, M), DF_HD / 2, 0, s.stream>>>(
@@ -1459,6 +1660,33 @@ void GlEngine::run_draft_propose(int c) {
     const float noise_weight = DRAFT_NOISE * job_draw_.temperature;
     if (job_draw_.noise)
         kernels::k_add_noise<<<dim3((width + 255) / 256, DF_DRAFT_K), 256, 0, s.stream>>>(s.logits, cw.df_head_ids, *job_draw_.noise, job_draw_.pos, noise_weight, width, c * width);
+
+#if defined(FNX_HIP)
+    if (peer_on_ && NCARD == 2) {
+        // GPU-side P2P merge + selector in a single stream sync: eliminates the GPU -> CPU -> GPU roundtrip.
+        // s.df_prep is dead after the 5-layer loop and holds local top-16 candidates in VRAM (no host-pinned GPU reads).
+        kernels::DraftCand* local_topk = reinterpret_cast<kernels::DraftCand*>(s.df_prep);
+        kernels::k_topk16_local<<<DF_DRAFT_K, 256, 0, s.stream>>>(s.logits, local_topk, width, c * width);
+        const uint64_t tag = ++s.ar_tag;
+        if (c == 1) {
+            kernels::k_p2p_push_df_topk<<<1, 256, 0, s.stream>>>(
+                local_topk, s.p2p_peer, s.p2p_pflag, P2P_SLOT_BYTES, tag, s.d_err);
+            finish_job(c);
+            return;
+        }
+        project_drafts(true, cw.df_sel_hidden, s.df_gate);
+        const TokenNoise noise = job_draw_.noise ? *job_draw_.noise : TokenNoise{};
+        kernels::k_dflash_merge_p2p<<<DF_DRAFT_K, 32, 0, s.stream>>>(
+            local_topk, s.p2p_buf, cw.df_head_ids_all, s.df_merged_dev,
+            &host_out_[0]->draft.id[0][0], job_draw_.noise != nullptr, noise, job_draw_.pos, noise_weight,
+            s.p2p_flag, P2P_SLOT_BYTES, tag, s.d_err);
+        kernels::k_dflash_pairs<<<DF_DRAFT_K, 32 * DF_SEL_TOPK, 0, s.stream>>>(
+            cw.df_sel_pred, cw.df_sel_succ, s.df_merged_dev, s.df_gate, &host_out_[0]->draft.score[0][0][0], job_anchor_);
+        finish_job(c);
+        return;
+    }
+#endif
+
     kernels::k_topk16_local<<<DF_DRAFT_K, 256, 0, s.stream>>>(
         s.logits, reinterpret_cast<kernels::DraftCand*>(host_out_[c]->df_topk), width, c * width);
 
@@ -1491,6 +1719,7 @@ void GlEngine::run_draft_propose(int c) {
         }
         kernels::k_dflash_pairs<<<DF_DRAFT_K, 32 * DF_SEL_TOPK, 0, s.stream>>>(
             cw.df_sel_pred, cw.df_sel_succ, reinterpret_cast<const kernels::DraftCand*>(out.df_merged), s.df_gate, &out.draft.score[0][0][0], job_anchor_);
+        gl_ck(cudaGetLastError(), "df selector launch");
         gl_ck(cudaStreamSynchronize(s.stream), "df selector sync");
     }
 }
@@ -1504,7 +1733,8 @@ void GlEngine::load_embeddings(const int32_t* tokens, int rows) {
 int GlEngine::eval_prompt(const std::vector<int>& tokens,
                           const std::atomic<bool>& cancel_flag,
                           const std::function<void(int, int)>& on_progress,
-                          int* out_processed) {
+                          int* out_processed,
+                          bool compute_logits) {
     const int total = (int) tokens.size();
     if (total == 0) {
         if (out_processed) *out_processed = 0;
@@ -1515,9 +1745,14 @@ int GlEngine::eval_prompt(const std::vector<int>& tokens,
     }
 
     int reused = 0;
-    const int max_common = std::min((int) history_.size(), total - 1);
+    const int max_common = std::min((int) history_.size(), compute_logits ? total - 1 : total);
     while (reused < max_common && history_[reused] == tokens[reused]) ++reused;
-    if (model_.has_dflash()) reused = df_kv_.go_back(reused, model_.df_arch().sliding_window);
+    for (;;) {
+        const int prev = reused;
+        if (model_.has_dflash()) reused = df_kv_.go_back(reused, model_.df_arch().sliding_window);
+        reused = swa_kv_.go_back(reused, model_.arch().sliding_window);
+        if (reused == prev) break;
+    }
 
     pos_    = reused;
     df_pos_ = reused;
@@ -1531,14 +1766,18 @@ int GlEngine::eval_prompt(const std::vector<int>& tokens,
         const int chunk = std::min(PREFILL_CHUNK, total - done);
         const bool is_last = (done + chunk == total);
 
+        make_swa_room(chunk);
         load_embeddings(tokens.data() + done, chunk);
         job_B_          = chunk;
         job_pos0_       = pos_;
-        job_logits_     = is_last;
+        job_logits_     = is_last && compute_logits;
         job_all_logits_ = false;
-        job_need_       = is_last ? Logits::All : Logits::Best;
+        job_need_       = (is_last && compute_logits) ? Logits::All : Logits::Best;
         job_taps_       = model_.has_dflash();
+        job_pen_gpu_    = false;
         dispatch_job(JobKind::TargetForward);
+
+        if (cancel_flag.load(std::memory_order_acquire)) break;
 
         if (model_.has_dflash()) {
             make_draft_room(chunk);
@@ -1553,12 +1792,14 @@ int GlEngine::eval_prompt(const std::vector<int>& tokens,
         if (on_progress) on_progress(done, total);
     }
 
+    if (!compute_logits) sync();
     if (out_processed) *out_processed = done;
     return reused;
 }
 
 const float* GlEngine::forward_one(int token_id, bool compute_logits) {
     if (pos_ >= max_ctx_) throw std::runtime_error("forward_one: context full");
+    make_swa_room(1);
     load_embeddings(&token_id, 1);
     job_B_          = 1;
     job_pos0_       = pos_;
@@ -1566,6 +1807,7 @@ const float* GlEngine::forward_one(int token_id, bool compute_logits) {
     job_all_logits_ = false;
     job_need_       = compute_logits ? Logits::All : Logits::Best;
     job_taps_       = model_.has_dflash();
+    job_pen_gpu_    = false;
     dispatch_job(JobKind::TargetForward);
 
     if (model_.has_dflash()) {
@@ -1596,7 +1838,7 @@ const DraftTable& GlEngine::draft_propose(int32_t anchor_tok, const Draw& draw) 
     return host_out_[0]->draft;
 }
 
-bool GlEngine::can_verify_alternatives() const { return cs_[0]->wmma && kv_mode_ == KvMode::Fp16; }
+bool GlEngine::can_verify_alternatives() const { return cs_[0]->wmma; }
 
 void GlEngine::verify_batch(const int32_t* token_ids, int B, Logits need) {
     if (B <= 0 || B > MAX_VERIFY_B) throw std::runtime_error("verify_batch: invalid B");
@@ -1612,6 +1854,7 @@ void GlEngine::verify(const VerifyPlan& plan, Logits need) {
     if (!plan.chain() && !can_verify_alternatives()) throw std::runtime_error("verify: alternatives are not supported here");
 
     plan_ = plan;
+    make_swa_room(B);
     load_embeddings(plan.token, B);
     job_B_          = B;
     job_pos0_       = pos_;
@@ -1620,8 +1863,59 @@ void GlEngine::verify(const VerifyPlan& plan, Logits need) {
     job_need_       = need;
     job_taps_       = model_.has_dflash();
     job_branched_   = !plan.chain();
+    job_pen_gpu_    = false;
+    verify_pen_gpu_ = false;
     dispatch_job(JobKind::TargetForward);
     job_branched_   = false;
+
+    for (int r = 0; r < B; ++r) {
+        HostCand best = host_out_[0]->argmax[r];
+        for (int c = 1; c < NCARD; ++c) {
+            const HostCand cand = host_out_[c]->argmax[r];
+            if (cand.score > best.score || (cand.score == best.score && cand.id < best.id)) {
+                best = cand;
+            }
+        }
+        verify_argmax_id_[r] = best.id;
+    }
+}
+
+void GlEngine::verify_for(const VerifyPlan& plan, const SampleParams& sp, const int* prefix_ids, int n_prefix) {
+    const bool penalties = sp.repeat_penalty != 1.0f || sp.presence_penalty != 0.0f || sp.frequency_penalty != 0.0f;
+    const bool can_gpu_pen = penalties && sp.repeat_last_n >= 0 && sp.repeat_last_n <= kernels::PEN_MAX_HIST &&
+                             (sp.temperature <= 0.0f || (sp.top_k > 0 && sp.top_k <= SAMPLE_TOPK));
+    if (!can_gpu_pen) {
+        verify(plan, verify_logits_for(sp));
+        return;
+    }
+    const int B = plan.rows;
+    if (B <= 0 || B > MAX_VERIFY_B) throw std::runtime_error("verify: invalid plan");
+    if (pos_ + *std::max_element(plan.at, plan.at + B) + 1 > max_ctx_) throw std::runtime_error("verify: context full");
+    if (!plan.chain() && !can_verify_alternatives()) throw std::runtime_error("verify: alternatives are not supported here");
+
+    const int n_copy = (prefix_ids && n_prefix > 0 && sp.repeat_last_n > 0)
+                           ? std::min(n_prefix, sp.repeat_last_n)
+                           : 0;
+    if (n_copy > 0) {
+        std::memcpy(host_pen_ids_, prefix_ids + (n_prefix - n_copy), (size_t) n_copy * sizeof(int32_t));
+    }
+    plan_ = plan;
+    make_swa_room(B);
+    load_embeddings(plan.token, B);
+    job_B_          = B;
+    job_pos0_       = pos_;
+    job_logits_     = true;
+    job_all_logits_ = true;
+    job_need_       = Logits::Candidates;
+    job_taps_       = model_.has_dflash();
+    job_branched_   = !plan.chain();
+    job_pen_gpu_    = true;
+    job_pen_len_    = n_copy;
+    job_pen_sp_     = sp;
+    dispatch_job(JobKind::TargetForward);
+    job_branched_   = false;
+    job_pen_gpu_    = false;
+    verify_pen_gpu_ = true;
 
     for (int r = 0; r < B; ++r) {
         HostCand best = host_out_[0]->argmax[r];
@@ -1723,37 +2017,31 @@ int sample_from_candidates(const std::vector<std::pair<float, int>>& cands, cons
     return cands[best].second;
 }
 
-int sample_from_logits(const float* logits, std::vector<float>& buf,
+int sample_from_logits(const float* logits, std::vector<float>& buf, std::vector<int32_t>& pen_counts,
                        const SampleParams& sp, const std::vector<int>& history,
                        const TokenNoise& noise) {
     const bool has_pen = (sp.repeat_penalty != 1.0f || sp.presence_penalty != 0.0f ||
                           sp.frequency_penalty != 0.0f);
-    if (has_pen && !history.empty()) {
+    if (has_pen && !history.empty() && sp.repeat_last_n > 0) {
         std::memcpy(buf.data(), logits, (size_t) VOCAB * sizeof(float));
         logits = buf.data();
         const int start = std::max(0, (int) history.size() - sp.repeat_last_n);
-        std::vector<int> counts;
         std::vector<int> seen;
-        seen.reserve(history.size() - start);
+        seen.reserve((size_t) ((int) history.size() - start));
         for (int i = start; i < (int) history.size(); ++i) {
             const int id = history[i];
             if (id < 0 || id >= VOCAB) continue;
-            auto it = std::find(seen.begin(), seen.end(), id);
-            if (it == seen.end()) {
-                seen.push_back(id);
-                counts.push_back(1);
-            } else {
-                counts[it - seen.begin()]++;
-            }
+            if (pen_counts[(size_t) id]++ == 0) seen.push_back(id);
         }
-        for (size_t i = 0; i < seen.size(); ++i) {
-            const int id = seen[i];
-            float v = buf[id];
+        for (int id : seen) {
+            const int cnt = pen_counts[(size_t) id];
+            pen_counts[(size_t) id] = 0;
+            float v = buf[(size_t) id];
             if (sp.repeat_penalty != 1.0f) {
                 v = (v > 0.0f) ? (v / sp.repeat_penalty) : (v * sp.repeat_penalty);
             }
-            v -= sp.presence_penalty + sp.frequency_penalty * (float) counts[i];
-            buf[id] = v;
+            v -= sp.presence_penalty + sp.frequency_penalty * (float) cnt;
+            buf[(size_t) id] = v;
         }
     }
 
@@ -1769,14 +2057,20 @@ int sample_from_logits(const float* logits, std::vector<float>& buf,
 
 int GlEngine::sample(const SampleParams& sp, const std::vector<int>& history,
                      const TokenNoise& noise) const {
-    return sample_from_logits(host_logits_, sample_buf_, sp, history, noise);
+    return sample_from_logits(host_logits_, sample_buf_, pen_counts_, sp, history, noise);
 }
 
 int GlEngine::verify_sample(int row, const SampleParams& sp, const std::vector<int>& history, const TokenNoise& noise) const {
-    const bool pure_greedy = (sp.temperature <= 0.0f && sp.repeat_penalty == 1.0f &&
-                              sp.presence_penalty == 0.0f && sp.frequency_penalty == 0.0f);
+    SampleParams eff = sp;
+    if (verify_pen_gpu_) {
+        eff.repeat_penalty = 1.0f;
+        eff.presence_penalty = 0.0f;
+        eff.frequency_penalty = 0.0f;
+    }
+    const bool pure_greedy = (eff.temperature <= 0.0f && eff.repeat_penalty == 1.0f &&
+                              eff.presence_penalty == 0.0f && eff.frequency_penalty == 0.0f);
     if (pure_greedy) return verify_argmax_id_[row];
-    if (logits_for(sp) == Logits::Candidates) {
+    if (logits_for(eff) == Logits::Candidates) {
         std::vector<std::pair<float, int>> c;
         c.reserve((size_t) NCARD * SAMPLE_TOPK);
         bool complete = true;
@@ -1787,10 +2081,10 @@ int GlEngine::verify_sample(int row, const SampleParams& sp, const std::vector<i
         }
         if (complete) {
             std::sort(c.begin(), c.end(), [](const auto& a, const auto& b) { return a.first > b.first; });
-            size_t keep = std::min(c.size(), (size_t) sp.top_k);
-            while (keep > 1 && c[keep - 1].first < c[0].first - 20.0f * sp.temperature) --keep;
+            size_t keep = std::min(c.size(), (size_t) eff.top_k);
+            while (keep > 1 && c[keep - 1].first < c[0].first - 20.0f * eff.temperature) --keep;
             c.resize(keep);
-            return sample_from_candidates(c, sp, noise, history.size());
+            return sample_from_candidates(c, eff, noise, history.size());
         }
         for (int k = 0; k < NCARD; ++k) {       // the pass has left its logits on the cards
             gl_ck(cudaSetDevice(cs_[k]->dev), "cudaSetDevice");
@@ -1798,7 +2092,7 @@ int GlEngine::verify_sample(int row, const SampleParams& sp, const std::vector<i
                              (size_t) VOCAB_CARD * sizeof(float), cudaMemcpyDeviceToHost), "logits row");
         }
     }
-    return sample_from_logits(verify_logits(row), sample_buf_, sp, history, noise);
+    return sample_from_logits(verify_logits(row), sample_buf_, pen_counts_, eff, history, noise);
 }
 
 RowBest GlEngine::verify_best(int row, float temperature) const {

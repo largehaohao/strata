@@ -37,20 +37,25 @@ int g_fail = 0;
 
 void test_tp_geometry() {
     using namespace fnx::gl;
-    CHECK(NCARD == 2);
+    CHECK(NCARD == 2 || NCARD == 4);
     CHECK(N == 6656 && (N % 256) == 0);
-    CHECK(FF == 19968 && FF_CARD == 9984 && (FF_CARD % 256) == 0);
-    CHECK(N_HEAD == 32 && N_HEAD_CARD == 16);
+    CHECK(FF == 19968 && FF_CARD == FF / NCARD && (FF_CARD % 256) == 0);
+    CHECK(N_HEAD == 32 && N_HEAD_CARD == N_HEAD / NCARD);
     CHECK(N_KV == 2 && N_KV_CARD == 1 && KV_SHARDED);
-    CHECK(Q_DIM_CARD == 2048 && (Q_DIM_CARD % 256) == 0);
+    CHECK(Q_DIM_CARD == N_HEAD_CARD * HD && (Q_DIM_CARD % 256) == 0);
     CHECK(KV_DIM_CARD == 128);
-    CHECK(VOCAB == 202048 && VOCAB_CARD == 101024);
+    CHECK(VOCAB == 202048 && VOCAB_CARD == VOCAB / NCARD);
     CHECK_NEAR(POST_NORM_EPS, 1e-8f, 1e-12f);
+    for (int c = 0; c < NCARD; ++c) {
+        const int expect_kv = (c * N_KV) / NCARD;
+        CHECK(kv_head_start(c) == expect_kv);
+        CHECK(kv_head_start(c) >= 0 && kv_head_start(c) < N_KV);
+    }
 
     // DFlash-2 geometry
-    CHECK(DF_NL == 5 && DF_N == 6656 && DF_FF_CARD == 9984);
-    CHECK(DF_N_HEAD_CARD == 16 && DF_N_KV_CARD == 4);
-    CHECK(DF_TAP_DIM == 33280 && DF_TAP_CARD == 16640 && (DF_TAP_CARD % 256) == 0);
+    CHECK(DF_NL == 5 && DF_N == 6656 && DF_FF_CARD == DF_FF / NCARD);
+    CHECK(DF_N_HEAD_CARD == DF_N_HEAD / NCARD && DF_N_KV_CARD == DF_N_KV / NCARD);
+    CHECK(DF_TAP_DIM == 33280 && DF_TAP_CARD == DF_TAP_DIM / NCARD && (DF_TAP_CARD % 256) == 0);
     CHECK(DF_BLOCK_SIZE == 16 && DF_DRAFT_K == 15);
     CHECK(DF_CONV_PROJ == 1664);
 
@@ -455,6 +460,62 @@ void test_hints() {
     // A new conversation forgets both.
     hints.start({1, 2, 3});
     CHECK(!look(again, 1).old && look(path, 2).pairs == 0);
+    // Out-of-bounds / negative token IDs never corrupt the open-addressing table.
+    hints.add(-1);
+    hints.add(VOCAB);
+    hints.add(0x7fffffff);
+    const int32_t bad_path[] = {-1, 2};
+    CHECK(look(bad_path, 2).pairs == 0);
+    hints.reset();
+    CHECK(look(path, 2).pairs == 0);
+}
+
+void test_swa_window() {
+    using namespace fnx::gl;
+    const int win = 2048;
+    CHECK(swa_kv_rows(win, 4096) == kv_rows(4096));
+    CHECK(swa_kv_rows(win, 262144) == win + SWA_KV_SPARE);
+    CHECK(swa_kv_rows(win, 262144) % 16 == 0);
+
+    SwaWindow swa{swa_kv_rows(win, 262144), 0};
+    int pos = 0;
+    while (pos < 65536) {
+        const int chunk = std::min(PREFILL_CHUNK, 65536 - pos);
+        const int sh = swa.shift_for(pos, chunk);
+        CHECK(sh % 16 == 0);
+        swa.base += sh;
+        CHECK(pos - swa.base >= 0 && pos + chunk - swa.base <= swa.rows);
+        if (swa.base > 0) CHECK(pos - swa.base >= win);
+        pos += chunk;
+    }
+    CHECK(swa.base > 0);
+    // Rewind within the retained window stays exact.
+    const int ok_reused = swa.base + win + 128;
+    CHECK(swa.go_back(ok_reused, win) == ok_reused);
+    CHECK(swa.base > 0);
+    // Rewind past the shifted base resets cleanly to 0 rather than attending to dropped keys.
+    const int too_far = swa.base + win - 1;
+    DraftWindow df{df_kv_rows(2048, 262144), swa.base};
+    int reused = too_far;
+    for (;;) {
+        const int prev = reused;
+        reused = df.go_back(reused, 2048);
+        reused = swa.go_back(reused, win);
+        if (reused == prev) break;
+    }
+    CHECK(reused == 0 && swa.base == 0 && df.base == 0);
+}
+
+void test_bf16_round() {
+    using namespace fnx::gl;
+    // Large values > 65504 stay finite in BF16 (no FP16 overflow during P2P AllReduce).
+    const float big = 70000.0f;
+    const float rbig = bf16_round_f32(big);
+    CHECK(std::isfinite(rbig) && std::fabs(rbig - big) <= 512.0f);
+    // Symmetric rounding: bf16(a) + bf16(b) == bf16(b) + bf16(a)
+    const float a = 123.456789f, b = -98765.4321f;
+    CHECK(bf16_round_f32(a) == bf16_to_f32(f32_to_bf16(a)));
+    CHECK(bf16_round_f32(a) + bf16_round_f32(b) == bf16_round_f32(b) + bf16_round_f32(a));
 }
 
 }  // namespace
@@ -464,7 +525,9 @@ int main() {
     test_noise();
     test_hints();
     test_fp16_bf16();
+    test_bf16_round();
     test_draft_window();
+    test_swa_window();
     test_weightless_rmsnorm();
     test_dequant_all_types();
     test_dflash_conv_math();
