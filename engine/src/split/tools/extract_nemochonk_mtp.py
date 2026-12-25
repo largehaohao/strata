@@ -105,6 +105,14 @@ def decode_to_f32(raw: bytes, dtype: str, nelem: int) -> np.ndarray:
     raise ValueError(f"Unsupported scalar weight dtype: {dtype}")
 
 
+def round_e4m3(x: np.ndarray) -> np.ndarray:
+    """The nearest FP8 E4M3 values (largest 448, smallest step 2^-9)."""
+    a = np.abs(x)
+    _, e = np.frexp(a)
+    step = np.ldexp(np.float32(1.0), np.maximum(e - 1, -6) - 3)
+    return np.copysign(np.minimum(np.rint(a / step) * step, 448.0), x).astype(np.float32)
+
+
 def quantize_q8_0(arr_f32: np.ndarray) -> bytes:
     """Quantize flat float32 array (multiple of 32) to GGML_TYPE_Q8_0 (34B per 32)."""
     flat = np.ascontiguousarray(arr_f32, dtype=np.float32).reshape(-1)
@@ -136,16 +144,12 @@ def ocp_mxfp4_to_ggml(w_u8: np.ndarray, scale_u8: np.ndarray) -> bytes:
     if scale_u8.shape != (rows, nb):
         raise ValueError(f"Scale shape mismatch: {scale_u8.shape} vs {(rows, nb)}")
 
-    # Split OCP bytes into unpacked nibbles [rows, nb, 32]
     b = w_u8.reshape(rows, nb, 16)
-    x = np.empty((rows, nb, 32), dtype=np.uint8)
-    x[:, :, 0::2] = b & 0x0F
-    x[:, :, 1::2] = b >> 4
-    ggml_qs = (x[:, :, :16] & 0x0F) | ((x[:, :, 16:] & 0x0F) << 4)
-
+    lo, hi = b[:, :, :8], b[:, :, 8:]   # x[0..15] and x[16..31]
     out = np.empty((rows, nb, 17), dtype=np.uint8)
     out[:, :, 0] = scale_u8
-    out[:, :, 1:] = ggml_qs
+    out[:, :, 1::2] = (lo & 0x0F) | (hi << 4)
+    out[:, :, 2::2] = (lo >> 4) | (hi & 0xF0)
     return out.tobytes()
 
 
@@ -290,8 +294,6 @@ def download_mtp_spans_from_url(base_url: str, cache_dir: Path, workers: int) ->
         for k, v in hdr.items():
             if k == "__metadata__" or not k.startswith("mtp_"):
                 continue
-            if k.endswith(".qscale_weight"):
-                continue
             a, b = int(v["data_offsets"][0]), int(v["data_offsets"][1])
             spans.append((data_base + a, data_base + b))
         spans.sort()
@@ -355,16 +357,16 @@ def download_mtp_spans_from_url(base_url: str, cache_dir: Path, workers: int) ->
 
 
 class TensorReader:
-    def __init__(self, src_dir: Path | None, span_sources: list | None):
+    def __init__(self, src_dir: Path | None, span_sources: list | None, prefix: str = "mtp_"):
         self.items: Dict[str, Tuple[Path, int, int, str, List[int]]] = {}
         if src_dir is not None:
-            for shard in SHARDS:
+            for shard in (SHARDS if prefix == "mtp_" else sorted(q.name for q in src_dir.glob("consolidated-*.safetensors"))):
                 p = src_dir / shard
                 if not p.exists():
                     raise FileNotFoundError(f"Missing shard: {p}")
                 data_base, hdr = parse_safetensors_local_header(p)
                 for k, v in hdr.items():
-                    if k.startswith("mtp_") and not k.endswith(".qscale_weight"):
+                    if k != "__metadata__" and k.startswith(prefix):
                         a, b = int(v["data_offsets"][0]), int(v["data_offsets"][1])
                         self.items[k] = (p, data_base + a, b - a, v["dtype"], v["shape"])
         else:
@@ -373,7 +375,7 @@ class TensorReader:
                 hdr = meta["hdr"]
                 spans = meta["spans"]
                 for k, v in hdr.items():
-                    if not k.startswith("mtp_") or k.endswith(".qscale_weight"):
+                    if not k.startswith("mtp_"):
                         continue
                     abs_a = data_base + int(v["data_offsets"][0])
                     abs_b = data_base + int(v["data_offsets"][1])
@@ -397,6 +399,21 @@ class TensorReader:
             raise RuntimeError(f"Short read for {name}: {len(raw)} vs {sz}")
         return raw, dtype, shape
 
+    def read_f32(self, name: str, rows: Tuple[int, int] | None = None) -> np.ndarray:
+        """The tensor as float32, `rows` = (first, count) for a part of it. A matrix with FP8 scales is rounded to FP8, as the model runs it."""
+        path, off, sz, dtype, shape = self.items[name]
+        r0, n = rows or (0, shape[0])
+        rb = sz // shape[0]
+        with open(path, "rb") as f:
+            f.seek(off + r0 * rb)
+            raw = f.read(n * rb)
+        w = decode_to_f32(raw, dtype, n * int(np.prod(shape[1:], dtype=np.int64))).reshape(n, *shape[1:])
+        qs = name[: -len(".weight")] + ".qscale_weight"
+        if name.endswith(".weight") and qs in self.items:
+            scale = self.read_f32(qs, rows)[:, :, None]
+            w = (round_e4m3(w.reshape(n, -1, 32) / scale) * scale).reshape(w.shape)
+        return w
+
 
 def build_gguf_from_reader(reader: TensorReader, out_path: str) -> None:
     w = GgufWriter(out_path)
@@ -405,15 +422,15 @@ def build_gguf_from_reader(reader: TensorReader, out_path: str) -> None:
     w.add_u32("nemochonk.mtp.depth", 3)
 
     for src, (dst, ne) in F32_MAP.items():
-        raw, dtype, _ = reader.read_raw(src)
-        nelem = int(np.prod(ne))
-        arr = decode_to_f32(raw, dtype, nelem)
+        arr = reader.read_f32(src)
+        if arr.size != int(np.prod(ne)):
+            raise RuntimeError(f"Unexpected shape of {src}: {arr.shape}")
         w.add_tensor(dst, ne, GGML_TYPE_F32, np.ascontiguousarray(arr, dtype="<f4").tobytes())
 
     for src, (dst, ne) in Q8_MAP.items():
-        raw, dtype, _ = reader.read_raw(src)
-        nelem = int(np.prod(ne))
-        arr = decode_to_f32(raw, dtype, nelem)
+        arr = reader.read_f32(src)
+        if arr.size != int(np.prod(ne)):
+            raise RuntimeError(f"Unexpected shape of {src}: {arr.shape}")
         w.add_tensor(dst, ne, GGML_TYPE_Q8_0, quantize_q8_0(arr))
 
     # Pack 512 routed MXFP4 experts for up (w1) and down (w2)
@@ -518,6 +535,9 @@ def run_self_test() -> None:
     got_vals = dequant_ggml_mxfp4(ggml_raw, rows, K)
     assert np.array_equal(got_vals, ref_vals), f"OCP->GGML MXFP4 nibble mismatch!"
     assert np.all(got_vals[0, :32] == 0.0)
+
+    e = np.array([1.0, 1.0625, 1.1875, 0.0, 500.0, 2.0 ** -9, 0.6 * 2.0 ** -9, -17.0], dtype=np.float32)
+    assert round_e4m3(e).tolist() == [1.0, 1.0, 1.25, 0.0, 448.0, 2.0 ** -9, 2.0 ** -9, -16.0]
 
     # 3. Test GGUF v3 header + tensor alignment write
     import tempfile

@@ -2,9 +2,9 @@
   "exe": "/home/john/Strata/engine/build/src/split/strata-split-nemochonk-2",
   "args": [
     "--native",
-    "/home/john/models/NemoChonk-Nano-95B-A7B-Preview-Uncensored-MXFP4_MOE/NemoChonk-Nano-95B-A7B-Preview-Uncensored-MXFP4_MOE-00001-of-00002.gguf",
+    "/home/john/models/nemochonk-95B-A7B/NemoChonk-Nano-95B-A7B-Preview-MXFP4_MOE.gguf",
     "--mtp",
-    "/home/john/models/nemochonk-mtp/mtp.gguf",
+    "/home/john/models/nemochonk-95B-A7B/mtp.gguf",
     "--max-context",
     "262144",
     "--eos-ids",
@@ -16,9 +16,8 @@
     1
   ],
   "port": 8081,
-  "host": "0.0.0.0",
-  "api_key": "strata-key-100",
-  "model": "NemoChonk-Nano-95B-A7B-Preview-Uncensored-MXFP4_MOE",
+  "host": "127.0.0.1",
+  "model": "NemoChonk-Nano-95B-A7B-Preview-MXFP4_MOE",
   "model_name": "nemochonk-nano-95b-a7b-mxfp4-moe",
   "arch": "nemochonk",
   "backend": "hip",
@@ -46,6 +45,8 @@
     "FNX_LOOKUP_SAM": "0",
     "FNX_LOOKUP_BIGRAM": "0",
     "FNX_SPEC_SAMPLED": "1",
-    "STRATA_ENGINE_NICE": "0"
+    "STRATA_ENGINE_NICE": "0",
+    "FNX_EXPERT_PRIOR": "1",
+    "FNX_KV_LEND": "1"
   }
 }
