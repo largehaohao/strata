@@ -1,0 +1,27 @@
+# decode tok/s, median of 3 rounds (range), sides alternating. 69 recorded replies to 23 Pi turns, 14K-100K context, up to 512 tokens each, temperature 1, top_p 0.95, top_k 64.
+# Muse-Glimmer-1.5-30B Q8_0, 2 x RX 7900 XTX at a 272 W power cap. before: commit b42877a0a with the Q8_0 drafter. after: this change with the tuned Q4_0 drafter.
+# tune: sessions the candidate scores were fitted on. holdout: sessions used neither for the scores nor for the drafter; compared between versions while working.
+# validation: 51 turns of 6 more sessions, new replies (seed 5000, 13777 tokens). The scores never saw them; the drafter's best training step was picked on them, and a gap they showed in the
+# drafter's word list (prose, Chinese) was closed by a general rule. One of them, p49, is long prose writing and no coding: 104.2 -> 116.6, +11.9%. The others: +20.6% to +30.9%.
+# unseen: holdout and validation together. unseen coding: without p49, one round of the three.
+# fresh: 72 turns of 6 real Pi sessions nothing was made with, by a rule written before the run (decision.tsv, step 26), new replies (seed 7000, 21530 tokens), mean of 2 rounds.
+# In f3 31% of the prompt text also stands in training sessions (3-11% in the others).
+group	before	after	change	tokens per step before	after
+t1	255.9 (255.8-256.1)	326.1 (325.9-326.3)	+27.4%	6.75	8.31
+t2	332.7 (332.7-332.8)	429.2 (429.0-429.5)	+29.0%	9.42	11.28
+t3	238.2 (238.2-238.3)	292.4 (292.4-292.6)	+22.8%	6.21	7.33
+h1	155.8 (155.8-155.8)	191.6 (191.6-191.6)	+23.0%	4.12	4.84
+h2	206.0 (205.9-206.0)	245.7 (245.6-245.8)	+19.3%	5.27	6.03
+tune	253.7 (253.6-253.7)	316.5 (316.4-316.6)	+24.7%	6.69	8.01
+holdout	192.6 (192.6-192.6)	231.6 (231.6-231.7)	+20.2%	4.97	5.73
+all	217.3 (217.3-217.3)	265.2 (265.1-265.2)	+22.1%	5.66	6.62
+validation	174.9 (174.8-174.9)	209.1 (208.9-209.1)	+19.6%	4.37	4.99
+unseen	181.3 (181.2-181.3)	217.2 (217.0-217.2)	+19.8%	4.58	5.25
+unseen coding	205.7	252.0	+22.5%
+f0	230.6	287.0	+24.5%		
+f1	229.7	291.1	+26.7%		
+f2	207.0	261.2	+26.2%		
+f3	271.5	355.7	+31.0%		
+f4	216.4	260.2	+20.3%		
+f5	285.1	354.7	+24.4%		
+fresh	236.7 (236.5-236.9)	295.3 (295.2-295.4)	+24.8%	6.24	7.49

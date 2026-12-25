@@ -277,8 +277,7 @@ GlEngine::GlEngine(GlModel& model, int max_ctx, KvMode kv_mode)
         }
 
         if (has_df) {
-            const int win = model_.df_arch().sliding_window;
-            const int dcap = win > 0 && win <= DF_SW_WIN ? std::min(DF_KV_ROWS, kv_rows(max_ctx_)) : kv_rows(max_ctx_);
+            const int dcap = df_kv_rows(model_.df_arch().sliding_window, max_ctx_);
             df_kv_.rows = dcap;
             size_t df_off = 0;
             size_t dk_off[DF_NL], dv_off[DF_NL];
@@ -1373,7 +1372,8 @@ void GlEngine::run_draft_propose(int c) {
     // Fused: one kernel takes the summed branch through the convolution and the residual to the next norm, whose result it leaves
     // in df_norm and, for the projection that follows, in x_f16. Every input of a projection then goes straight into x_f16.
     // Both cards must decide alike; the selector's matrix is on card 0 only.
-    const bool fused = peer_on_ && s.wmma && cw.output_weight.tiled && model_.card(0).df_sel_hidden.tiled &&
+    const GlMatrix& head = cw.df_head.d_ptr ? cw.df_head : cw.output_weight;
+    const bool fused = peer_on_ && s.wmma && head.tiled && model_.card(0).df_sel_hidden.tiled &&
                        std::all_of(std::begin(cw.df_layers), std::end(cw.df_layers), [&](const DfLayerW& l) {
                            return l.attn_conv_proj.tiled && l.ffn_conv_proj.tiled && l.wq.tiled && l.wo.tiled && can_fuse_ffn(l);
                        });
@@ -1449,14 +1449,18 @@ void GlEngine::run_draft_propose(int c) {
         if (fused) project_f16(c, s.x_f16 + H, H, DF_DRAFT_K, {{&m, out}});
         else       project(c, s.df_norm + H, DF_DRAFT_K, same_x, {{&m, out}});
     };
-    project_drafts(false, cw.output_weight, s.logits);
+    project_drafts(false, head, s.logits);
+    const int width = head.n_out;      // logits per card
     if (df.logit_softcap > 0.0f || df.logit_scale != 1.0f) {
-        kernels::k_softcap_scale<<<(((DF_DRAFT_K * VOCAB_CARD + 3) >> 2) + 255) / 256, 256, 0, s.stream>>>(
-            s.logits, DF_DRAFT_K * VOCAB_CARD, df.logit_scale, df.logit_softcap);
+        kernels::k_softcap_scale<<<(((DF_DRAFT_K * width + 3) >> 2) + 255) / 256, 256, 0, s.stream>>>(
+            s.logits, DF_DRAFT_K * width, df.logit_scale, df.logit_softcap);
     }
 
+    const float noise_weight = DRAFT_NOISE * job_draw_.temperature;
+    if (job_draw_.noise)
+        kernels::k_add_noise<<<dim3((width + 255) / 256, DF_DRAFT_K), 256, 0, s.stream>>>(s.logits, cw.df_head_ids, *job_draw_.noise, job_draw_.pos, noise_weight, width, c * width);
     kernels::k_topk16_local<<<DF_DRAFT_K, 256, 0, s.stream>>>(
-        s.logits, reinterpret_cast<kernels::DraftCand*>(host_out_[c]->df_topk), VOCAB_CARD, c * VOCAB_CARD);
+        s.logits, reinterpret_cast<kernels::DraftCand*>(host_out_[c]->df_topk), width, c * width);
 
     if (c == 0) {
         project_drafts(true, cw.df_sel_hidden, s.df_gate);
@@ -1472,7 +1476,8 @@ void GlEngine::run_draft_propose(int c) {
             int n = 0;
             for (int k = 0; k < NCARD; ++k) {
                 for (int j = 0; j < DF_SEL_TOPK; ++j) {
-                    buf[n++] = host_out_[k]->df_topk[r * DF_SEL_TOPK + j];
+                    HostCand& cand = buf[n++] = host_out_[k]->df_topk[r * DF_SEL_TOPK + j];
+                    if (cand.id >= 0 && !df.head_ids.empty()) cand.id = df.head_ids[(size_t) cand.id];      // a row of the head
                 }
             }
             std::partial_sort(buf, buf + DF_SEL_TOPK, buf + n, [](const HostCand& a, const HostCand& b) {
@@ -1481,6 +1486,7 @@ void GlEngine::run_draft_propose(int c) {
             for (int j = 0; j < DF_SEL_TOPK; ++j) {
                 out.df_merged[r * DF_SEL_TOPK + j] = buf[j];
                 out.draft.id[r][j]                 = buf[j].id;
+                if (job_draw_.noise && buf[j].id >= 0) out.df_merged[r * DF_SEL_TOPK + j].score -= noise_weight * (*job_draw_.noise)(job_draw_.pos + (size_t) r, buf[j].id);
             }
         }
         kernels::k_dflash_pairs<<<DF_DRAFT_K, 32 * DF_SEL_TOPK, 0, s.stream>>>(
@@ -1575,7 +1581,7 @@ const float* GlEngine::forward_one(int token_id, bool compute_logits) {
     return compute_logits ? host_logits_ : nullptr;
 }
 
-const DraftTable& GlEngine::draft_propose(int32_t anchor_tok) {
+const DraftTable& GlEngine::draft_propose(int32_t anchor_tok, const Draw& draw) {
     if (!model_.has_dflash()) {
         throw std::runtime_error("draft_propose called without DFlash-2 model");
     }
@@ -1585,6 +1591,7 @@ const DraftTable& GlEngine::draft_propose(int32_t anchor_tok) {
     job_B_      = DF_BLOCK_SIZE;
     job_pos0_   = df_pos_;
     job_anchor_ = anchor_tok;
+    job_draw_   = draw;
     dispatch_job(JobKind::DraftPropose);
     return host_out_[0]->draft;
 }
@@ -1681,7 +1688,7 @@ std::vector<std::pair<float, int>> top_candidates(const float* v, int K, float s
 }
 
 // Samples from candidates, best first: the top_k best tokens, or fewer where the others are out of reach at this temperature.
-int sample_from_candidates(const std::vector<std::pair<float, int>>& cands, const SampleParams& sp, std::mt19937_64& rng) {
+int sample_from_candidates(const std::vector<std::pair<float, int>>& cands, const SampleParams& sp, const TokenNoise& noise, size_t pos) {
     const float inv_t = 1.0f / sp.temperature;
     double sum = 0.0;
     std::vector<double> probs(cands.size());
@@ -1707,20 +1714,18 @@ int sample_from_candidates(const std::vector<std::pair<float, int>>& cands, cons
         keep = std::max<size_t>(1, p_keep);
     }
 
-    double keep_sum = 0.0;
-    for (size_t i = 0; i < keep; ++i) keep_sum += probs[i];
-    std::uniform_real_distribution<double> u01(0.0, keep_sum);
-    double r = u01(rng);
+    size_t best = 0;
+    double top  = 0.0;
     for (size_t i = 0; i < keep; ++i) {
-        r -= probs[i];
-        if (r <= 0.0) return cands[i].second;
+        const double v = (double) (cands[i].first - cands[0].first) * inv_t + noise(pos, cands[i].second);
+        if (i == 0 || v > top) { top = v; best = i; }
     }
-    return cands[keep - 1].second;
+    return cands[best].second;
 }
 
 int sample_from_logits(const float* logits, std::vector<float>& buf,
                        const SampleParams& sp, const std::vector<int>& history,
-                       std::mt19937_64& rng) {
+                       const TokenNoise& noise) {
     const bool has_pen = (sp.repeat_penalty != 1.0f || sp.presence_penalty != 0.0f ||
                           sp.frequency_penalty != 0.0f);
     if (has_pen && !history.empty()) {
@@ -1757,17 +1762,17 @@ int sample_from_logits(const float* logits, std::vector<float>& buf,
     }
 
     const int K = (sp.top_k > 0 && sp.top_k < VOCAB) ? sp.top_k : VOCAB;
-    return sample_from_candidates(top_candidates(logits, K, 20.0f * sp.temperature), sp, rng);
+    return sample_from_candidates(top_candidates(logits, K, 20.0f * sp.temperature), sp, noise, history.size());
 }
 
 }  // namespace
 
 int GlEngine::sample(const SampleParams& sp, const std::vector<int>& history,
-                     std::mt19937_64& rng) const {
-    return sample_from_logits(host_logits_, sample_buf_, sp, history, rng);
+                     const TokenNoise& noise) const {
+    return sample_from_logits(host_logits_, sample_buf_, sp, history, noise);
 }
 
-int GlEngine::verify_sample(int row, const SampleParams& sp, const std::vector<int>& history, std::mt19937_64& rng) const {
+int GlEngine::verify_sample(int row, const SampleParams& sp, const std::vector<int>& history, const TokenNoise& noise) const {
     const bool pure_greedy = (sp.temperature <= 0.0f && sp.repeat_penalty == 1.0f &&
                               sp.presence_penalty == 0.0f && sp.frequency_penalty == 0.0f);
     if (pure_greedy) return verify_argmax_id_[row];
@@ -1785,7 +1790,7 @@ int GlEngine::verify_sample(int row, const SampleParams& sp, const std::vector<i
             size_t keep = std::min(c.size(), (size_t) sp.top_k);
             while (keep > 1 && c[keep - 1].first < c[0].first - 20.0f * sp.temperature) --keep;
             c.resize(keep);
-            return sample_from_candidates(c, sp, rng);
+            return sample_from_candidates(c, sp, noise, history.size());
         }
         for (int k = 0; k < NCARD; ++k) {       // the pass has left its logits on the cards
             gl_ck(cudaSetDevice(cs_[k]->dev), "cudaSetDevice");
@@ -1793,7 +1798,35 @@ int GlEngine::verify_sample(int row, const SampleParams& sp, const std::vector<i
                              (size_t) VOCAB_CARD * sizeof(float), cudaMemcpyDeviceToHost), "logits row");
         }
     }
-    return sample_from_logits(verify_logits(row), sample_buf_, sp, history, rng);
+    return sample_from_logits(verify_logits(row), sample_buf_, sp, history, noise);
+}
+
+RowBest GlEngine::verify_best(int row, float temperature) const {
+    RowBest out;
+    if (job_need_ != Logits::Candidates) return out;
+    const HostCand* from[NCARD];
+    float top = -1e30f;
+    for (int c = 0; c < NCARD; ++c) {
+        from[c] = host_out_[c]->cands + (size_t) row * SAMPLE_TOPK;
+        if (from[c]->id < 0) return out;
+        top = std::max(top, from[c]->score);
+    }
+    float sum = 0.0f;
+    for (int c = 0; c < NCARD; ++c)
+        for (int i = 0; i < SAMPLE_TOPK; ++i) {
+            const float p = std::exp((from[c][i].score - top) / temperature);
+            if (p < 1e-5f) break;      // best first
+            sum += p;
+        }
+    for (int k = 0; k < RowBest::K; ++k) {
+        int c = 0;
+        for (int o = 1; o < NCARD; ++o) if (from[o]->score > from[c]->score) c = o;
+        out.id[k] = from[c]->id;
+        out.p[k]  = std::exp((from[c]->score - top) / temperature) / sum;
+        ++from[c];
+    }
+    static_assert(RowBest::K < SAMPLE_TOPK);
+    return out;
 }
 
 std::vector<VramCardInfo> GlEngine::vram_info() const {

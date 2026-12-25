@@ -1,0 +1,27 @@
+step	change	evidence	result
+1	sampling by Gumbel noise from seed, position and token; the planner adds the same noise to the drafts	216.7 -> 223.1 tok/s with step 2; the sampler's distribution is unchanged (CPU test, 200000 draws)	kept
+2	draft hints: what followed the last two tokens, and the target's own predictions on rows that were not accepted	hold log loss 0.927 -> 0.764 together with step 1	kept
+3	noise also in the choice of the drafter's 16 candidates	223.1 -> 224.1 tok/s	kept
+4	a second drafter pass with the first tokens known	no gain offline	not taken
+5	maximal coupling in place of the shared noise	offline, best single draft 0.79 -> 0.81, best three 0.90 -> 0.89	not taken
+6	drafter tuned on Pi replies, 2048-token window	expected accepted length +0.9% on unseen sessions	not taken
+7	drafter with a wider window, not tuned	8192 tokens: 6.20 -> 4.88 expected tokens per step	not taken
+8	drafter tuned for an 8128-token window, on 4101 replies to 1367 turns of 58 other sessions (6 of them for validation)	expected tokens per step on unseen sessions 3.84 -> 4.18	kept
+9	drafter layers and its own copy of the output matrix in Q4_0, tuned with that rounding	draft 3.84 -> 3.07 ms, tokens per step 5.56 -> 5.54 on t1 and h1	kept
+10	twice and four times the training replies	all groups 235.3 (1367 replies), 236.2 (4101 replies) tok/s	kept
+11	coefficients fitted again to the tuned drafter	236.2 -> 239.6 tok/s	kept
+12	attention skips value blocks whose weights all round to zero	24.92 against 24.90 ms per step	reverted
+13	a small network (32 units) scores the candidates in place of the linear formula	fitted on the tune sessions: all 239.6 -> 253.9 tok/s, holdout 210.5 -> 222.5	kept
+14	drafter tuned further on about 230 new sessions, the model working on coding tasks in a sandbox without network	expected tokens per step on unseen real sessions 3.976 -> 3.964; averages of the versions 3.93 to 3.98	not taken
+15	the network fitted on 72711 more rows from 150 turns of those new sessions, which the drafter had not seen	all 253.9 -> 260.1, holdout 222.5 -> 227.9 tok/s	kept
+16	ten more inputs of the network that describe the place	all 260.1 -> 260.5, on the new sessions 220.1 -> 221.7 tok/s	kept
+17	a fixed price for time in the planner instead of tokens per millisecond of the step; step times measured again	offline +0.2%	not taken
+18	other weights of the noise in the choice of candidates (0.3, 0.5, 0.9)	0.7, 0.5 and 0.3 give 221.7, 221.8 and 221.9 tok/s on the new sessions; 0.9 no better on the tune sessions	not taken
+19	the drafter's fc.weight in Q4_0	draft 3.04 -> 3.00 ms, all 260.5 -> 261.2 tok/s	kept
+20	a quarter, half and all of the new rows	offline on the tune sessions 306, 307 and 304 tok/s	more rows do not help
+21	32 candidates per position in place of 16	the token the target takes is among them more often (first position, failed steps: 65% -> 81%), but offline 309.7 -> 311.2 tok/s	reverted
+22	candidates chosen with the pair scores of the likeliest token before	failed steps, positions 2-4: 57% -> 53% of the target's tokens among them	not taken
+23	the drafter's output matrix keeps only the usual tokens (dflash.output_ids)	draft 3.00 -> 2.55 ms, tune sessions 311.7 -> 317.2 tok/s, tokens per step the same	kept
+24	the list: 49152 tokens counted in code only	good on code, but it missed prose and Chinese: validation 208.5 -> 205.3 tok/s	replaced by 65536 with all Chinese tokens and the lowest ids: 208.9
+25	the network skips inputs that are 0	plan 0.13 -> 0.09 ms	kept
+26	a last check on sessions nothing was made with, its rule written before it ran: all 6 Pi sessions of 10 or more replies that are in no other group, up to 12 turns of each spread evenly, contexts up to 100000 tokens, one new reply each (up to 768 tokens, seed 7000), 2 alternating rounds, no session left out afterwards	236.7 -> 295.3 tok/s, +24.8%; each session +20.3% or more	passed

@@ -163,21 +163,22 @@ int main(int argc, char** argv) {
         std::printf("chunks   %d tokens: max_abs=%.4f, drafts %s\n", (int) all.size(), off, same_drafts ? "equal" : "differ");
         check("chunks", off < 0.01 && same_drafts);
     }
-    if (n >= 600 && eng.has_dflash() && ctx >= DF_KV_ROWS + 6000) {
+    const int df_rows = eng.has_dflash() ? df_kv_rows(eng.draft_window(), ctx) : 0;
+    if (n >= 600 && df_rows && ctx >= df_rows + 6000) {
         // A context longer than the drafter's caches. The drafts behind a text are the same whether its rows were moved or not, and
         // whether the prompt came back to it with its rows still there or gone.
         std::vector<int> all;
-        for (int i = 0; i < DF_KV_ROWS + 5000; ++i) all.push_back(ids[(size_t) ((i + i / n) % n)]);
+        for (int i = 0; i < df_rows + 5000; ++i) all.push_back(ids[(size_t) ((i + i / n) % n)]);
         const auto drafts_behind = [&](int len) {
             const int reused = eng.eval_prompt({all.begin(), all.begin() + len}, cancel, nullptr);
             return std::pair{reused, eng.draft_propose(ids[0])};
         };
-        const auto differ = [](const DraftTable& a, const DraftTable& b) {
+        const auto differ = [](const DraftTable& a, const DraftTable& b) {      // candidates of a that b lacks
             int d = 0;
-            for (int r = 0; r < DF_DRAFT_K; ++r) for (int j = 0; j < DF_SEL_TOPK; ++j) d += a.id[r][j] != b.id[r][j];
+            for (int r = 0; r < DF_DRAFT_K; ++r) for (int id : a.id[r]) d += std::find(std::begin(b.id[r]), std::end(b.id[r]), id) == std::end(b.id[r]);
             return d;
         };
-        const int near = DF_KV_ROWS - 100, far = 5000;
+        const int near = df_rows - 100, far = 5000;
         eng.reset();
         const DraftTable far_plain = drafts_behind(far).second;
         eng.reset();
@@ -187,8 +188,8 @@ int main(int argc, char** argv) {
         const auto [near_reused, near_moved] = drafts_behind(near);
         const auto [far_reused, far_again]   = drafts_behind(far);
         const int dn = differ(near_plain, near_moved), df = differ(far_plain, far_again);
-        std::printf("window   back to %d: reused %d, %d of %d candidates differ; back to %d: reused %d, %d differ\n", near, near_reused, dn, DF_DRAFT_K * DF_SEL_TOPK, far, far_reused, df);
-        check("window", near_reused == near - 1 && far_reused < far - 1 && far_reused >= far - 1 - DF_SW_WIN - 15 && dn <= 12 && df <= 12);
+        std::printf("window   back to %d: reused %d, %d of %d candidates missing; back to %d: reused %d, %d missing\n", near, near_reused, dn, DF_DRAFT_K * DF_SEL_TOPK, far, far_reused, df);
+        check("window", near_reused == near - 1 && far_reused < far - 1 && far_reused >= far - 1 - eng.draft_window() - 15 && dn <= 8 && df <= 8);
     }
     if (n > 16 && eng.can_verify_alternatives()) {
         // Trees of drafts: a small one with a branch that goes on, and one of MAX_VERIFY_B rows. Every row, and the row behind a committed path
@@ -249,8 +250,12 @@ int main(int argc, char** argv) {
                 sp.top_p       = top_p;
                 sp.top_k       = top_k;
                 if (need == Logits::All) sp.presence_penalty = 1.0f;      // asks for all logits; without a history it changes none
-                std::mt19937_64 rng(11);
-                for (int i = 0; i < 100 * MAX_VERIFY_B; ++i) drawn[need == Logits::Candidates].push_back(eng.verify_sample(i % MAX_VERIFY_B, sp, {}, rng));
+                const TokenNoise noise{11};
+                std::vector<int> text;      // its length is the position
+                for (int i = 0; i < 100 * MAX_VERIFY_B; ++i) {
+                    drawn[need == Logits::Candidates].push_back(eng.verify_sample(i % MAX_VERIFY_B, sp, text, noise));
+                    text.push_back(-1);      // no token, so there is nothing to penalize
+                }
             }
         }
         size_t same = 0;

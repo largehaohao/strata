@@ -200,6 +200,16 @@ void GlModel::parse_dflash_arch(const fnx::Gguf& g) {
     if (g.has("dflash.attention.sliding_window"))df_arch_.sliding_window = (int) g.i("dflash.attention.sliding_window");
     if (g.has("dflash.block_size"))              df_arch_.block_size     = (int) g.i("dflash.block_size");
     if (g.has("dflash.selector_rank"))           df_arch_.selector_rank  = (int) g.i("dflash.selector_rank");
+    if (g.has("dflash.output_ids")) {
+        for (int64_t id : g.ia("dflash.output_ids")) {
+            if (id < 0 || id >= VOCAB) throw std::runtime_error("gl_model: dflash.output_ids holds no token " + std::to_string(id));
+            df_arch_.head_ids.push_back((int32_t) id);
+        }
+        if (df_arch_.head_ids.size() % (NCARD * 256) || df_arch_.head_ids.empty() || !g.find("output.weight") ||
+            g.t("output.weight").nrows() != (int64_t) df_arch_.head_ids.size()) {
+            throw std::runtime_error("gl_model: dflash.output_ids must name a token for each row of the drafter's output.weight, a multiple of 512");
+        }
+    }
     if (g.has("dflash.selector_top_k"))          df_arch_.selector_topk  = (int) g.i("dflash.selector_top_k");
     if (g.has("dflash.attention.layer_norm_rms_epsilon"))
         df_arch_.rms_eps = (float) g.num("dflash.attention.layer_norm_rms_epsilon");
@@ -338,6 +348,19 @@ void GlModel::load_card(int c, const fnx::Gguf& g, const fnx::Gguf* df_g) {
         add_mat_cols(cw.df_fc, df_g->t("fc.weight"), c * DF_TAP_CARD, DF_TAP_CARD, DF_N);
         add_vec(cw.df_enc_norm,    df_g->t("enc.output_norm.weight"), DF_N);
         add_vec(cw.df_output_norm, df_g->t("output_norm.weight"),     DF_N);
+
+        // A drafter file may bring its own copy of the target's output matrix, in fewer bits.
+        // It may leave out rare tokens, which are then never drafted by the drafter: dflash.output_ids names the token of each row.
+        if (df_g->find("output.weight")) {
+            const auto& ids  = df_arch_.head_ids;
+            const int   rows = ids.empty() ? VOCAB_CARD : (int) ids.size() / NCARD;
+            add_mat_rows(cw.df_head, df_g->t("output.weight"), c * rows, rows, DF_N);
+            if (!ids.empty()) {
+                std::vector<float> raw(rows);
+                std::memcpy(raw.data(), ids.data() + c * rows, rows * sizeof(int32_t));
+                add_vec_raw(reinterpret_cast<float*&>(cw.df_head_ids), std::move(raw));      // the bits of the numbers
+            }
+        }
 
         // Pre-dequantize target mask_id embedding
         std::vector<float> mask_emb(DF_N);

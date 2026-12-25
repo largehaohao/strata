@@ -1,25 +1,25 @@
 // Decode speed of the Muse-Glimmer engine on recorded requests, with the reply fixed.
 //
 //   split_glimmer_replay_bench gen    <model.gguf> <dflash.gguf> <cases> <replies> [max_new] [seed]
-//   split_glimmer_replay_bench replay <model.gguf> <dflash.gguf> <cases> <replies> [rounds]
-//   split_glimmer_replay_bench tables <model.gguf> <dflash.gguf> <cases> <replies> <tables.bin>
+//   split_glimmer_replay_bench replay <model.gguf> <dflash.gguf> <cases> <replies> [rounds] [seed]
+//   split_glimmer_replay_bench tables <model.gguf> <dflash.gguf> <cases> <replies> <tables.bin> [seed]
 //
 // cases: one request per line, "name id,id,...". `gen` samples a reply to each (temperature 1, top_p 0.95, top_k 64, as the server
 // asks for it) and writes "name id,id,..." to `replies`. `replay` decodes the same requests and takes every token from there: the
-// sampler runs, its result is dropped. All builds then produce the same tokens, and only their speed differs. Requests that share
-// a prefix should follow each other, shortest first. `tables` goes through the replies token by token and writes what the drafter
-// proposes in front of each: int32 case, int32 position in the reply, DraftTable. Policies can then be compared without a card.
+// sampler runs, its result is dropped. Give it the seed of `gen`: the drafts use the noise the replies were drawn with. All builds
+// then produce the same tokens, and only their speed differs. Requests that share a prefix should follow each other, shortest first.
+// `tables` goes through the replies token by token and writes what the drafter proposes in front of each: int32 case, int32 position
+// in the reply, DraftTable. Policies can then be compared without a card.
 #include <atomic>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <fstream>
-#include <random>
 #include <sstream>
 #include <string>
 #include <vector>
 
-#include "gl_copy.hpp"
+#include "gl_draft.hpp"
 #include "gl_engine.hpp"
 #include "gl_model.hpp"
 
@@ -65,7 +65,7 @@ int main(int argc, char** argv) {
     const std::vector<Line> replies = gen ? std::vector<Line>{} : read_lines(argv[5]);
     if (!gen && replies.size() != cases.size()) { std::fprintf(stderr, "cases and replies differ in number\n"); return 2; }
     const int max_new = gen && argc > 6 ? std::atoi(argv[6]) : 512, rounds = !gen && !tables && argc > 6 ? std::atoi(argv[6]) : 1;
-    const uint64_t seed = gen && argc > 7 ? std::strtoull(argv[7], nullptr, 10) : 1;
+    const uint64_t seed = argc > 7 ? std::strtoull(argv[7], nullptr, 10) : 1;
 
     int devs[NCARD];
     for (int c = 0; c < NCARD; ++c) devs[c] = c;
@@ -82,9 +82,10 @@ int main(int argc, char** argv) {
         if (!f) { std::fprintf(stderr, "tables: cannot write\n"); return 2; }
         for (size_t i = 0; i < cases.size(); ++i) {
             eng.eval_prompt(cases[i].ids, cancel, nullptr);
+            const TokenNoise noise{seed + i};
             for (size_t k = 0; k + 1 < replies[i].ids.size(); ++k) {
                 const int32_t head[2] = {(int32_t) i, (int32_t) k}, tok = replies[i].ids[k];
-                const DraftTable& d = eng.draft_propose(tok);
+                const DraftTable& d = eng.draft_propose(tok, {&noise, cases[i].ids.size() + k + 1, sp.temperature});
                 std::fwrite(head, sizeof(head), 1, f);
                 std::fwrite(&d, sizeof(d), 1, f);
                 eng.verify_batch(&tok, 1, Logits::Best);
@@ -96,45 +97,47 @@ int main(int argc, char** argv) {
     }
 
     std::vector<Times> sum((size_t) rounds);
-    CopySource copies;
+    DraftHints hints;
     for (size_t i = 0; i < cases.size(); ++i) {
         for (int round = 0; round < rounds; ++round) {      // from the second on, the prompt is in the cache
             const std::vector<int>& prompt = cases[i].ids;
             const std::vector<int>* fixed = gen ? nullptr : &replies[i].ids;
             const int want = gen ? max_new : (int) fixed->size();
             eng.eval_prompt(prompt, cancel, nullptr);
-            std::mt19937_64 rng(seed + i);
+            const TokenNoise noise{seed + i};
             std::vector<int> seen = prompt, reply;
-            copies.start(prompt);
+            hints.start(prompt);
             const auto pick = [&](int sampled) {
                 const int t = fixed ? (*fixed)[reply.size()] : sampled;
                 reply.push_back(t);
                 seen.push_back(t);
-                copies.add(t);
+                hints.add(t);
                 return t;
             };
             const auto is_eos = [](int t) { return t == EOS_ID || t == EOT_ID; };
-            int next = pick(eng.sample(sp, seen, rng));
+            int next = pick(eng.sample(sp, seen, noise));
             Times t;
             const auto t0 = Clock::now();
             while ((int) reply.size() < want && !is_eos(next)) {
                 auto at = Clock::now();
-                const DraftTable& d = eng.draft_propose(next);
+                const Draw draw{&noise, seen.size(), sp.temperature};
+                const DraftTable& d = eng.draft_propose(next, draw);
                 t.draft += ms_since(at);
                 at = Clock::now();
-                const VerifyPlan plan = plan_verify(d, next, MAX_VERIFY_B, std::min(MAX_VERIFY_B - 1, want - (int) reply.size()), eng.can_verify_alternatives(), copies.lookup());
+                const VerifyPlan plan = plan_verify(d, next, MAX_VERIFY_B, std::min(MAX_VERIFY_B - 1, want - (int) reply.size()), eng.can_verify_alternatives(), hints.lookup(), draw);
                 t.plan += ms_since(at);
                 at = Clock::now();
-                eng.verify(plan, logits_for(sp));
+                eng.verify(plan, verify_logits_for(sp));
                 t.verify += ms_since(at);
                 at = Clock::now();
                 int row = 0;
                 for (;;) {
-                    next = pick(eng.verify_sample(row, sp, seen, rng));
+                    next = pick(eng.verify_sample(row, sp, seen, noise));
                     const int child = plan.child(row, next);
                     if (child >= 0) row = child;
                     if (child < 0 || is_eos(next) || (int) reply.size() >= want) break;
                 }
+                hints.saw(plan, row, draw.pos - 1, [&](int r) { return eng.verify_best(r, sp.temperature); });
                 t.sample += ms_since(at);
                 at = Clock::now();
                 eng.commit_verify(row);

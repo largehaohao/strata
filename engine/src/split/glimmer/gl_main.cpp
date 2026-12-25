@@ -13,7 +13,6 @@
 #include <cstdlib>
 #include <iostream>
 #include <mutex>
-#include <random>
 #include <sstream>
 #include <stdexcept>
 #include <string>
@@ -21,7 +20,7 @@
 #include <vector>
 
 #include "gl_config.hpp"
-#include "gl_copy.hpp"
+#include "gl_draft.hpp"
 #include "gl_engine.hpp"
 #include "gl_model.hpp"
 
@@ -234,7 +233,7 @@ int main(int argc, char** argv) {
 
         fnx::gl::GlModel model(args.gguf, devs, args.dflash_gguf);
         fnx::gl::GlEngine engine(model, args.max_ctx, args.kv_mode);
-        fnx::gl::CopySource copies;
+        fnx::gl::DraftHints hints;
 
         std::vector<int> eos = args.eos_ids;
         if (eos.empty()) {
@@ -357,15 +356,15 @@ int main(int argc, char** argv) {
                             return;
                         }
 
-                        std::mt19937_64 rng(req.sp.seed ? req.sp.seed
-                            : (uint64_t) std::chrono::high_resolution_clock::now().time_since_epoch().count());
+                        const fnx::gl::TokenNoise noise{req.sp.seed ? req.sp.seed
+                            : (uint64_t) std::chrono::high_resolution_clock::now().time_since_epoch().count()};
 
                         const auto td0 = std::chrono::steady_clock::now();
                         int spec_steps     = 0;
                         std::string finish = "length";
 
                         std::vector<int> seen = req.ids;   // prompt and every token sampled so far (penalties)
-                        int next_tok = engine.sample(req.sp, seen, rng);
+                        int next_tok = engine.sample(req.sp, seen, noise);
                         seen.push_back(next_tok);
                         say("T " + std::to_string(next_tok));
                         ++generated;
@@ -377,8 +376,8 @@ int main(int argc, char** argv) {
                         const int asked_draft    = (req.dflash_n_draft > 0) ? req.dflash_n_draft : args.dflash_n_draft;
                         const int active_n_draft = asked_draft < fnx::gl::DF_DRAFT_K ? asked_draft : fnx::gl::MAX_VERIFY_B - 1;
                         if (engine.has_dflash()) {
-                            copies.start(req.ids);
-                            copies.add(next_tok);
+                            hints.start(req.ids);
+                            hints.add(next_tok);
                         }
 
                         while (finish == "length" && generated < req.max_new &&
@@ -392,11 +391,15 @@ int main(int argc, char** argv) {
                             const int remain_gen = req.max_new - generated;
 
                             if (engine.has_dflash() && remain_ctx >= 2 && remain_gen >= 2) {
-                                const auto& drafts = engine.draft_propose(next_tok);
+                                const bool sampled = req.sp.temperature > 0.0f;
+                                fnx::gl::Draw draw;
+                                draw.pos = seen.size();
+                                if (sampled) { draw.noise = &noise; draw.temperature = req.sp.temperature; }
+                                const auto& drafts = engine.draft_propose(next_tok, draw);
                                 const int max_depth = std::min({active_n_draft, remain_ctx - 1, remain_gen});
                                 const fnx::gl::VerifyPlan plan = fnx::gl::plan_verify(
-                                    drafts, next_tok, fnx::gl::MAX_VERIFY_B, max_depth, engine.can_verify_alternatives(), copies.lookup());
-                                engine.verify(plan, fnx::gl::logits_for(req.sp));
+                                    drafts, next_tok, fnx::gl::MAX_VERIFY_B, max_depth, engine.can_verify_alternatives(), hints.lookup(), draw);
+                                engine.verify(plan, fnx::gl::verify_logits_for(req.sp));
                                 ++spec_steps;
 
                                 // Walk the plan along the target's own tokens. `row` is the last accepted one.
@@ -407,9 +410,9 @@ int main(int argc, char** argv) {
                                         finish = "cancel";
                                         break;
                                     }
-                                    const int target_tok = engine.verify_sample(row, req.sp, seen, rng);
+                                    const int target_tok = engine.verify_sample(row, req.sp, seen, noise);
                                     seen.push_back(target_tok);
-                                    copies.add(target_tok);
+                                    hints.add(target_tok);
                                     if (plan.has_child(row)) ++drafts_offered;
 
                                     say("T " + std::to_string(target_tok));
@@ -428,12 +431,13 @@ int main(int argc, char** argv) {
                                     if (next < 0 || generated >= req.max_new) break;
                                 }
 
+                                hints.saw(plan, row, draw.pos - 1, [&](int r) { return engine.verify_best(r, draw.temperature); });
                                 // Commit the accepted path (even on cancel/EOS) so KV stays synced with history_
                                 engine.commit_verify(row);
                                 next_tok = bonus_tok;
                             } else {
                                 engine.forward_one(next_tok, true);
-                                next_tok = engine.sample(req.sp, seen, rng);
+                                next_tok = engine.sample(req.sp, seen, noise);
                                 seen.push_back(next_tok);
                                 say("T " + std::to_string(next_tok));
                                 ++generated;

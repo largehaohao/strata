@@ -7,7 +7,6 @@
 #include <cmath>
 #include <cstdint>
 #include <cstring>
-#include <functional>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -91,11 +90,15 @@ constexpr float LOGIT_SOFTCAP_DEFAULT = 20.0f;
 // tiles of 16 keys.
 inline int kv_rows(int max_ctx) { return (max_ctx + MAX_VERIFY_B + 15) & ~15; }
 
-// Rows of the drafter's KV caches, whose layers see DF_SW_WIN keys only. They hold the last rows of a longer context; when they are
-// full, the rows that stay move to the front. What is more than the window lets a prompt go back a few thousand tokens for free.
-constexpr int DF_KV_ROWS  = 12288;
+// Rows of the drafter's KV caches, whose layers see `window` keys only (0: all). They hold the last rows of a longer context; when
+// they are full, the rows that stay move to the front. DF_KV_SPARE lets a prompt go back a few thousand tokens for free.
+constexpr int DF_KV_SPARE = 10240;
 constexpr int DF_KV_SHIFT = 2048;      // rows dropped at a time, at least
-static_assert(DF_KV_ROWS % 16 == 0 && DF_KV_SHIFT % 16 == 0 && DF_KV_ROWS - PREFILL_CHUNK - 16 >= DF_SW_WIN && DF_KV_ROWS - DF_BLOCK_SIZE - DF_KV_SHIFT >= DF_SW_WIN);
+static_assert(DF_KV_SPARE % 16 == 0 && DF_KV_SHIFT % 16 == 0 && DF_KV_SPARE >= PREFILL_CHUNK + 16 && DF_KV_SPARE >= DF_BLOCK_SIZE + DF_KV_SHIFT);
+inline int df_kv_rows(int window, int max_ctx) {
+    const int all = kv_rows(max_ctx);
+    return window > 0 && window < all ? std::min(((window + 15) & ~15) + DF_KV_SPARE, all) : all;
+}
 
 // The drafter's cache as a window on the positions: row 0 holds position `base`, a multiple of 16.
 struct DraftWindow {
@@ -152,101 +155,6 @@ struct VerifyPlan {
     }
 };
 
-// Milliseconds of a decode step with `rows` rows, draft included: Muse-Glimmer-1.5-30B Q8_0 on two RX 7900 XTX. Only the shape counts.
-// Beyond 16 rows the matrix unit needs a second tile.
-inline float step_ms(int rows) { return rows <= 16 ? 24.0f + 0.06f * (float) rows : 27.0f + 0.165f * (float) (rows - 17); }
-
-// Text that is copied: the token that followed the last tokens (all accepted ones, then path[0 .. n-1]) where they stood before.
-// Returns the length of that match, 0 for none.
-using CopyLookup = std::function<int(const int32_t* path, int n, int32_t* next)>;
-
-// How often a candidate is the target's token: a softmax over the 16 scores and "none of them", whose weight falls with the share
-// of the best candidate and rises where the path before was unsure. Fitted to 53,000 drafts of Muse-Glimmer-1.5-30B Q8_0 with its
-// Q8_0 drafter, in greedy and sampled replies (temperature 1) to other prompts than those it was checked on.
-constexpr float DRAFT_SLOPE = 0.78f, DRAFT_RUNNER_UP = -0.17f, DRAFT_NONE = -3.2f, DRAFT_NONE_PATH = -0.4f, DRAFT_NONE_SHARE = -2.6f;
-// The same for the token a copy would go on with: log-odds from the drafter's own estimate q and the length of the match. Fitted to
-// 9,400 positions of replies to coding agent prompts, checked on 8,500 of other sessions. ALONE: behind the drafter's last position.
-constexpr float COPY_BASE = 0.546f, COPY_DRAFT = 0.722f, COPY_LENGTH = 0.744f, COPY_UNSEEN = 2.538f;
-constexpr float COPY_ALONE_BASE = -0.6f, COPY_ALONE_LENGTH = 0.95f;
-inline float copy_chance(float q, int match) {
-    const float c = std::min(std::max(q, 1e-4f), 0.9995f);
-    return 1.0f / (1.0f + std::exp(-(COPY_BASE + COPY_DRAFT * std::log(c / (1.0f - c)) + COPY_LENGTH * std::log((float) match) +
-                                     (q < 0.002f ? COPY_UNSEEN : 0.0f))));
-}
-
-// Picks the rows with the most expected tokens per millisecond. The likeliest path always grows next, so the first n rows are the
-// best n rows, and only their number is left to choose. The rows are the drafter's candidates and, with `copy`, the text that is
-// copied; whatever they are, the target's own tokens decide.
-inline VerifyPlan plan_verify(const DraftTable& d, int32_t anchor, int max_rows, int max_depth, bool tree, const CopyLookup& copy = {}) {
-    max_rows  = std::max(1, std::min(max_rows, MAX_VERIFY_B));
-    if (!copy) max_depth = std::min(max_depth, DF_DRAFT_K);
-    // `tok` behind `row`; cand: its place among the drafter's candidates or -1; share: the lowest on the path
-    struct Next { float reach, share; int row, depth, cand; int32_t tok; };
-    std::vector<Next> open;
-    VerifyPlan p;
-    const auto later = [](const Next& a, const Next& b) { return a.reach < b.reach; };
-    const auto expand = [&](int row, int depth, int cand, float reach, float share) {
-        if (depth >= max_depth) return;
-        int32_t copied = -1;
-        int     match  = 0;
-        if (copy) {
-            int32_t path[MAX_VERIFY_B];
-            for (int r = row, k = depth; k > 0; r = p.parent[r]) path[--k] = p.token[r];
-            match = copy(path, depth, &copied);
-        }
-        Next  next[DF_SEL_TOPK + 1];
-        int   n = 0, same = -1;
-        if (depth < DF_DRAFT_K && cand >= 0) {
-            const float* s = d.score[depth][cand];
-            const int  top = (int) (std::max_element(s, s + DF_SEL_TOPK) - s);
-            float e[DF_SEL_TOPK], w[DF_SEL_TOPK], sum_e = 0.0f, sum_w = 0.0f;
-            for (int j = 0; j < DF_SEL_TOPK; ++j) {
-                const bool ok = d.id[depth][j] >= 0;
-                sum_e += e[j] = ok ? std::exp(s[j] - s[top]) : 0.0f;
-                sum_w += w[j] = ok ? std::exp(DRAFT_SLOPE * (s[j] - s[top]) + (j == top ? 0.0f : DRAFT_RUNNER_UP)) : 0.0f;
-            }
-            if (sum_e > 0.0f) {
-                sum_w += std::exp(DRAFT_NONE + DRAFT_NONE_PATH * std::log(std::max(share, 1e-4f)) - DRAFT_NONE_SHARE * std::log(sum_e));
-                for (; n < DF_SEL_TOPK; ++n) {
-                    next[n] = {w[n] / sum_w, std::min(share, e[n] / sum_e), row, depth, n, d.id[depth][n]};
-                    if (match > 0 && next[n].tok == copied) same = n;
-                }
-            }
-        }
-        if (match > 0) {
-            const float q = same >= 0 ? next[same].reach : 0.0f;
-            const float c = n ? copy_chance(q, match) : 1.0f / (1.0f + std::exp(-(COPY_ALONE_BASE + COPY_ALONE_LENGTH * std::log((float) match))));
-            for (int j = 0; j < n; ++j) next[j].reach *= (1.0f - c) / std::max(1e-4f, 1.0f - q);
-            if (same < 0) next[same = n++] = {c, share, row, depth, -1, copied};
-            next[same].reach = c;
-            next[same].share = std::max(next[same].share, std::min(share, c));
-        }
-        const Next* best = std::max_element(next, next + n, later);
-        for (int j = 0; j < n; ++j) {
-            next[j].reach *= reach;
-            if ((&next[j] != best && !tree) || !(next[j].reach > 1e-4f)) continue;
-            open.push_back(next[j]);
-            std::push_heap(open.begin(), open.end(), later);
-        }
-    };
-    p.add(0, anchor);
-    expand(0, 0, 0, 1.0f, 1.0f);
-    float tokens = 1.0f, best = 0.0f;
-    int   best_rows = 1;
-    for (;;) {
-        const float rate = tokens / step_ms(p.rows);
-        if (rate > best) { best = rate; best_rows = p.rows; }
-        if (p.rows == max_rows || open.empty()) break;
-        std::pop_heap(open.begin(), open.end(), later);
-        const Next n = open.back();
-        open.pop_back();
-        tokens += n.reach;
-        expand(p.add(n.row, n.tok), n.depth + 1, n.cand, n.reach, n.share);
-    }
-    p.rows = best_rows;
-    return p;
-}
-
 // Supported GGUF matrix weight types (dispatched by gl_kernels.cuh)
 inline bool is_supported_mat_type(uint32_t t) {
     switch (t) {
@@ -299,6 +207,25 @@ inline bool is_supported_dequant_type(uint32_t t) {
 #else
 #define GL_HD inline
 #endif
+
+// The random part of a sampled reply. The token at position `pos` is the one with the largest log p + noise(pos, token), which draws
+// it from p (Gumbel-max). The noise comes from the seed alone, so the drafts can be ranked with the noise the target will meet, and
+// the reply does not depend on what was drafted.
+struct TokenNoise {
+    uint64_t key = 0;
+    GL_HD float operator()(size_t pos, int32_t token) const { return behind(at(pos), token); }
+    GL_HD uint64_t at(size_t pos) const { return mix(key + 0x9E3779B97F4A7C15ull * (uint64_t) (pos + 1)); }
+    static GL_HD float behind(uint64_t at_pos, int32_t token) {
+        const uint64_t m = mix(at_pos ^ (uint64_t) (uint32_t) token) >> 11;      // u = m / 2^53, uniform
+        const float e = m >> 52 ? -::log1pf(-(float) ((1ull << 53) - m) * 0x1p-53f) : -::logf(((float) m + 0.5f) * 0x1p-53f);
+        return -::logf(e);
+    }
+    static GL_HD uint64_t mix(uint64_t x) {      // splitmix64
+        x = (x ^ (x >> 30)) * 0xBF58476D1CE4E5B9ull;
+        x = (x ^ (x >> 27)) * 0x94D049BB133111EBull;
+        return x ^ (x >> 31);
+    }
+};
 
 GL_HD float fp16_to_f32(uint16_t h) {
     const uint32_t sign = static_cast<uint32_t>(h & 0x8000u) << 16;
@@ -412,6 +339,7 @@ struct DfArch {
     float logit_scale    = 1.0f;
     float logit_softcap  = 0.0f;
     int   target_layers[DF_N_TAPS] = {2, 14, 26, 38, 50}; // 1-based layer indices in GGUF
+    std::vector<int32_t> head_ids;                        // the tokens the drafter's own output matrix knows; empty: all
 };
 
 // CPU dequantization helpers for host-resident token_embd.weight (supports Q4_K, Q5_K, Q6_K, Q8_0, F16, BF16, F32)

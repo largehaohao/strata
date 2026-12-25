@@ -959,6 +959,13 @@ __global__ void __launch_bounds__(256) k_sample_candidates(const float* __restri
     }
 }
 
+// Adds the noise of position pos + row to the logits. ids: the tokens of a card's `width` logits; none: they follow `offset`.
+// Grid: width / 256 x rows, Block: 256
+__global__ void k_add_noise(float* __restrict__ logits, const int32_t* __restrict__ ids, TokenNoise noise, size_t pos, float weight, int width, int offset) {
+    const int row = blockIdx.y, i = blockIdx.x * 256 + threadIdx.x;
+    if (i < width) logits[(size_t) row * width + i] += weight * TokenNoise::behind(noise.at(pos + row), ids ? ids[i] : offset + i);
+}
+
 // Exact per-card local Top-16 over [vocab_card] logits for each draft row, best first, equal scores by id.
 // The smallest of the maxima of 16 disjoint parts of the row bounds the 16th best from below. Few logits reach it: a second
 // pass collects those, and each one's rank among them is its place in the result. When too many reach it (equal logits), every

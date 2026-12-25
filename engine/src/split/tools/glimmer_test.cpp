@@ -11,6 +11,7 @@
 #include <vector>
 
 #include "gl_config.hpp"
+#include "gl_draft.hpp"
 
 namespace {
 
@@ -88,7 +89,11 @@ void test_tp_geometry() {
         CHECK(plan(sure, 3, DF_DRAFT_K, true).rows == 3);
         CHECK(plan(sure, 1, DF_DRAFT_K, true).rows == 1);
         CHECK(plan(sure, MAX_VERIFY_B, 4, true).rows == 5);
-        CHECK(plan(cut, MAX_VERIFY_B, DF_DRAFT_K, false).rows == 6);
+        {   // the drafter knows five tokens, then nothing
+            const VerifyPlan v = plan(cut, MAX_VERIFY_B, DF_DRAFT_K, true);
+            for (int r = 1; r < 6; ++r) CHECK(v.token[r] == 99 + r && v.parent[r] == r - 1);
+            CHECK(v.rows < plan(sure, MAX_VERIFY_B, DF_DRAFT_K, true).rows + DF_SEL_TOPK && plan(cut, MAX_VERIFY_B, DF_DRAFT_K, false).rows < DF_BLOCK_SIZE);
+        }
         // The uncertain draft 1 gets its runner-up as well, and that path goes on.
         const VerifyPlan p = plan(open, MAX_VERIFY_B, DF_DRAFT_K, true);
         const int main = p.child(p.child(0, 100), 101), alt = p.child(p.child(0, 100), 201);
@@ -101,29 +106,31 @@ void test_tp_geometry() {
         }
         CHECK(plan(open, MAX_VERIFY_B, DF_DRAFT_K, false).chain());
 
-        // Copied text: 1000, 1001, ... The drafter does not know it, or proposes the same tokens.
+        // Copied text: 5000, 5001, ... The drafter does not know it, or proposes the same tokens.
         const auto copy = [](int first, int match) {
-            return [=](const int32_t* path, int n, int32_t* next) {
-                for (int i = 0; i < n; ++i) if (path[i] != first + i) return 0;
-                *next = first + n;
-                return match + n;
+            return [=](const int32_t* path, int n) {
+                Hint h;
+                for (int i = 0; i < n; ++i) if (path[i] != first + i) return h;
+                h.copied = first + n;
+                h.match  = match + n;
+                return h;
             };
         };
-        const auto with = [&](const DraftTable& t, int rows, int depth, bool tree, const CopyLookup& c) { return plan_verify(t, 7, rows, depth, tree, c); };
+        const auto with = [&](const DraftTable& t, int rows, int depth, bool tree, const HintLookup& c) { return plan_verify(t, 7, rows, depth, tree, c); };
         const auto depth_of = [](const VerifyPlan& v, int first) {
             int n = 0;
             for (int r = 0; (r = v.child(r, first + n)) >= 0; ) ++n;
             return n;
         };
-        CHECK(depth_of(with(cut, MAX_VERIFY_B, MAX_VERIFY_B - 1, true, copy(1000, 40)), 1000) > 0);
+        CHECK(depth_of(with(cut, MAX_VERIFY_B, MAX_VERIFY_B - 1, true, copy(5000, 40)), 5000) > 0);
         CHECK(depth_of(with(sure, MAX_VERIFY_B, MAX_VERIFY_B - 1, true, copy(100, 40)), 100) > DF_DRAFT_K);
         CHECK(depth_of(with(sure, MAX_VERIFY_B, 4, true, copy(100, 40)), 100) == 4);
-        CHECK(with(sure, MAX_VERIFY_B, MAX_VERIFY_B - 1, false, copy(1000, 40)).chain());
+        CHECK(with(sure, MAX_VERIFY_B, MAX_VERIFY_B - 1, false, copy(5000, 40)).chain());
         // A token both sources propose stands in the pass once.
         const VerifyPlan both = with(sure, MAX_VERIFY_B, MAX_VERIFY_B - 1, true, copy(100, 40));
         for (int a = 1; a < both.rows; ++a) for (int b = a + 1; b < both.rows; ++b) CHECK(both.parent[a] != both.parent[b] || both.token[a] != both.token[b]);
         // No match: the drafter's plan.
-        const VerifyPlan alone = with(open, MAX_VERIFY_B, DF_DRAFT_K, true, [](const int32_t*, int, int32_t*) { return 0; });
+        const VerifyPlan alone = with(open, MAX_VERIFY_B, DF_DRAFT_K, true, [](const int32_t*, int) { return Hint{}; });
         CHECK(alone.rows == p.rows && std::equal(p.token, p.token + p.rows, alone.token) && std::equal(p.parent, p.parent + p.rows, alone.parent));
     }
 
@@ -170,9 +177,9 @@ void test_fp16_bf16() {
 void test_draft_window() {
     using namespace fnx::gl;
     std::mt19937 rng(5);
-    for (const int ctx : {4096, 20000, 196608}) {
+    for (const int window : {DF_SW_WIN, 8128}) for (const int ctx : {4096, 20000, 196608}) {
         DraftWindow w;
-        w.rows = std::min(DF_KV_ROWS, kv_rows(ctx));
+        w.rows = df_kv_rows(window, ctx);
         std::vector<int> row((size_t) w.rows, -1);
         int pos = 0, shifts = 0, restarts = 0, bad = 0;
         const auto room = [&](int n) {
@@ -186,21 +193,21 @@ void test_draft_window() {
         };
         for (int turn = 0; turn < 300 && !bad; ++turn) {
             const int shared = turn % 7 == 0 ? 0 : turn % 3 == 0 ? (int) (rng() % (unsigned) (pos + 1)) : std::max(0, pos - (int) (rng() % 3000u));
-            const int start  = w.go_back(shared, DF_SW_WIN);
-            CHECK(start == shared || (start < shared && shared - start <= DF_SW_WIN + 15));
+            const int start  = w.go_back(shared, window);
+            CHECK(start == shared || (start < shared && shared - start <= window + 15));
             restarts += start < shared;
             pos = start;
             const int total = std::min(ctx - 1, shared + 1 + (int) (rng() % 9000u));
             while (pos < total && !bad) store(std::min(PREFILL_CHUNK, total - pos));
             for (int step = 0; step < 200 && pos + DF_BLOCK_SIZE < ctx && !bad; ++step) {
                 room(DF_BLOCK_SIZE);
-                for (int p = std::max(0, pos + 1 - DF_SW_WIN); p < pos; ++p) bad += row[(size_t) (p - w.base)] != p;
+                for (int p = std::max(0, pos + 1 - window); p < pos; ++p) bad += row[(size_t) (p - w.base)] != p;
                 std::fill_n(row.begin() + (pos - w.base), DF_BLOCK_SIZE, -1);      // the draft's own rows
                 store(1 + (int) (rng() % DF_BLOCK_SIZE));
             }
         }
         CHECK(bad == 0);
-        CHECK((shifts > 0) == (ctx > DF_KV_ROWS) && (restarts > 0) == (ctx > DF_KV_ROWS));   // a short context keeps every row
+        CHECK((shifts > 0) == (ctx > w.rows) && (restarts > 0) == (ctx > w.rows));   // a short context keeps every row
     }
 }
 
@@ -376,10 +383,86 @@ void test_dflash_conv_math() {
     CHECK_NEAR(y[3 * H + 123], 14.25f, 1e-5f);
 }
 
+// The largest log p + noise draws from p, and the plan puts the token first that the noise favours.
+void test_noise() {
+    using namespace fnx::gl;
+    const TokenNoise noise{42};
+    CHECK(noise(5, 7) == TokenNoise{42}(5, 7) && noise(5, 7) != noise(6, 7) && noise(5, 7) != noise(5, 8) && noise(5, 7) != TokenNoise{43}(5, 7));
+    const double p[4] = {0.6, 0.25, 0.1, 0.05};
+    const int    n = 200000;
+    int drawn[4] = {};
+    for (int i = 0; i < n; ++i) {
+        int best = 0;
+        for (int j = 1; j < 4; ++j) if (std::log(p[j]) + noise((size_t) i, 1000 + j) > std::log(p[best]) + noise((size_t) i, 1000 + best)) best = j;
+        ++drawn[best];
+    }
+    for (int j = 0; j < 4; ++j) CHECK(std::fabs((double) drawn[j] / n - p[j]) < 4.0 * std::sqrt(p[j] * (1.0 - p[j]) / n));
+
+    DraftTable even{};
+    for (int r = 0; r < DF_DRAFT_K; ++r) for (int j = 0; j < DF_SEL_TOPK; ++j) even.id[r][j] = 100 * (j + 1) + r;     // all scores are 0
+    for (size_t pos = 0; pos < 20; ++pos) {
+        const VerifyPlan plan = plan_verify(even, 7, MAX_VERIFY_B, DF_DRAFT_K, true, {}, {&noise, pos, 1.0f});
+        int best = 0;
+        for (int j = 1; j < DF_SEL_TOPK; ++j) if (noise(pos, even.id[0][j]) > noise(pos, even.id[0][best])) best = j;
+        CHECK(plan.rows > 1 && plan.token[1] == even.id[0][best]);
+    }
+}
+
+// What the conversation and the last passes say about the next token.
+void test_hints() {
+    using namespace fnx::gl;
+    DraftHints hints;
+    hints.start({1, 2, 3, 4, 5, 9, 9, 2, 3, 6, 9, 9, 2, 3, 6, 8});
+    const HintLookup look = hints.lookup();
+    const int32_t path[] = {2, 3};
+    Hint h = look(path, 2);
+    CHECK(h.pairs == 3 && h.after[0] == 6 && h.after[1] == 4 && h.count(6) == 2 && h.count(4) == 1 && h.count(5) == 0 && !h.old);
+    // A pass held 10 -> 20 -> 30; the reply went on with 11 instead of 10. Behind 11, 20 the target's old opinion on what follows 20 counts.
+    VerifyPlan plan;
+    plan.add(0, 8);
+    plan.add(plan.add(plan.add(0, 10), 20), 30);
+    hints.saw(plan, 0, 15, [](int r) { RowBest b; b.id[0] = 1000 + r; b.p[0] = 0.9f; return b; });
+    hints.add(11);
+    const int32_t again[] = {20, 30};
+    h = look(again, 1);
+    CHECK(h.old && h.old->id[0] == 1002 && h.old_match == 1);
+    h = look(again, 2);
+    CHECK(h.old && h.old->id[0] == 1003 && h.old_match == 2);
+    const int32_t other[] = {21};
+    CHECK(!look(other, 1).old);
+    // The candidates' chances and that of "none of them" make one. A long copy and the noise raise a token's chance; no candidate is no error.
+    int32_t ids[DF_SEL_TOPK];
+    float scores[DF_SEL_TOPK];
+    for (int j = 0; j < DF_SEL_TOPK; ++j) { ids[j] = 100 + j; scores[j] = -0.5f * (float) j; }
+    const auto chance = [&](const Hint& hint, const Draw& draw, int32_t id) {
+        const Candidates c = mix_candidates(ids, scores, false, 1.0f, hint, draw, 0);
+        float sum = 0.0f, of = 0.0f;
+        for (int j = 0; j < c.n; ++j) { CHECK(c.chance[j] >= 0.0f); sum += c.chance[j]; if (c.id[j] == id) of = c.chance[j]; }
+        CHECK(sum > 0.0f && sum <= 1.0001f);
+        return of;
+    };
+    Hint copy;
+    copy.copied = 103;
+    copy.match  = 30;
+    CHECK(chance({}, {}, 100) > chance({}, {}, 103) && chance(copy, {}, 103) > 2.0f * chance({}, {}, 103));
+    int32_t loud = 100, quiet = 100;
+    const TokenNoise noise{7};
+    for (int32_t id : ids) { if (noise(5, id) > noise(5, loud)) loud = id; if (noise(5, id) < noise(5, quiet)) quiet = id; }
+    std::fill(scores, scores + DF_SEL_TOPK, 0.0f);
+    CHECK(chance({}, {&noise, 5, 1.0f}, loud) > chance({}, {&noise, 5, 1.0f}, quiet));
+    std::fill(ids, ids + DF_SEL_TOPK, -1);
+    CHECK(mix_candidates(ids, scores, false, 1.0f, {}, {}, 0).n == 0);
+    // A new conversation forgets both.
+    hints.start({1, 2, 3});
+    CHECK(!look(again, 1).old && look(path, 2).pairs == 0);
+}
+
 }  // namespace
 
 int main() {
     test_tp_geometry();
+    test_noise();
+    test_hints();
     test_fp16_bf16();
     test_draft_window();
     test_weightless_rmsnorm();

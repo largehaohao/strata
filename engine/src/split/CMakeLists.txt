@@ -600,7 +600,7 @@ if(STRATA_BUILD_TESTS)
   target_compile_features(split_glimmer_test PRIVATE cxx_std_17)
   set_target_properties(split_glimmer_test PROPERTIES CUDA_ARCHITECTURES OFF)
   find_package(Threads REQUIRED)
-  target_link_libraries(split_glimmer_test PRIVATE Threads::Threads)
+  target_link_libraries(split_glimmer_test PRIVATE Threads::Threads strata_split_spec)
   add_test(NAME split_glimmer_test COMMAND split_glimmer_test)
   if(TARGET strata-split-glimmer-2)
     # Needs both cards, the model files and reference logits: built and run by hand.

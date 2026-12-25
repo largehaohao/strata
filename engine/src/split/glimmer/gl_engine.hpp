@@ -9,7 +9,6 @@
 #include <initializer_list>
 #include <memory>
 #include <mutex>
-#include <random>
 #include <stdexcept>
 #include <string>
 #include <thread>
@@ -18,6 +17,7 @@
 #include <cuda_fp16.h>
 
 #include "gl_config.hpp"
+#include "gl_draft.hpp"
 #include "gl_model.hpp"
 
 namespace fnx::gl {
@@ -50,6 +50,9 @@ inline Logits logits_for(const SampleParams& sp) {
     return sp.top_k > 0 && sp.top_k <= SAMPLE_TOPK ? Logits::Candidates : Logits::All;
 }
 
+// The same for a verify pass, whose candidates also tell which drafts to try next (GlEngine::verify_best).
+inline Logits verify_logits_for(const SampleParams& sp) { return logits_for(sp) == Logits::Best ? Logits::Candidates : logits_for(sp); }
+
 // A call into the GPU runtime failed or one card stopped answering. The engine cannot be used any more.
 struct GpuError : std::runtime_error { using std::runtime_error::runtime_error; };
 // The target's logits are NaN. The engine has dropped its cached tokens, and the next prompt starts from token 0.
@@ -78,7 +81,7 @@ public:
 
     void reset();
 
-    // Evaluate prompt tokens with prefix reuse. Returns the reused token count, which is up to DF_SW_WIN + 15 below the shared
+    // Evaluate prompt tokens with prefix reuse. Returns the reused token count, which is up to draft_window() + 15 below the shared
     // prefix when the drafter's caches do not reach back that far.
     // on_progress(done, total): first with the reused prefix, then after every chunk.
     int eval_prompt(const std::vector<int>& tokens,
@@ -89,14 +92,16 @@ public:
     // Forward a single token at current pos_ (advances pos_ and ingests DFlash tap if enabled).
     const float* forward_one(int token_id, bool compute_logits);
 
-    // Sample next token from host_logits_ (row 0).
-    int sample(const SampleParams& sp, const std::vector<int>& history, std::mt19937_64& rng) const;
+    // Sample next token from host_logits_ (row 0). It takes the noise of position history.size().
+    int sample(const SampleParams& sp, const std::vector<int>& history, const TokenNoise& noise) const;
 
     // DFlash-2 speculative decoding API:
     bool has_dflash() const { return model_.has_dflash(); }
+    int  draft_window() const { return model_.df_arch().sliding_window; }
 
-    // Run 5-layer TP2 DFlash-2 on [anchor_tok, mask*15]. The result is valid until the next call.
-    const DraftTable& draft_propose(int32_t anchor_tok);
+    // Run 5-layer TP2 DFlash-2 on [anchor_tok, mask*15]. The result is valid until the next call. With noise, the candidates are
+    // those the target is likely to draw: a rare token with much noise comes before a likelier one without.
+    const DraftTable& draft_propose(int32_t anchor_tok, const Draw& draw = {});
 
     // True when a verify pass may hold alternatives to its drafts (matrix attention and FP16 KV only).
     bool can_verify_alternatives() const;
@@ -106,8 +111,11 @@ public:
     void verify(const VerifyPlan& plan, Logits need);
     void verify_batch(const int32_t* token_ids, int B, Logits need);   // B main rows
 
-    // The target's token behind row `row` of the last verify pass, which was run with logits_for(sp).
-    int verify_sample(int row, const SampleParams& sp, const std::vector<int>& history, std::mt19937_64& rng) const;
+    // The target's token behind row `row` of the last verify pass, which was run with verify_logits_for(sp).
+    int verify_sample(int row, const SampleParams& sp, const std::vector<int>& history, const TokenNoise& noise) const;
+
+    // The target's likeliest tokens behind row `row` of the last verify pass at `temperature`. Empty unless the pass left candidates.
+    RowBest verify_best(int row, float temperature) const;
 
     // Commit the accepted path of the last verify pass, which ends at row `last`: that row and the main rows before it.
     // Advances pos_ and df_pos_ and ingests the taps into the DFlash-2 KV cache. Returns the number of tokens committed.
@@ -214,6 +222,7 @@ private:
     VerifyPlan plan_;               // the last verify pass
     bool    job_branched_   = false;   // the pass is a tree: rows stand where plan_.at says and see plan_.path
     int32_t job_anchor_     = 0;
+    Draw    job_draw_;
 
     void cleanup() noexcept;
     void worker_loop(int c);

@@ -1,0 +1,12 @@
+# edits to the engine for collect.cpp: file@old=>new
+'gl_engine.hpp@class GlEngine {
+public:=>inline std::vector<uint16_t> g_ctx;
+class GlEngine {
+public:' 'gl_engine.hpp@private:
+    enum class JobKind {=>public:
+    enum class JobKind {' 'gl_engine.cu@        kernels::k_rmsnorm<<<rows, 256, 0, s.stream>>>(ctx, cw.df_enc_norm, ctx, DF_N, df.rms_eps);=>        kernels::k_rmsnorm<<<rows, 256, 0, s.stream>>>(ctx, cw.df_enc_norm, ctx, DF_N, df.rms_eps);
+        if (c == 0) {
+            static std::vector<float> f; f.resize((size_t) rows * N); if (g_ctx.empty()) g_ctx.resize((size_t) max_ctx_ * N);
+            gl_ck(cudaMemcpyAsync(f.data(), ctx, f.size() * 4, cudaMemcpyDeviceToHost, s.stream), "ctx"); gl_ck(cudaStreamSynchronize(s.stream), "ctx");
+            uint16_t* o = g_ctx.data() + (size_t) (df_pos + row) * N; for (size_t i = 0; i < f.size(); ++i) o[i] = f32_to_fp16(f[i]);
+        }'
