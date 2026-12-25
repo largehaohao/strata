@@ -146,6 +146,19 @@ struct NcSuffixDrafter {
         return best_end;
     }
 
+    // The tokens from hist[from] on. Past the end of hist the copy goes on with what it has just written, so a run of
+    // one token (or any repeated pattern) is drafted at full length and not one period at a time.
+    std::vector<int> copy_from(int from, int max_k, int vocab) const {
+        std::vector<int> out;
+        for (int i = 0; i < max_k; ++i) {
+            const size_t p = (size_t) (from + i);
+            const int tok = p < hist.size() ? hist[p] : out[p - hist.size()];
+            if (tok < 0 || tok >= vocab) break;
+            out.push_back(tok);
+        }
+        return out;
+    }
+
     std::vector<int> propose(int max_k, int vocab, int* out_match_len = nullptr) {
         std::vector<int> out;
         if (out_match_len) *out_match_len = 0;
@@ -154,13 +167,8 @@ struct NcSuffixDrafter {
 
         const int hsz = (int) hist.size();
         // Fast path: extend live contiguous cursor without re-hashing
-        if (cur_pos >= 0 && cur_pos < hsz - 1 && cur_len >= n) {
-            const int take = std::min(max_k, (hsz - 1) - cur_pos);
-            for (int i = 0; i < take; ++i) {
-                const int tok = hist[(size_t) (cur_pos + i)];
-                if (tok < 0 || tok >= vocab) break;
-                out.push_back(tok);
-            }
+        if (cur_pos >= 0 && cur_pos < hsz && cur_len >= n) {
+            out = copy_from(cur_pos, max_k, vocab);
             if (!out.empty()) {
                 if (out_match_len) *out_match_len = cur_len;
                 return out;
@@ -171,12 +179,7 @@ struct NcSuffixDrafter {
         const int best_end = find_best_match(hist.data(), hsz, hsz, mlen);
         if (best_end < 0) return out;
         const int next0 = best_end + 1;
-        const int take = std::min(max_k, (hsz - 1) - next0);
-        for (int i = 0; i < take; ++i) {
-            const int tok = hist[(size_t) (next0 + i)];
-            if (tok < 0 || tok >= vocab) break;
-            out.push_back(tok);
-        }
+        out = copy_from(next0, max_k, vocab);
         if (!out.empty()) {
             cur_pos = next0;
             cur_len = mlen;

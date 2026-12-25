@@ -379,6 +379,17 @@ int main(int argc, char** argv) {
         auto join_gen = [&]() {
             if (gen_thread.joinable()) gen_thread.join();
         };
+        // Ends the running request, then does the command. A failed command answers ERR: only a failed start ends the process.
+        auto run_idle = [&](const auto& command) {
+            cancel.store(true, std::memory_order_release);
+            join_gen();
+            try {
+                command();
+                say("OK");
+            } catch (const std::exception& ex) {
+                say(std::string("ERR ") + ex.what());
+            }
+        };
 
         std::string line;
         while (std::getline(std::cin, line)) {
@@ -394,28 +405,23 @@ int main(int argc, char** argv) {
             } else if (line == "STOP" || line.rfind("BSTOP", 0) == 0) {
                 cancel.store(true, std::memory_order_release);
             } else if (line == "RESET") {
-                cancel.store(true, std::memory_order_release);
-                join_gen();
-                engine.reset();
-                session_drafter_hist.clear();
-                pending_pred.clear();
-                pred_cursor.clear();
-                say("OK");
+                run_idle([&]() {
+                    engine.reset();
+                    session_drafter_hist.clear();
+                    pending_pred.clear();
+                    pred_cursor.clear();
+                });
             } else if (line == "CACHE_CLEAR") {
-                join_gen();
-                engine.clear_prefix_cache();
-                say("OK");
+                run_idle([&]() { engine.clear_prefix_cache(); });
             } else if (line == "PRED" || line.rfind("PRED ", 0) == 0) {
-                join_gen();
-                pending_pred.clear();
-                if (line.size() > 5) {
-                    std::istringstream pss(line.substr(5));
+                run_idle([&]() {
+                    pending_pred.clear();
+                    std::vector<int> pred;
+                    std::istringstream pss(line.substr(4));
                     std::string ptok;
-                    while (pss >> ptok) {
-                        parse_id_token(ptok, pending_pred);
-                    }
-                }
-                say("OK");
+                    while (pss >> ptok) parse_id_token(ptok, pred);
+                    pending_pred = std::move(pred);   // all of it or, after a bad token, nothing
+                });
             } else if (line == "VRAM" || line.rfind("VRAM ", 0) == 0) {
                 // Non-blocking telemetry: NcExpertCache hit/miss/swap counters are atomic and safe to read during GEN
                 auto info = engine.vram_info();
@@ -504,8 +510,9 @@ int main(int argc, char** argv) {
                                                   req.sp.presence_penalty == 0.0f &&
                                                   req.sp.frequency_penalty == 0.0f);
                         const bool allow_spec = fast_greedy || args.spec_sampled;
-                        if (allow_spec && args.lookup_k > 0) {
-                            if (!session_v3) {
+                        const bool look = allow_spec && args.lookup_k > 0;
+                        if (look) {
+                            if (!args.spec_policy && !session_v3) {   // the suffix drafter takes its place under spec_policy
                                 session_v3.emplace((size_t) engine.max_ctx() + 4096, 0, -1,
                                                    fnx::lookup_v3_shadow_codec(), args.lookup_sam);
                             }
@@ -517,14 +524,14 @@ int main(int argc, char** argv) {
                                 session_drafter_hist.size() <= req.ids.size() &&
                                 std::equal(session_drafter_hist.begin(), session_drafter_hist.end(), req.ids.begin());
                             if (!exact_prefix) {
-                                session_v3->sync_prompt(req.ids, fnx::nc::VOCAB);
+                                if (session_v3) session_v3->sync_prompt(req.ids, fnx::nc::VOCAB);
                                 if (session_bigram) session_bigram->reset(req.ids);
                                 if (args.spec_policy) session_sfx.reset(req.ids, 3);
                                 session_drafter_hist = req.ids;
                             } else if (session_drafter_hist.size() < req.ids.size()) {
                                 const size_t off = session_drafter_hist.size();
                                 const int delta = (int) (req.ids.size() - off);
-                                session_v3->append_committed(req.ids.data() + off, delta, fnx::nc::VOCAB);
+                                if (session_v3) session_v3->append_committed(req.ids.data() + off, delta, fnx::nc::VOCAB);
                                 if (session_bigram) session_bigram->append(req.ids.data() + off, delta);
                                 if (args.spec_policy) session_sfx.append(req.ids.data() + off, delta);
                                 session_drafter_hist.insert(session_drafter_hist.end(),
@@ -536,13 +543,13 @@ int main(int argc, char** argv) {
                         pred_cursor.set_prediction(pred);
                         const size_t gen_hist_start = req.ids.size();
                         auto* v3 = (allow_spec && session_v3) ? &(*session_v3) : nullptr;
-                        auto* bigram = (allow_spec && session_bigram) ? &(*session_bigram) : nullptr;
-                        auto* sfx = (allow_spec && args.spec_policy) ? &session_sfx : nullptr;
+                        auto* bigram = (look && session_bigram) ? &(*session_bigram) : nullptr;
+                        auto* sfx = (look && args.spec_policy) ? &session_sfx : nullptr;
                         auto commit_drafter_tok = [&](int tok) {
                             if (engine.has_mtp() && args.mtp_draft_vocab > 0) engine.register_draft_tokens(&tok, 1);
                             if (pred_cursor.active()) pred_cursor.note_token(tok);
-                            if (v3) {
-                                v3->append_committed(&tok, 1, fnx::nc::VOCAB);
+                            if (look) {
+                                if (v3) v3->append_committed(&tok, 1, fnx::nc::VOCAB);
                                 if (bigram) bigram->append(&tok, 1);
                                 if (sfx) {
                                     sfx->append(&tok, 1);
@@ -565,14 +572,19 @@ int main(int argc, char** argv) {
                             finish = "length";
                         } else {
                             constexpr int DECODE_CKPT_STRIDE = 1024;
+                            int last_ckpt_pos = -1;   // a second save at the same position would wait for the first one's page copies
+                            auto checkpoint_if_due = [&]() {
+                                const int pos = engine.pos();
+                                if (!engine.has_prefix_cache() || pos % DECODE_CKPT_STRIDE != 0 || pos == last_ckpt_pos) return;
+                                last_ckpt_pos = pos;
+                                engine.save_decode_checkpoint();
+                            };
                             while (generated < req.max_new && engine.pos() < engine.max_ctx()) {
                                 if (cancel.load(std::memory_order_acquire)) {
                                     finish = "cancel";
                                     break;
                                 }
-                                if (engine.has_prefix_cache() && (engine.pos() % DECODE_CKPT_STRIDE) == 0) {
-                                    engine.save_decode_checkpoint();
-                                }
+                                checkpoint_if_due();
                                 const int cfg_max_k = allow_spec
                                     ? std::max(args.lookup_k, engine.has_mtp() ? args.mtp_k : 0)
                                     : 0;
@@ -660,7 +672,7 @@ int main(int argc, char** argv) {
                                         }
                                     }
                                 }
-                                if (allow_spec && drafts.empty() && v3 && bigram && max_k >= 1) {
+                                if (allow_spec && drafts.empty() && bigram && max_k >= 1) {
                                     const int bk = std::min(max_k, args.lookup_bigram_k);
                                     if (bk >= 1) {
                                         drafts = bigram->propose(bk, fnx::nc::VOCAB);
@@ -682,9 +694,7 @@ int main(int argc, char** argv) {
                                         finish = "length";
                                         break;
                                     }
-                                    if (engine.has_prefix_cache() && (engine.pos() % DECODE_CKPT_STRIDE) == 0) {
-                                        engine.save_decode_checkpoint();
-                                    }
+                                    checkpoint_if_due();
                                     x = y;
                                     continue;
                                 }
@@ -786,10 +796,8 @@ int main(int argc, char** argv) {
                                 } else if (n_keep < B) {
                                     engine.rollback_verify(n_keep);
                                 }
-                                if (!done_now && engine.has_prefix_cache() && (engine.pos() % DECODE_CKPT_STRIDE) == 0) {
-                                    engine.save_decode_checkpoint();
-                                }
                                 if (done_now) break;
+                                checkpoint_if_due();
                                 x = next_x;
                             }
                         }

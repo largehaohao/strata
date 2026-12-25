@@ -293,6 +293,7 @@ public:
         active_.store(false, std::memory_order_release);
         sub_pending_.store(0, std::memory_order_release);
         sub_epoch_.store(0, std::memory_order_release);
+        coord_parked_ = false;
         // Primary coordinator thread polls the mailbox; helper threads split rows / experts in parallel.
         helpers_.reserve((size_t) std::max(0, n_workers_ - 1));
         for (int wi = 1; wi < n_workers_; ++wi) {
@@ -310,13 +311,22 @@ public:
         }
     }
 
+    // Forgets a request nobody waits for any more (the pass that made it failed). The card must be idle.
+    void drop_pending() {
+        if (!coord_.joinable()) return;
+        set_active(false);
+        std::unique_lock<std::mutex> lk(mu_);
+        cv_.wait(lk, [&]() { return coord_parked_; });
+        last_seq_ = __atomic_load_n(&mb_->req_seq, __ATOMIC_ACQUIRE);
+        __atomic_store_n(&mb_->done_seq, last_seq_, __ATOMIC_RELEASE);
+    }
+
     void stop() {
         if (!coord_.joinable() && helpers_.empty()) return;
         quit_.store(true, std::memory_order_release);
         active_.store(false, std::memory_order_release);
         {
             std::lock_guard<std::mutex> lk(mu_);
-            sub_epoch_.fetch_add(1, std::memory_order_release);
             cv_.notify_all();
         }
         if (coord_.joinable()) coord_.join();
@@ -499,30 +509,36 @@ private:
 
     void helper_loop(int wi) {
         uint64_t seen = 0;
-        while (!quit_.load(std::memory_order_acquire)) {
+        while (true) {
+            // A job that was handed out is always done, also after set_active(false) or stop(): the others wait at its barriers.
+            const uint64_t epoch = sub_epoch_.load(std::memory_order_acquire);
+            if (epoch != seen) {
+                seen = epoch;
+                run_task_range(wi);
+                sub_pending_.fetch_sub(1, std::memory_order_release);
+                continue;
+            }
             if (!active_.load(std::memory_order_acquire)) {
                 std::unique_lock<std::mutex> lk(mu_);
-                cv_.wait(lk, [&]() { return quit_.load() || active_.load(); });
+                cv_.wait(lk, [&]() { return sub_epoch_.load() != seen || active_.load() || (quit_.load() && coord_parked_); });
+                if (sub_epoch_.load() == seen && quit_.load() && coord_parked_) return;
                 continue;
             }
-            if (sub_epoch_.load(std::memory_order_acquire) == seen) {
 #if defined(__x86_64__) || defined(_M_X64)
-                _mm_pause();
+            _mm_pause();
 #endif
-                continue;
-            }
-            seen = sub_epoch_.load(std::memory_order_acquire);
-            if (quit_.load(std::memory_order_acquire)) break;
-            run_task_range(wi);
-            sub_pending_.fetch_sub(1, std::memory_order_release);
         }
     }
 
     void coord_loop() {
-        while (!quit_.load(std::memory_order_acquire)) {
+        while (true) {
             if (!active_.load(std::memory_order_acquire)) {
                 std::unique_lock<std::mutex> lk(mu_);
+                coord_parked_ = true;
+                cv_.notify_all();
                 cv_.wait(lk, [&]() { return quit_.load() || active_.load(); });
+                if (quit_.load()) return;   // parked for good: no job follows, so the helpers may go
+                coord_parked_ = false;
                 continue;
             }
             const uint64_t seq = __atomic_load_n(&mb_->req_seq, __ATOMIC_ACQUIRE);
@@ -564,7 +580,11 @@ private:
                 bar_cnt_.store(0, std::memory_order_relaxed);
                 if (n_workers_ > 1) {
                     sub_pending_.store(n_workers_ - 1, std::memory_order_release);
-                    sub_epoch_.fetch_add(1, std::memory_order_release);
+                    {
+                        std::lock_guard<std::mutex> lk(mu_);   // a helper that just saw !active_ may be going to sleep
+                        sub_epoch_.fetch_add(1, std::memory_order_release);
+                    }
+                    cv_.notify_all();
                 }
                 run_task_range(0);
                 while (sub_pending_.load(std::memory_order_acquire) != 0) {
@@ -598,6 +618,7 @@ private:
     std::atomic<uint64_t> jobs_done_{0};
     std::mutex mu_;
     std::condition_variable cv_;
+    bool coord_parked_ = false;   // under mu_: the coordinator waits in cv_ (or has ended) and has no job open
     std::thread coord_;
     std::vector<std::thread> helpers_;
 

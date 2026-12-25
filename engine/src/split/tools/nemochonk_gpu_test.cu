@@ -602,7 +602,7 @@ void test_gpu_mxfp4_moe_and_router() {
         k_mxfp4_moe_up_relu2_q8_decode<<<dim3((FF_EXP_CARD + 15) / 16, TOPK), 256>>>(d_ep_up, d_tids, d_lat_xq, d_lat_xd, d_moeh);
         k_quantize_q8_1_batch<<<dim3((EXP_DN_NB + 3) / 4, TOPK), 128>>>(d_moeh, d_h_xq, d_h_xd, FF_EXP_CARD, EXP_DN_NB);
         k_mxfp4_moe_down_q8_decode_parts<<<dim3((MOE_LATENT + 7) / 8, 5), 128>>>(d_ep_dn, d_tids, d_tws, d_h_xq, d_h_xd, d_dn_part);
-        k_mxfp4_moe_down_reduce<<<(MOE_LATENT + 255) / 256, 256>>>(d_dn_part, d_upd, STRIDE);
+        k_mxfp4_moe_down_reduce<5><<<(MOE_LATENT + 255) / 256, 256>>>(d_dn_part, d_upd, STRIDE);
         CK(cudaDeviceSynchronize());
         std::vector<float> got_dec(STRIDE);
         CK(cudaMemcpy(got_dec.data(), d_upd, STRIDE * sizeof(float), cudaMemcpyDeviceToHost));
@@ -610,7 +610,7 @@ void test_gpu_mxfp4_moe_and_router() {
         CK(cudaMemset(d_upd, 0, (size_t) B_m * STRIDE * sizeof(float)));
         k_mxfp4_moe_up_relu2_q8_out_decode<<<dim3(FF_EXP_CARD / 32, TOPK), 256>>>(d_ep_up, d_tids, d_lat_xq, d_lat_xd, d_h_xq, d_h_xd);
         k_mxfp4_moe_down_q8_decode_parts<<<dim3((MOE_LATENT + 7) / 8, 5), 128>>>(d_ep_dn, d_tids, d_tws, d_h_xq, d_h_xd, d_dn_part);
-        k_mxfp4_moe_down_reduce<<<(MOE_LATENT + 255) / 256, 256>>>(d_dn_part, d_upd, STRIDE);
+        k_mxfp4_moe_down_reduce<5><<<(MOE_LATENT + 255) / 256, 256>>>(d_dn_part, d_upd, STRIDE);
         CK(cudaDeviceSynchronize());
         std::vector<float> got_dec_fused(STRIDE);
         CK(cudaMemcpy(got_dec_fused.data(), d_upd, STRIDE * sizeof(float), cudaMemcpyDeviceToHost));
@@ -866,7 +866,7 @@ void test_gpu_mxfp4_moe_and_router() {
             d_ep_up, d_out_ids, d_lat_xq, d_lat_xd, d_h_xq, d_h_xd);
         k_mxfp4_moe_down_q8_decode_parts<<<dim3((MOE_LATENT + 7) / 8, 5), 128>>>(
             d_ep_dn, d_out_ids, d_out_w, d_h_xq, d_h_xd, d_dn_part);
-        k_mxfp4_moe_down_reduce<<<(MOE_LATENT + 255) / 256, 256>>>(d_dn_part, d_upd, STRIDE);
+        k_mxfp4_moe_down_reduce<5><<<(MOE_LATENT + 255) / 256, 256>>>(d_dn_part, d_upd, STRIDE);
         CK(cudaDeviceSynchronize());
 
         std::vector<int32_t> got_ids(TOPK);
@@ -2582,10 +2582,10 @@ void test_phase2_kernels() {
         const int max_ctx = n_kv + 8;
         const int max_pages = (max_ctx + IDX_ENV_PAGE - 1) / IDX_ENV_PAGE;
         std::vector<float> h_ki((size_t) n_kv * IDX_DIM);
-        // Make 15% of pages hot and 85% cold so pruning triggers realistically!
+        // One page in three is hot: more than IDX_TOP_K tokens score above the bound of a cold page, so cold pages are pruned
         for (int s = 0; s < n_kv; ++s) {
             const int p = s / IDX_ENV_PAGE;
-            const float sc = (p % 7 == 0) ? 1.5f : 0.08f;
+            const float sc = (p % 3 == 0) ? 1.5f : 0.01f;
             for (int d = 0; d < IDX_DIM; ++d) h_ki[(size_t) s * IDX_DIM + d] = dist(rng) * sc;
         }
         // Quantize K to Q8_0
@@ -2708,6 +2708,22 @@ void test_phase2_kernels() {
         }
         std::printf("  [PASS] GPU Two-Stage 64-tok Envelope Indexer (0 FN vs full scan, pruned %.1f%% pages)\n",
                     100.0 * skipped / total_p);
+        // The full fallback (too many ties) must skip the pruned pages: their scores are left from an earlier token
+        CK(cudaMemset(d_sc, 0x7f, (size_t) 3 * max_ctx * 4));
+        CK(cudaMemset(d_tk_got, 0xff, (size_t) 3 * IDX_TOP_K * 4));
+        CK(cudaMemset(d_hist, 0, (size_t) 3 * IDX_VERIFY_HIST_BINS * 4));
+        k_idx_scores_pruned_and_hist_q8_batch<3><<<256, 256>>>(d_q, d_w, d_kq, d_kd, d_ub, d_tau, max_pages, d_sc, max_ctx, d_pos, d_hist);
+        const uint32_t h_flag[12] = {0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 1};
+        CK(cudaDeviceSynchronize());
+        CK(cudaMemcpy(d_meta, h_flag, sizeof(h_flag), cudaMemcpyHostToDevice));
+        k_indexer_finish_batch<<<3, 1024>>>(d_sc, max_ctx, d_pos, d_meta, d_ci, d_cu, d_tk_got, d_ub, d_tau, max_pages);
+        CK(cudaDeviceSynchronize());
+        CK(cudaMemcpy(h_got.data(), d_tk_got, h_got.size() * 4, cudaMemcpyDeviceToHost));
+        for (int t = 0; t < 3; ++t) {
+            std::sort(h_ref.begin() + t * IDX_TOP_K, h_ref.begin() + (t + 1) * IDX_TOP_K);
+            std::sort(h_got.begin() + t * IDX_TOP_K, h_got.begin() + (t + 1) * IDX_TOP_K);
+        }
+        check_or_die(skipped > 0 && h_ref == h_got, "Two-Stage fallback picks tokens of pruned pages");
         CK(cudaFree(d_kq)); CK(cudaFree(d_kd)); CK(cudaFree(d_emin)); CK(cudaFree(d_emax));
         CK(cudaFree(d_q)); CK(cudaFree(d_w)); CK(cudaFree(d_sc)); CK(cudaFree(d_ub)); CK(cudaFree(d_tau));
         CK(cudaFree(d_pos)); CK(cudaFree(d_tk_ref)); CK(cudaFree(d_tk_got));
@@ -3249,6 +3265,86 @@ void test_recovery_after_a_one_card_error(int rounds) {   // about 10 s a round:
     std::printf("  [PASS] The engine works again after an error on one card\n");
 }
 
+// A verify of six tokens must give the logits of six single steps, whichever switches are on and however the cards exchange.
+void test_switches_match_single_steps() {
+    int ndev = 0;
+    CK(cudaGetDeviceCount(&ndev));
+    if (ndev < 2) {
+        std::printf("  [SKIP] engine switches require 2 GPUs\n");
+        return;
+    }
+    constexpr int MAX_CTX = 3072;
+    size_t free_b = 0, total_b = 0;
+    CK(cudaSetDevice(0));
+    CK(cudaMemGetInfo(&free_b, &total_b));
+    const size_t avail_for_pool = (free_b > ((size_t) 7 << 30)) ? (free_b - ((size_t) 7 << 30)) : (free_b / 2);
+    SyntheticFixture fx(std::max(1024, std::min(11500, (int) (avail_for_pool / EXP_SLOT_BYTES))), 0, MAX_CTX);
+    fx.model->init_test_mtp();
+    for (int c = 0; c < NCARD; ++c) fx.model->card(c).ecache.promote_on = false;
+    setenv("FNX_PREFIX_CACHE", "0", 1);
+    std::atomic<bool> cancel{false};
+    struct Run {
+        std::vector<std::vector<float>> prefill, rows;
+        std::vector<float> h0;
+    };
+    auto rel_rms = [](const std::vector<float>& got, const std::vector<float>& ref) {
+        double d2 = 0.0, w2 = 0.0;
+        for (size_t i = 0; i < ref.size(); ++i) {
+            d2 += ((double) got[i] - ref[i]) * ((double) got[i] - ref[i]);
+            w2 += (double) ref[i] * ref[i];
+        }
+        return std::sqrt(d2 / w2);
+    };
+    // The third run writes two whole index pages token by token before
+    // position 2048, where the indexer starts to select.
+    auto run = [&](NcEngine& eng, bool verify) {
+        Run r;
+        auto keep = [&](const float* lg) { r.rows.emplace_back(lg, lg + VOCAB); };
+        const int runs[][2] = {{40, 3}, {1000, 3}, {1910, 26}};   // prompt tokens, rounds of six
+        for (const auto& rn : runs) {
+            eng.reset();
+            eng.eval_prompt(varied_prompt(rn[0]), cancel, nullptr, nullptr);
+            r.prefill.emplace_back(eng.last_logits(), eng.last_logits() + VOCAB);
+            for (int round = 0; round < rn[1]; ++round) {
+                const int32_t toks[6] = {31 + round * 7, 45 + round * 11, 72 + round * 13, 88 + round * 17, 93 + round * 19, 105 + round * 23};
+                if (verify) {
+                    eng.verify_batch(toks, 6, true);
+                    for (int t = 0; t < 6; ++t) keep(eng.verify_logits(t));
+                    eng.mtp_sync_after_verify(toks, 5, false);
+                } else {
+                    for (int t : toks) keep(eng.forward_one(t, true));
+                }
+            }
+            if (rn[1] > 3) continue;   // over many rounds two equal runs drift apart by up to 7 % in the MTP state
+            std::vector<int> d;
+            std::vector<float> h(N);
+            eng.mtp_draft(19, 1, d, h.data());
+            r.h0.insert(r.h0.end(), h.begin(), h.end());
+        }
+        return r;
+    };
+    Run want;
+    {
+        NcEngine eng(*fx.model, MAX_CTX);
+        want = run(eng, false);
+    }
+    const char* switches[][2] = {{"FNX_PEER", "1"}, {"FNX_PEER", "0"}, {"FNX_IDX_TWO_STAGE", "1"}, {"FNX_MOE_PF_I8", "1"}};
+    for (const auto& sw : switches) {
+        setenv(sw[0], sw[1], 1);
+        NcEngine eng(*fx.model, MAX_CTX);
+        unsetenv(sw[0]);
+        const Run got = run(eng, true);
+        double prefill = 0.0, rows = 0.0;
+        for (size_t i = 0; i < want.prefill.size(); ++i) prefill = std::max(prefill, rel_rms(got.prefill[i], want.prefill[i]));
+        for (size_t i = 0; i < want.rows.size(); ++i) rows = std::max(rows, rel_rms(got.rows[i], want.rows[i]));
+        const double mtp = rel_rms(got.h0, want.h0);
+        const bool ok = prefill < 0.1 && rows < 0.1 && mtp < 0.05;
+        std::printf("  [%s] %s=%s: off by %.4f (prefill), %.4f (verify rows), %.4f (MTP state)\n", ok ? "PASS" : "FAIL", sw[0], sw[1], prefill, rows, mtp);
+        if (!ok) std::exit(1);
+    }
+    unsetenv("FNX_PREFIX_CACHE");
+}
+
 // Both cards run the same model state and only split the work, so after a prefill pass they must hold the same bits. A sum that
 // differs in the last place makes them pick different experts later. The logit checks above are too coarse to see it.
 void test_cards_agree_after_prefill() {
@@ -3474,6 +3570,10 @@ int main(int argc, char** argv) {
             test_cards_agree_after_prefill();
             return 0;
         }
+        if (std::string(argv[i]) == "--switches-only") {
+            test_switches_match_single_steps();
+            return 0;
+        }
         if (std::string(argv[i]) == "--stall-only") {
             test_cache_save_and_cpu_stall();
             return 0;
@@ -3502,6 +3602,7 @@ int main(int argc, char** argv) {
     test_dual_gpu_e2e_and_bench(do_bench);
     if (!do_bench) {
         test_dual_gpu_mtp();
+        test_switches_match_single_steps();
         test_phase3_elastic_kv_and_cpu_experts();
         test_phase4_prefix_cache_parity();
         test_checkpoint_inside_a_pass();

@@ -3,16 +3,20 @@
 // GDP (r=3, d=128, v=64) batched vs sequential equivalence, Latent MoE router + 2-card MXFP4 split,
 // ExpertCache batch deduplication & CLOCK eviction, protocol CSV parsing, and GGUF T_MXFP4 type info.
 #include <algorithm>
+#include <atomic>
 #undef NDEBUG   // the checks below are assert(): a Release build must not drop them
 #include <cassert>
+#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
 #include <limits>
+#include <memory>
 #include <numeric>
 #include <random>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include "gguf.hpp"
@@ -378,6 +382,24 @@ void test_spec_policy_and_drafters() {
     auto tail = sfx.propose_after_chain({18, 19}, 2, 1000);
     assert(tail.size() == 2 && tail[0] == 20 && tail[1] == 21);
 
+    // A run of one token, and a pattern of two, are drafted at full length, by the search and by the live cursor
+    {
+        NcSuffixDrafter run;
+        run.reset({5, 6, 7, 8, 9, 9, 9, 9, 9}, 3);
+        const std::vector<int> nines(6, 9);
+        const auto first = run.propose(6, 1000);
+        const int nine = 9;
+        run.append(&nine, 1);
+        run.on_cursor_observe(nine);
+        const auto next = run.propose(6, 1000);
+        run.reset({5, 1, 2, 1, 2, 1, 2}, 3);
+        const auto two = run.propose(5, 1000);
+        if (first != nines || next != nines || two != std::vector<int>({1, 2, 1, 2, 1})) {
+            std::fprintf(stderr, "  [FAIL] a repeated pattern is not drafted: %zu %zu %zu tokens\n", first.size(), next.size(), two.size());
+            std::exit(1);
+        }
+    }
+
     // 2. NcPredCursor: exact follow + mismatch 3-gram realignment
     NcPredCursor pred;
     pred.set_prediction({1, 2, 3, 4, 5, 6, 7, 8, 9, 10});
@@ -538,6 +560,55 @@ void test_cpu_mxfp4_avx512_vnni() {
     chk(rms < 0.015, "CPU MXFP4 RMS rel vs FP64 exceeded 0.015");
     std::printf("  [PASS] CPU Split-MXFP4 (avx512_vnni=%d, vnni_vs_scalar=%.6f, rms_vs_fp64=%.5f)\n",
                 cpu_mxfp4_detail::cpu_has_avx512_vnni() ? 1 : 0, max_diff, rms);
+}
+
+// A pass that fails lets go of the CPU experts at any moment of a job. stop() must still return.
+void test_cpu_worker_let_go() {
+    std::atomic<bool> finished{false};
+    std::thread watchdog([&]() {
+        for (int i = 0; i < 300 && !finished.load(); ++i) std::this_thread::sleep_for(std::chrono::milliseconds(100));
+        if (!finished.load()) {
+            std::fprintf(stderr, "  [FAIL] the CPU expert threads hang after they were let go\n");
+            std::_Exit(1);
+        }
+    });
+    std::vector<uint8_t> pool(2 * EXP_SLOT_BYTES, 0x7B);
+    auto mb = std::make_unique<CpuMoeMailbox>();
+    std::memset(mb->lat_xq, 1, sizeof(mb->lat_xq));
+    std::fill(std::begin(mb->lat_xd), std::end(mb->lat_xd), 0.01f);
+    auto post = [&](int n_miss) {
+        mb->batch_b = MAX_VERIFY_B;
+        mb->n_miss = n_miss;
+        for (int i = 0; i < n_miss; ++i) {
+            mb->miss_pair[i] = i;
+            mb->miss_off[i] = (uint64_t) (i & 1) * EXP_SLOT_BYTES;
+            mb->miss_w[i] = 0.1f;
+        }
+        return __atomic_add_fetch(&mb->req_seq, 1, __ATOMIC_RELEASE);
+    };
+    std::mt19937 rng(3);
+    for (int round = 0; round < 60; ++round) {
+        mb->req_seq = mb->done_seq = 0;
+        CpuMoeWorker w;
+        w.start(mb.get(), pool.data(), pool.size(), 4);
+        w.set_active(true);
+        post(MAX_VERIFY_B * TOPK);
+        for (volatile unsigned i = rng() % 60000; i > 0; i = i - 1) {}
+        w.set_active(false);
+        if (round & 1) {
+            // the next request starts clean, and its own job is answered
+            w.drop_pending();
+            assert(mb->done_seq == mb->req_seq);
+            w.set_active(true);
+            const uint64_t want = post(3);
+            while (__atomic_load_n(&mb->done_seq, __ATOMIC_ACQUIRE) < want) std::this_thread::yield();
+            w.set_active(false);
+        }
+        w.stop();
+    }
+    finished.store(true);
+    watchdog.join();
+    std::printf("  [PASS] CPU expert threads end cleanly when a job is let go\n");
 }
 
 void test_prefix_cache() {
@@ -732,6 +803,7 @@ int main() {
     test_ecache_batch_dedup_clock();
     test_spec_policy_and_drafters();
     test_cpu_mxfp4_avx512_vnni();
+    test_cpu_worker_let_go();
     test_prefix_cache();
     test_sample_params_default_greedy();
     test_sampler_distribution();

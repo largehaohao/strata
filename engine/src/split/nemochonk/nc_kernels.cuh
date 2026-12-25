@@ -6969,7 +6969,10 @@ static __global__ void k_indexer_finish_batch(
     const uint32_t* __restrict__ v_idx_meta,  // [B, 4]
     const int32_t*  __restrict__ v_cand_i,    // [B, IDX_CAND_CAP]
     const uint32_t* __restrict__ v_cand_u,    // [B, IDX_CAND_CAP]
-    int32_t*        __restrict__ out_topk) {  // [B, IDX_TOP_K]
+    int32_t*        __restrict__ out_topk,    // [B, IDX_TOP_K]
+    const float*    __restrict__ page_ub = nullptr,  // two-stage: [B, max_pages]; pages below tau_lb have no scores
+    const float*    __restrict__ tau_lb = nullptr,   // [B]
+    int max_pages = 0) {
     const int t = blockIdx.x;
     const uint32_t* meta = v_idx_meta + (size_t) t * 4;
     const uint32_t flag = meta[3];
@@ -6998,6 +7001,9 @@ static __global__ void k_indexer_finish_batch(
     const int n_kv = *d_pos + t + 1;
     const int total_n = fallback ? n_kv : (int) n_eq;
     const int n_passes = fallback ? 4 : 3;
+    auto scored = [&](int i) {
+        return !fallback || !page_ub || page_ub[(size_t) t * max_pages + i / IDX_ENV_PAGE] >= tau_lb[t];
+    };
 
     __shared__ uint32_t s_hist[4][256];
     __shared__ uint32_t s_warp_tot[8];
@@ -7030,7 +7036,7 @@ static __global__ void k_indexer_finish_batch(
         for (int base = 0; base < total_n; base += 1024) {
             const int i = base + tid;
             const uint32_t u = (i < total_n) ? (fallback ? nc_float_to_ord_u32(sc[i]) : cu[i]) : 0u;
-            const bool active = (i < total_n) && ((u & mask) == pref);
+            const bool active = (i < total_n) && scored(i) && ((u & mask) == pref);
             const uint32_t act_m = __ballot_sync(0xffffffffu, active);
             if (act_m) {
                 const int first_lane = __ffs(act_m) - 1;
@@ -7082,7 +7088,7 @@ static __global__ void k_indexer_finish_batch(
     for (int base = 0; base < total_n; base += 1024) {
         const int i = base + tid;
         const uint32_t u = (i < total_n) ? (fallback ? nc_float_to_ord_u32(sc[i]) : cu[i]) : 0u;
-        const bool match = (i < total_n) && (u > thresh);
+        const bool match = (i < total_n) && scored(i) && (u > thresh);
         const uint32_t mask_w = __ballot_sync(0xffffffffu, match);
         if (mask_w) {
             uint32_t wbase = 0u;
@@ -7101,7 +7107,7 @@ static __global__ void k_indexer_finish_batch(
         if (__shfl_sync(0xffffffffu, stop, 0)) break;
         const int i = base + tid;
         const uint32_t u = (i < total_n) ? (fallback ? nc_float_to_ord_u32(sc[i]) : cu[i]) : 0u;
-        const bool match = (i < total_n) && (u == thresh);
+        const bool match = (i < total_n) && scored(i) && (u == thresh);
         const uint32_t mask_w = __ballot_sync(0xffffffffu, match);
         if (mask_w) {
             uint32_t wbase = 0u;
@@ -9825,7 +9831,9 @@ static __global__ void k_mxfp4_moe_down_q8_decode_parts(
     }
 }
 
-// Reduce [5, MOE_LATENT] partials -> upd[N .. N + MOE_LATENT - 1]: Grid = 3, Block = 256
+// Reduce [N_PARTS, MOE_LATENT] partials -> upd[N .. N + MOE_LATENT - 1]: Grid = 3, Block = 256
+// N_PARTS is what the down kernel before it wrote: 5 (two experts a part) or TOPK (one).
+template <int N_PARTS>
 static __global__ void k_mxfp4_moe_down_reduce(
     const float* __restrict__ part_dn,
     float* __restrict__ upd,
@@ -9833,11 +9841,10 @@ static __global__ void k_mxfp4_moe_down_reduce(
     (void) upd_stride;
     const int r = blockIdx.x * blockDim.x + threadIdx.x;
     if (r >= MOE_LATENT) return;
-    upd[N + r] = part_dn[0 * MOE_LATENT + r]
-               + part_dn[1 * MOE_LATENT + r]
-               + part_dn[2 * MOE_LATENT + r]
-               + part_dn[3 * MOE_LATENT + r]
-               + part_dn[4 * MOE_LATENT + r];
+    float sum = part_dn[r];
+    #pragma unroll
+    for (int p = 1; p < N_PARTS; ++p) sum += part_dn[(size_t) p * MOE_LATENT + r];
+    upd[N + r] = sum;
 }
 
 // Zero MoE output slice upd[t, N .. N + MOE_LATENT - 1] before grouped atomic accumulation
@@ -11605,22 +11612,29 @@ static __global__ void k_idx_page_ub_batch(
         nc_fp16_bits_to_f32((uint16_t) (mx2.y >> 16))
     };
 
+    float k_abs = 0.0f;
+    #pragma unroll
+    for (int i = 0; i < 4; ++i) k_abs += fmaxf(fabsf(mn[i]), fabsf(mx[i]));
     float ub = 0.0f;
     #pragma unroll
     for (int h = 0; h < IDX_HEADS; ++h) {
         const float w = __ldg(w_idx + (size_t) t * IDX_HEADS + h);
         if (w <= 0.0f) continue;
         const float4 qv = __ldg(reinterpret_cast<const float4*>(q_idx + ((size_t) t * IDX_HEADS + h) * IDX_DIM + d0));
+        // The scores use q in Q8_1: each value is off by up to half a step of its 32-value block (8 lanes).
+        float amax = fmaxf(fmaxf(fabsf(qv.x), fabsf(qv.y)), fmaxf(fabsf(qv.z), fabsf(qv.w)));
+        #pragma unroll
+        for (int o = 4; o > 0; o >>= 1) amax = fmaxf(amax, nc_shfl_xor(amax, o));
         float dot = fmaxf(qv.x * mn[0], qv.x * mx[0]) +
                     fmaxf(qv.y * mn[1], qv.y * mx[1]) +
                     fmaxf(qv.z * mn[2], qv.z * mx[2]) +
-                    fmaxf(qv.w * mn[3], qv.w * mx[3]);
+                    fmaxf(qv.w * mn[3], qv.w * mx[3]) + k_abs * amax * (0.5f / 127.0f);
         #pragma unroll
         for (int o = 16; o > 0; o >>= 1) dot += nc_shfl_xor(dot, o);
         if (dot > 0.0f) ub += w * dot;
     }
     if (lane == 0) {
-        // Small safety slack (0.5% + 1e-3) accounts for FP32->Q8_1 rounding differences so UB >= Q8_1 score strictly!
+        // Slack for the FP32 sums; the rounding of q is in the bound itself
         page_ub[(size_t) t * max_pages + p] = ub * 1.015f + 0.05f;
     }
 }

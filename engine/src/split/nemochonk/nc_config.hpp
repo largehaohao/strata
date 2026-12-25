@@ -18,7 +18,7 @@
 namespace fnx::nc {
 
 constexpr int NCARD = FNX_NCARD;
-static_assert(NCARD == 2 || NCARD == 4, "strata-split-nemochonk supports 2 or 4 cards");
+static_assert(NCARD == 2, "strata-split-nemochonk supports 2 cards");
 constexpr int PREFILL_MAX_B = 2048;
 
 // FNX_NC_FAST=1 turns the faster prefill and decode paths on (AMD). Without it the engine computes as it did before they were added.
@@ -109,6 +109,9 @@ constexpr size_t EXP_DN_BYTES        = EXP_DN_QS_BYTES + EXP_DN_SC_BYTES;       
 
 constexpr size_t EXP_SLOT_BYTES      = EXP_UP_BYTES + EXP_DN_BYTES;                 // 1,671,168 B (~1.594 MiB, 16B-aligned)
 constexpr int    MOE_MAX_TILES       = 1024;                                        // >= ceil(PREFILL_MAX_B * TOPK / 64) + NEXP (832)
+constexpr int    MOE_BUCKET_TILES    = PREFILL_MAX_B * TOPK / 33;                   // 620: tiles of one FNX_MOE_PF_I8 bucket
+static_assert(MOE_BUCKET_TILES >= NEXP, "an expert may add one tile to each of the small buckets");
+constexpr int    MOE_TILE_ENTRIES    = 3 * MOE_BUCKET_TILES > MOE_MAX_TILES ? 3 * MOE_BUCKET_TILES : MOE_MAX_TILES;
 
 // Split-Q8_0 matrix on device: 16B-aligned int8 weights [n_out, n_in] + uint16_t fp16 scales [n_out, n_in / 32]
 struct Q8Split {
