@@ -40,6 +40,7 @@ public:
     // Draws the next token from `logits` after the `hist_len` tokens of `hist` (read by the penalties only).
     // draft_tok >= 0 tests a drafted token: the result follows the same distribution, and `accepted` says whether it is the draft.
     // `drawn_from` is the distribution the draft was drawn from (nullptr: the drafter had no choice).
+    // Returns -1 when no logit is finite.
     int sample(const float* logits, int n_vocab, const SampleParams& sp, const int* hist, int hist_len,
                std::mt19937_64& rng, int draft_tok, bool& accepted, const DraftDist* drawn_from = nullptr) {
         const float* lg = logits;
@@ -62,7 +63,7 @@ public:
         cand_.clear();
         for (const auto& r : rows) if (r.first >= floor) cand_.push_back(r);
         std::sort(cand_.begin(), cand_.end(), [](const auto& a, const auto& b) { return a.second < b.second; });
-        const int y = cand_.empty() ? 0 : draw_candidate(best, sp, rng, draft_tok, drawn_from);
+        const int y = cand_.empty() ? -1 : draw_candidate(best, sp, rng, draft_tok, drawn_from);
         accepted = (y == draft_tok);
         return y;
     }
@@ -169,7 +170,7 @@ private:
 
     int draw(const float* lg, int n_vocab, const SampleParams& sp, std::mt19937_64& rng, int draft_tok, const DraftDist* drawn_from) {
         const float best = max_finite(lg, n_vocab);
-        if (best == -INFINITY) return 0;
+        if (best == -INFINITY) return -1;
         if (sp.temperature <= 0.0f) return (int) (std::find(lg, lg + n_vocab, best) - lg);
 
         cand_.clear();

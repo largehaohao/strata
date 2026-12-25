@@ -22,7 +22,7 @@ from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from serve.frontend import ChatTemplate, literal_tags, mark_think_literals, unmark_think_literals  # noqa: E402
-from serve.server import (ANSWER_RESERVE_MIN, CTX_SLACK, ByteTokenizer, EngineDied, EngineNonFinite, GpuBusy, MockEngine,  # noqa: E402
+from serve.server import (ANSWER_RESERVE_MIN, CTX_SLACK, ByteTokenizer, EngineDied, EngineFault, EngineNonFinite, GpuBusy, MockEngine,  # noqa: E402
                           PP_DONE_TAIL, Service,
                           StrataEngine, Vision, api_key_of, engine_args, key_matches, layer_split_value, prompt_progress,
                           prompt_tokens_seen,
@@ -3095,6 +3095,58 @@ class NonFiniteLogits(unittest.TestCase):
         self.assertEqual(got, [5, 6])
         self.assertEqual(eng.last["finish"], "nonfinite")
         self.assertNotIn("STOP", eng.proc.stdin.getvalue())   # the DONE was read: nothing to stop or drain
+
+
+class EngineFaults(unittest.TestCase):
+    """`ERR engine fault: ...`: a pass failed on the engine's side.  A 503 the client can send again; any other ERR stays a 400."""
+
+    class FaultyEngine(MockEngine):
+        def __init__(self, *a, error, **k):
+            super().__init__(*a, **k)
+            self.error = error
+
+        def generate(self, ids, max_new, sampling, cancel, embeddings=None):
+            raise self.error
+            yield
+
+    def raised_by(self, line):
+        import queue as queue_
+        eng = object.__new__(StrataEngine)
+        eng.lines = queue_.Queue()
+        eng.lines.put(line)
+        eng.proc = SimpleNamespace(stdin=io.StringIO())
+        eng.alive = lambda: True
+        eng.silence_s, eng.can_stop, eng.last = 0, True, None
+        with self.assertRaises(ValueError) as caught:
+            list(eng.generate([1, 2, 3], 10, {}, threading.Event()))
+        return caught.exception
+
+    def test_engine_line(self):
+        fault = self.raised_by("ERR engine fault: nemochonk: peer allreduce failed")
+        self.assertIsInstance(fault, EngineFault)
+        self.assertEqual(str(fault), "nemochonk: peer allreduce failed")
+        self.assertNotIsInstance(self.raised_by("ERR GEN: token id out of range: -1"), EngineFault)
+
+    def test_over_http(self):
+        tok = ByteTokenizer()
+        for error, want in ((EngineFault("peer allreduce failed"), 503), (ValueError("GEN: token id out of range"), 400)):
+            svc = Service(self.FaultyEngine(tok, "ok", max_context=CTX, error=error), tok,
+                          ChatTemplate(ROOT / "serve/chat_template.jinja"))
+            httpd = serve(svc, port=0)
+            base = f"http://127.0.0.1:{httpd.server_address[1]}"
+            try:
+                for path in ("/v1/chat/completions", "/v1/messages"):
+                    body = {"model": "m", "max_tokens": 20, "messages": [{"role": "user", "content": "hi"}]}
+                    req = urllib.request.Request(base + path, data=json.dumps(body).encode(),
+                                                 headers={"Content-Type": "application/json"})
+                    with contextlib.redirect_stdout(io.StringIO()), self.assertRaises(urllib.error.HTTPError) as caught:
+                        urllib.request.urlopen(req, timeout=30)
+                    with caught.exception as e:
+                        self.assertEqual(e.code, want, path)
+                        self.assertIn(str(error), e.read().decode())
+            finally:
+                httpd.shutdown()
+                httpd.server_close()
 
 
 class LayerSplit(unittest.TestCase):

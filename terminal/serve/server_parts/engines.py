@@ -83,6 +83,14 @@ class EngineNonFinite(ValueError):
     ends one that had started (as "length").  A ValueError, so a stream that has started reports it as an error event."""
 
 
+class EngineFault(ValueError):
+    """The engine's `ERR engine fault: ...`: a pass failed on the engine's side, not because of the request, and the
+    engine starts its next request from a clean state.  Not the client's mistake, so a 503 it can send again and not a
+    400.  A ValueError, so a stream that has started reports it as an error event."""
+
+    PREFIX = "ERR engine fault: "
+
+
 class SessionRefused(ValueError):
     """Disk sessions: the engine refused or failed a SAVE / RESTORE and is still in step (`SERR <kind> <published>
     <reason>`).  `kind` is the engine's category - invalid (400), storage (507), memory (503), io (500); `published`:

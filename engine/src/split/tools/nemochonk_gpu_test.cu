@@ -3259,9 +3259,28 @@ void test_checkpoint_inside_a_pass() {
             assert(o->drafts.size() == 3);
         }
     }
+    // An empty thinking block ends the prompt and is missing from the next turn: the checkpoint has to lie before it, also
+    // when the block starts a page's last token (193) or the next page (194).
+    for (int total : {193, 194, 200}) {
+        NcEngine eng(*fx.model, MAX_CTX);
+        std::vector<int> turn(p1.begin(), p1.begin() + total - 2);
+        std::vector<int> next = turn;
+        turn.push_back(THINK_ID);
+        turn.push_back(THINK_END_ID);
+        for (int i = 0; i < 40; ++i) next.push_back(7000 + i);
+        eng.eval_prompt(turn, cancel, nullptr, nullptr);
+        for (int i = 0; i < 5; ++i) eng.forward_one(7000 + i, true);
+        const int want = (total - 2) / 64 * 64;
+        const int got  = eng.eval_prompt(next, cancel, nullptr, nullptr);
+        if (got != want) {
+            std::fprintf(stderr, "  [FAIL] a turn after an empty thinking block: %d of %d prompt tokens reused, expected %d\n", got, total, want);
+            std::exit(1);
+        }
+    }
     unsetenv("FNX_PREFIX_CACHE");
     unsetenv("FNX_PREFIX_CACHE_MIB");
     std::printf("  [PASS] A checkpoint inside a prefill pass equals one at its end, and restores from host memory and on the cards\n");
+    std::printf("  [PASS] An empty thinking block at the end of a prompt does not cost the next turn its checkpoint\n");
 }
 
 void test_phase4_prefix_cache_parity() {
@@ -3565,6 +3584,40 @@ void test_cache_save_and_cpu_stall() {   // about 10 s: the card waits that long
     }
     check_logits("after the CPU experts stalled", score().data(), want.data());
     std::printf("  [PASS] CPU experts that never answer end in an error, and the next request works\n");
+
+    // Rows without a finite logit are told apart from token 0, on every way a token is read.
+    std::vector<float> norm[NCARD];
+    const std::vector<float> nan((size_t) N, NAN);
+    for (int c = 0; c < NCARD; ++c) {
+        norm[c].resize((size_t) N);
+        CK(cudaSetDevice(c));
+        CK(cudaMemcpy(norm[c].data(), fx.model->card(c).output_norm, N * sizeof(float), cudaMemcpyDeviceToHost));
+        CK(cudaMemcpy(fx.model->card(c).output_norm, nan.data(), N * sizeof(float), cudaMemcpyHostToDevice));
+    }
+    score();
+    std::mt19937_64 rng(1);
+    SampleParams greedy, warm;
+    warm.temperature = 0.5f;
+    warm.min_p = 0.05f;
+    const int32_t v[4] = {9, 5, 6, 7};
+    bool ok = false;
+    const int one = eng.sample(greedy, eng.history(), rng);
+    eng.verify_batch(v, 4, false);
+    const int argmax = eng.verify_argmax(1);
+    eng.verify_batch(v, 4, true, &warm);
+    const int cand = eng.verify_sample_step(1, 6, warm, 64, rng, ok);
+    eng.verify_batch(v, 4, true);
+    const int row = eng.verify_sample_step(1, 6, warm, 64, rng, ok);
+    for (int c = 0; c < NCARD; ++c) {
+        CK(cudaSetDevice(c));
+        CK(cudaMemcpy(fx.model->card(c).output_norm, norm[c].data(), N * sizeof(float), cudaMemcpyHostToDevice));
+    }
+    if (one != -1 || argmax != -1 || cand != -1 || row != -1 || ok) {
+        std::fprintf(stderr, "  [FAIL] rows without a finite logit gave tokens %d %d %d %d\n", one, argmax, cand, row);
+        std::exit(1);
+    }
+    check_logits("after the bad rows", score().data(), want.data());
+    std::printf("  [PASS] Rows without a finite logit are reported, not read as token 0\n");
 }
 
 }  // namespace

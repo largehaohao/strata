@@ -274,6 +274,14 @@ void parse_id_token(const std::string& tok, std::vector<int>& out) {
     }
 }
 
+// The logits of a row had no finite value: the state is lost, and with it every token after this one.
+struct NonFinite {};
+
+int finite_token(int tok) {
+    if (tok < 0) throw NonFinite{};
+    return tok;
+}
+
 GenReq parse_gen(const std::string& line) {
     std::istringstream ss(line);
     std::string cmd;
@@ -312,6 +320,9 @@ GenReq parse_gen(const std::string& line) {
     if (!std::isfinite(r.sp.frequency_penalty)) r.sp.frequency_penalty = 0.0f;
     if (r.sp.repeat_last_n < 1) r.sp.repeat_last_n = 1;
     if (r.max_new == 0) r.prefill_only = true;
+    for (int id : r.ids) {
+        if (id < 0 || id >= fnx::nc::VOCAB) throw std::runtime_error("GEN: token id out of range: " + std::to_string(id));
+    }
     return r;
 }
 
@@ -394,6 +405,19 @@ int main(int argc, char** argv) {
             }
         };
 
+        // A failed pass leaves the state to the reset of the next request, which heals a lost exchange between the cards.
+        // When that request fails as well, only a new process can help: the server starts one after ERR FATAL.
+        int engine_faults = 0;   // in a row
+        auto engine_fault = [&](const char* what) {
+            session_drafter_hist.clear();
+            if (++engine_faults < 2) {
+                say(std::string("ERR engine fault: ") + what);
+                return;
+            }
+            say(std::string("ERR FATAL: ") + what);
+            std::_Exit(1);
+        };
+
         std::string line;
         while (std::getline(std::cin, line)) {
             if (!line.empty() && line.back() == '\r') line.pop_back();
@@ -463,10 +487,19 @@ int main(int argc, char** argv) {
 
                 const std::string req_line = line;
                 gen_thread = std::thread([&, req_line]() {
+                    std::vector<int> pred = std::move(pending_pred);   // of this request only, also when it fails or stops early
+                    pending_pred.clear();
+                    GenReq req;
                     try {
-                        std::vector<int> pred = std::move(pending_pred);   // of this request only, also when it fails or stops early
-                        pending_pred.clear();
-                        const GenReq req = parse_gen(req_line);
+                        req = parse_gen(req_line);
+                    } catch (const std::exception& ex) {   // the client's mistake: the engine's state stays as it is
+                        say(std::string("ERR ") + ex.what());
+                        return;
+                    }
+                    int processed = 0;
+                    int generated = 0;
+                    double prompt_ms = 0.0;
+                    try {
                         if (!req.pred.empty()) pred = req.pred;
                         if (req.ids.empty()) {
                             say("ERR empty prompt");
@@ -478,7 +511,6 @@ int main(int argc, char** argv) {
                             return;
                         }
                         const auto t0 = std::chrono::steady_clock::now();
-                        int processed = 0;
                         const int reused = engine.eval_prompt(
                             req.ids, cancel,
                             [](int done, int total) {
@@ -489,7 +521,7 @@ int main(int argc, char** argv) {
                             say("RESUME " + std::to_string(reused));
                         }
                         const auto t1 = std::chrono::steady_clock::now();
-                        const double prompt_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
+                        prompt_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
 
                         if (cancel.load(std::memory_order_acquire) || processed < (int) req.ids.size()) {
                             session_drafter_hist.clear();
@@ -498,13 +530,13 @@ int main(int argc, char** argv) {
                         }
                         if (req.prefill_only || req.max_new == 0) {
                             engine.finish_prompt();
+                            engine_faults = 0;
                             session_drafter_hist.clear();
                             say(format_done(0, processed, prompt_ms, 0.0, "stop", reused));
                             return;
                         }
 
                         std::mt19937_64 rng(req.sp.seed ? req.sp.seed : (uint64_t) std::chrono::high_resolution_clock::now().time_since_epoch().count());
-                        int generated = 0;
                         int drafts_accepted = 0;
                         int drafts_offered  = 0;
                         double prof_draft_ms = 0, prof_verify_ms = 0, prof_sync_ms = 0; int prof_rounds = 0;
@@ -566,7 +598,7 @@ int main(int argc, char** argv) {
                         const auto td0 = std::chrono::steady_clock::now();
 
                         // First token sampled directly from prompt logits
-                        int x = engine.sample(req.sp, engine.history(), rng);
+                        int x = finite_token(engine.sample(req.sp, engine.history(), rng));
                         say("T " + std::to_string(x));
                         generated++;
                         engine.finish_prompt();
@@ -701,7 +733,7 @@ int main(int argc, char** argv) {
                                 }
                                 if (drafts.empty()) {
                                     engine.forward_one(x, true);
-                                    const int y = engine.sample(req.sp, engine.history(), rng);
+                                    const int y = finite_token(engine.sample(req.sp, engine.history(), rng));
                                     say("T " + std::to_string(y));
                                     generated++;
                                     commit_drafter_tok(y);
@@ -746,6 +778,7 @@ int main(int argc, char** argv) {
                                         target = engine.verify_sample_step(i, drafts[(size_t) i], req.sp, row_hist_len, rng, ok,
                                                                            (size_t) i < draw.dist.size() ? &draw.dist[(size_t) i] : nullptr);
                                     }
+                                    finite_token(target);
                                     say("T " + std::to_string(target));
                                     generated++;
                                     commit_drafter_tok(target);
@@ -780,9 +813,9 @@ int main(int argc, char** argv) {
                                 if (!done_now && accepted == K) {
                                     bool dummy_ok = false;
                                     const int row_hist_len = base_hist_len + 1 + K;
-                                    const int bonus = fast_greedy
+                                    const int bonus = finite_token(fast_greedy
                                         ? engine.verify_argmax(K)
-                                        : engine.verify_sample_step(K, -1, req.sp, row_hist_len, rng, dummy_ok);
+                                        : engine.verify_sample_step(K, -1, req.sp, row_hist_len, rng, dummy_ok));
                                     say("T " + std::to_string(bonus));
                                     generated++;
                                     commit_drafter_tok(bonus);
@@ -832,10 +865,19 @@ int main(int argc, char** argv) {
                         }
                         const auto td1 = std::chrono::steady_clock::now();
                         const double decode_ms = std::chrono::duration<double, std::milli>(td1 - td0).count();
+                        engine_faults = 0;
                         say(format_done(generated, processed, prompt_ms, decode_ms, finish, reused, drafts_accepted, drafts_offered));
-                    } catch (const std::exception& ex) {
+                    } catch (const NonFinite&) {
                         session_drafter_hist.clear();
-                        say(std::string("ERR ") + ex.what());
+                        try {   // the bad values may be in the saved state as well
+                            engine.clear_prefix_cache();
+                            engine.reset();
+                            say(format_done(generated, processed, prompt_ms, 0.0, "nonfinite", 0));
+                        } catch (const std::exception& ex) {
+                            engine_fault(ex.what());
+                        }
+                    } catch (const std::exception& ex) {
+                        engine_fault(ex.what());
                     }
                 });
             } else {

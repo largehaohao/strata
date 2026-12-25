@@ -52,6 +52,8 @@ constexpr int NL          = 40;      // block_count
 constexpr int VOCAB       = 262144;  // Tekken vocabulary size
 constexpr int BOS_ID      = 1;       // <s>
 constexpr int EOS_ID      = 2;       // </s>
+constexpr int THINK_ID     = 34;     // [THINK]
+constexpr int THINK_END_ID = 35;     // [/THINK]
 
 // MQA + Lightning Indexer (DSA) layers: 8 layers (3, 7, 12, 17, 22, 27, 32, 36)
 constexpr int N_HEAD      = 16;

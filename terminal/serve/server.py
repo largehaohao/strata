@@ -169,6 +169,7 @@ from serve.server_parts.engines import (  # noqa: F401  (moved unchanged, file s
     Engine,
     EngineClosing,
     EngineDied,
+    EngineFault,
     EngineNonFinite,
     EngineSilent,
     EngineStarting,
@@ -2768,6 +2769,8 @@ class StrataEngine:
                 elif line.startswith("ERR"):
                     done = True
                     self._raise_if_fatal_gpu(line)
+                    if line.startswith(EngineFault.PREFIX):
+                        raise EngineFault(line[len(EngineFault.PREFIX):].strip())
                     self._swallow_trailing_done(lines_q)  # an engine that ended the request on ERR may still print its DONE
                     raise ValueError(line[4:].strip())
         finally:
@@ -8025,7 +8028,7 @@ def make_handler(svc: Service):
                     self._images(req)
                 else:
                     self._json(404, {"error": {"message": "not found"}})
-            except EngineNonFinite as e:                    # #879, twice: not the request's fault
+            except (EngineNonFinite, EngineFault) as e:     # #879, twice, or a failed pass: not the request's fault
                 print(f"[strata] 503: {e}", flush=True)
                 self._json(503, responses_error_body(str(e), "server_error") if path == "/v1/responses"
                            else {"error": {"type": "server_error", "message": str(e)}})
@@ -8536,7 +8539,7 @@ def make_handler(svc: Service):
                 except EngineDied as e:
                     return self._json(503, responses_error_body(died_note(e), "server_error",
                                                                 code="server_error"))
-                except EngineNonFinite as e:                 # #879, twice: not the request's fault
+                except (EngineNonFinite, EngineFault) as e:  # #879, twice, or a failed pass: not the request's fault
                     return self._json(503, responses_error_body(str(e), "server_error", code="server_error"))
                 except ValueError as e:                      # the engine's ERR line
                     return self._json(500, responses_error_body(str(e), "server_error", code="server_error"))

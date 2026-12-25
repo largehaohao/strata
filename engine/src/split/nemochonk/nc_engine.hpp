@@ -79,6 +79,7 @@ public:
     void finish_prompt();
 
     // Sample next token from the latest logits buffer
+    // sample(), verify_argmax() and verify_sample_step() return -1 when the row has no finite logit.
     int sample(const SampleParams& sp, const std::vector<int>& history, std::mt19937_64& rng) const;
 
     // Speculative verification & GDP state rollback (B in [2, MAX_VERIFY_B])
@@ -263,6 +264,7 @@ private:
     std::thread workers_[NCARD];
 
     void worker_loop(int c);
+    void stop_workers();
     void dispatch_cmd(Cmd c);
     void promote_prompt_experts(int max_swaps);
     enum class PassRole { Single, First, Second };

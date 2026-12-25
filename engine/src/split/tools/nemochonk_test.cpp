@@ -769,7 +769,13 @@ void test_sampler_distribution() {
     const SampleParams greedy;
     assert(smp.sample(lg.data(), V, greedy, nullptr, 0, rng, 40, acc) == 40 && acc);
     const std::vector<float> none((size_t) V, -INFINITY);
-    assert(smp.sample(none.data(), V, greedy, nullptr, 0, rng, 5, acc) == 0 && !acc);
+    assert(smp.sample(none.data(), V, greedy, nullptr, 0, rng, 5, acc) == -1 && !acc);
+    SampleParams warm;
+    warm.temperature = 1.0f;
+    const std::vector<float> nan((size_t) V, NAN);
+    assert(smp.sample(nan.data(), V, warm, nullptr, 0, rng, 5, acc) == -1 && !acc);
+    std::vector<std::pair<float, int>> no_rows;
+    assert(smp.sample_top(no_rows, -INFINITY, warm, rng, 5, acc, nullptr) == -1 && !acc);
 }
 
 // A draft drawn from a drafter's distribution and tested against the target: the results follow the target, and the draft is kept

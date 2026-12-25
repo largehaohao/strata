@@ -4709,6 +4709,12 @@ static __global__ void k_inc_u64(uint64_t* __restrict__ seq) {
     if (threadIdx.x == 0) ++(*seq);
 }
 
+// The host's copy of the error word. The exchanges read the word itself several times each, so it stays in VRAM.
+static __global__ void k_report_err(const uint32_t* __restrict__ d_err, uint32_t* __restrict__ host_err) {
+    const uint32_t e = *reinterpret_cast<const volatile uint32_t*>(d_err);
+    if (threadIdx.x == 0 && e != 0) *reinterpret_cast<volatile uint32_t*>(host_err) = e;
+}
+
 // Exact FP32 P2P Push AllReduce (used for B <= 8 decode / tiny batch)
 static __global__ void k_p2p_allreduce_f32(
     float* __restrict__ x,
