@@ -331,7 +331,7 @@ from serve.server_parts.openai_api import (  # noqa: F401  (moved unchanged, fil
 )
 from serve.frontend import (CALL_END, CALL_START, FUNC_END, FUNC_START, THINK_END, ChatTemplate, Event, OutputParser,  # noqa: E402
                             parser_for_template, anthropic_to_messages, anthropic_tools,
-                            forced_call, images_of, literal_tags, mark_think_literals, openai_to_messages, require_messages,
+                            forced_call, images_of, literal_tags, mark_json_literals, mark_think_literals, openai_to_messages, require_messages,
                             tool_choice_of, unmark_think_literals)
 from serve.mcp import McpCancelled, hub_from_config, resolve_image_results  # noqa: E402
 from serve import appendlog  # noqa: E402
@@ -345,7 +345,7 @@ from serve import hy4_dialect  # noqa: E402
 from serve import inkling_kind  # noqa: E402
 from serve import inkling_dialect  # noqa: E402
 from serve import qwen4_dialect  # noqa: E402
-from serve import nemochonk_dialect  # noqa: E402
+from serve import nemochonk_dialect, nemochonk_kind  # noqa: E402
 from serve.webfiles import subtree_file as web_subtree_file  # noqa: E402
 from strata_control import engine_component  # noqa: E402
 from strata_control import tls  # noqa: E402
@@ -1452,6 +1452,9 @@ class StrataEngine:
             if ids:
                 # only these ids are printed; the engine's comma-separated list, renormalised below
                 keys += " allowed=" + ",".join(str(i) for i in ids)
+        predict = sampling.get("strata_predict")               # OpenAI `prediction` as token ids (serve/nemochonk_kind.py)
+        if nemochonk and isinstance(predict, list) and predict and all(type(x) is int and x >= 0 for x in predict):
+            keys += " predict=" + ",".join(map(str, predict))
         return keys + StrataEngine.projection_key(sampling) + bias_api.engine_key(sampling.get("logit_bias"))
 
     @staticmethod
@@ -3591,6 +3594,14 @@ def _is_qwen4_cfg(cfg: dict) -> bool:
 
 
 
+def with_prediction(svc, req: dict) -> dict:
+    """NemoChonk: the request with OpenAI's `prediction` as token ids under "strata_predict", for the GEN key `predict=`.  A malformed one is a ValueError (a 400)."""
+    if getattr(svc, "family", None) != "nemochonk":
+        return req
+    ids = nemochonk_kind.predict_ids(svc.tok, req)
+    return {**req, "strata_predict": ids} if ids else req
+
+
 def _is_nemochonk_cfg(cfg: dict) -> bool:
     """True when the run config is for Mistral 5 NemoChonk-Nano-95B-A7B."""
     if not isinstance(cfg, dict):
@@ -5529,7 +5540,7 @@ class Service:
         if getattr(self, "family", None) == "qwen4":   # Qwen4-35B-A3B: its own levels (serve/qwen4_dialect.py); the history is at the request's level, no effort-end rewrite
             return self.template.render(messages, tools=tools, **qwen4_dialect.template_kwargs(kwargs))
         if getattr(self, "family", None) == "nemochonk":  # NemoChonk-Nano-95B-A7B: [MODEL_SETTINGS]{"reasoning_effort": "low|high|max"}
-            return self.template.render(messages, tools=tools, **nemochonk_dialect.template_kwargs(kwargs))
+            return self.template.render(messages, tools=tools, **kwargs)     # it converts them itself; twice would turn "none" (None by then) into the default
         effort = kwargs.get("reasoning_effort")
         off = kwargs.get("enable_thinking") is False
         if not self.effort_end or (not off and effort in (None, "", "xhigh", "high")):
@@ -5550,6 +5561,9 @@ class Service:
         the control tokens the template writes are control tokens.  `store=False` (a token count) reuses the kept
         prompts without adding or replacing one."""
         marked, marked_tools, changed = mark_think_literals(messages, tools, self.literals)
+        if getattr(self, "family", None) == "nemochonk":     # a tool's KEY spelled like a control token is text as well (mark_think_literals marks values only)
+            marked_tools, keys_changed = mark_json_literals(marked_tools, self.literals)
+            changed = changed or keys_changed
         prompt = self.render_prompt(marked, marked_tools, kwargs)
         plain = ()
         if changed:
@@ -5850,8 +5864,6 @@ class Service:
                 kw = inkling_dialect.template_kwargs(kw)
             elif getattr(self, "family", None) == "qwen4":
                 kw = qwen4_dialect.template_kwargs(kw)
-            elif getattr(self, "family", None) == "nemochonk":
-                kw = nemochonk_dialect.template_kwargs(kw)
             text = self.template.render(marked, tools=marked_tools, **kw)
             cut = text.find(self.PREFIX_END)
             if cut >= 0:
@@ -8375,6 +8387,7 @@ def make_handler(svc: Service):
             svc.reasoning_budget(req)                         # a bad value is a 400 before anything is sent
             stop_strings(req)                                 # ... and so is a bad stop / stop_sequences
             check_request_sampling(req)                       # ... and a sampling field of the wrong type
+            req = with_prediction(svc, req)                   # ... and a malformed `prediction`
             cancel = threading.Event()
             self._watch_client(cancel)                       # #430 #431 (#1999: before prepare, which can take long)
             ids, thinking, max_new = svc.prepare(messages, tools, kw, max_new, force=force, req=req, cancel=cancel)
@@ -8609,6 +8622,7 @@ def make_handler(svc: Service):
                 raise ResponsesError(str(e), "stop") from None
             try:
                 check_request_sampling(req)                   # the request is also the sampling dict (see below)
+                req = with_prediction(svc, req)
             except ValueError as e:                           # its message starts with the field's name: the param
                 raise ResponsesError(str(e), str(e).partition(":")[0]) from None
             svc.load()

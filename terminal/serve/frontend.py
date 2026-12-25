@@ -462,6 +462,29 @@ def _keep_tool_result_wrap(content, tags: dict[str, str]):
             [{**content[-1], "text": wrap(texts[-1], False, True)}])
 
 
+def mark_json_literals(value, tags: dict[str, str] = LITERAL_TAGS):
+    """(value, changed): a JSON structure (a tool list, a response schema) with every literal control tag marked in its string VALUES and in its dict KEYS.  mark_think_literals marks
+    values only; a property named like a control token would still become the control token when the prompt is encoded with the literals parsed."""
+    def has(v):
+        if isinstance(v, str):
+            return any(tag in v for tag in tags)
+        if isinstance(v, dict):
+            return any(has(k) or has(x) for k, x in v.items())
+        if isinstance(v, list):
+            return any(has(x) for x in v)
+        return False
+
+    def mark(v):
+        if isinstance(v, str):
+            return _mark(v, tags)
+        if isinstance(v, dict):
+            return {mark(k): mark(x) for k, x in v.items()}
+        if isinstance(v, list):
+            return [mark(x) for x in v]
+        return v
+    return (mark(value), True) if has(value) else (value, False)
+
+
 def mark_think_literals(messages: list[dict], tools: list[dict] | None, tags: dict[str, str] = LITERAL_TAGS):
     """#537: (messages, tools) with every literal <think> / </think> (#554: and vision marker) in their text swapped for
     LITERAL_TAGS' marks (or `tags`': literal_tags() adds the control tokens' texts), and
@@ -3219,7 +3242,7 @@ class NemoChonkOutputParser(JsonOutputParser):
         return self._dispatch(self._dialect.feed_channels(delta))
 
     def finish(self, reason: str | None = None) -> list[Event]:
-        out = self._dispatch(self._dialect.feed_channels("", final=True))
+        out = self._dispatch(self._dialect.feed_channels("", final=True, reason=reason))
         return out + super().finish(reason)
 
 

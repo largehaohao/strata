@@ -23,8 +23,10 @@ What it does NOT do (each is a bug of the community engine's dialect, PR #10138,
 from __future__ import annotations
 
 import json
+import logging
 import re
 
+LOGGER = logging.getLogger(__name__)
 _ARRAY_OPEN = re.compile(r"\[\s*\{")
 _ARRAY_WAIT = re.compile(r"\[\s+")
 THINK, THINK_END = "[THINK]", "[/THINK]"
@@ -37,6 +39,7 @@ WRAP_UP = "\n\nI have thought about this long enough; time to give my answer.[/T
 WRAP_UP_SHORT = THINK_END
 
 _NAME_STOPS = (ARGS, CALLS, THINK, THINK_END)
+_BLOCK_TAGS = (CALLS, THINK, THINK_END)      # outside a string, each of them ends an open call
 
 
 def _partial_at(buf: str, tags) -> int:
@@ -60,16 +63,18 @@ def _earliest(buf: str, tags):
     return best, which
 
 
-def _scan_balanced(s: str, open_ch: str, close_ch: str) -> int:
-    """`s` starts (after whitespace) with `open_ch`: the index just past its matching `close_ch` (strings and escapes respected), -1 while it is not closed yet, -2 when `s` does not start with it."""
+def _scan_balanced(s: str, open_ch: str) -> tuple[int, int]:
+    """`s` starts (after whitespace) with `open_ch`: (where the call ends, how much of `s` is certain).
+    The end is -1 while the call is still open and -2 when `s` does not start with `open_ch`.  A call ends just past the closer that leaves no bracket open (strings and escapes respected), or
+    where the next call or thinking block starts.  Certain is the text before the first closer of the wrong kind, which _read_args may have to repair, and before half of a tag."""
     i = 0
     while i < len(s) and s[i].isspace():
         i += 1
     if i >= len(s):
-        return -1
+        return -1, 0
     if s[i] != open_ch:
-        return -2
-    depth, in_str, esc = 0, False, False
+        return -2, 0
+    opened, in_str, esc, wrong = [], False, False, -1
     for k in range(i, len(s)):
         c = s[k]
         if in_str:
@@ -82,12 +87,37 @@ def _scan_balanced(s: str, open_ch: str, close_ch: str) -> int:
         elif c == '"':
             in_str = True
         elif c in "{[":
-            depth += 1
+            if s.startswith(_BLOCK_TAGS, k):
+                return k, k if wrong < 0 else wrong
+            opened.append(c)
         elif c in "}]":
-            depth -= 1
-            if depth == 0:
-                return k + 1 if c == close_ch else -2
-    return -1
+            if opened.pop() + c not in ("{}", "[]") and wrong < 0:
+                wrong = k
+            if not opened:
+                return k + 1, k + 1 if wrong < 0 else wrong
+    if wrong >= 0:
+        return -1, wrong
+    half = -1 if in_str else _partial_at(s, _BLOCK_TAGS)
+    return -1, len(s) if half < 0 else half
+
+
+def _read_args(raw: str, cut: bool) -> str | None:
+    """The arguments of a call that has ended, `raw` as the model wrote them (from the `{` on), as valid JSON; None when they are not.
+    One mistake is repaired: a list left open at the end of its object, `{"items": ["a", "b"}`.  Mistral 5 Nano Preview writes that now and then.  The `]` can only belong before that `}`,
+    except when the list ends with a list (`[[1, 2]}` is [[1, 2]] or [[1], 2]).  A reply that was `cut` off is not repaired: `{"list": ["a"}` may have been going on as `{"list": ["a"}, "op": 1}`."""
+    raw = fixed = raw.strip()
+    while True:
+        try:
+            json.loads(fixed)
+        except (ValueError, RecursionError) as e:                    # RecursionError: a model in a loop, `[[[[[...`
+            at = getattr(e, "pos", -1)                               # json stops at the `}` when a list is still open there
+            if cut or fixed[at:at + 1] != "}" or fixed[:at].rstrip().endswith("]"):
+                return None
+            fixed = fixed[:at] + "]" + fixed[at:]
+        else:
+            if fixed != raw:
+                LOGGER.warning("NemoChonk: a list was still open at the end of its object in the arguments of a tool call; closed it")
+            return fixed
 
 
 def call_text(name: str, args_json: str) -> str:
@@ -105,6 +135,7 @@ class NemochonkDialect:
         self.buf = ""
         self.name = ""
         self.calls = 0
+        self._cut = False            # the reply was cut off (max_tokens, cancel): the model did not end it
         self.max_args_chars = max_args_chars
         self.stream_tools = stream_tools
         self._stream_open = False
@@ -118,6 +149,7 @@ class NemochonkDialect:
 
     def feed_channels(self, text: str = "", final: bool = False, reason=None) -> list[tuple[str, str]]:
         self.buf += text
+        self._cut = final and reason not in (None, "stop")
         out: list[tuple[str, str]] = []
         while True:
             if not self._step(out, final):
@@ -246,7 +278,7 @@ class NemochonkDialect:
         return True
 
     def _step_args(self, out: list, final: bool) -> bool:
-        end = _scan_balanced(self.buf, "{", "}")
+        end, certain = _scan_balanced(self.buf, "{")
         if end == -2:                                                # not a JSON object
             stripped = self.buf.lstrip()
             nxt, tag = _earliest(stripped, (CALLS, THINK, THINK_END))
@@ -274,43 +306,38 @@ class NemochonkDialect:
                 self.buf = ""
                 self._abort(out)
                 return False
-            if final:                                                # the reply ended inside the arguments: text, never run
-                self._call_text += self.buf
-                self.buf = ""
-                self._abort(out)
+            if not final:
+                if self.stream_tools:
+                    self._stream_args(out, certain)
                 return False
-            if self.stream_tools:
-                if not self._stream_open:
-                    stripped = self.buf.lstrip()
-                    if stripped.startswith("{"):
-                        ws = len(self.buf) - len(stripped)
-                        if ws:
-                            self._call_text += self.buf[:ws]
-                            self.buf = stripped
-                        self._stream_open = True
-                        self._stream_sent = 0
-                        out.append(("tool_start", self.name.strip()))
-                if self._stream_open and len(self.buf) > self._stream_sent:
-                    out.append(("tool_args", self.buf[self._stream_sent:]))
-                    self._stream_sent = len(self.buf)
-            return False
-        raw, self.buf = self.buf[:end].strip(), self.buf[end:]
-        try:
-            ok = isinstance(json.loads(raw), dict)
-        except ValueError:
-            ok = False
-        if not ok:
+            end = len(self.buf)                                      # the reply ended inside the arguments
+        raw, self.buf = self.buf[:end], self.buf[end:]
+        args = _read_args(raw, self._cut)
+        if args is None:
             self._call_text += raw
             self._abort(out)
             return True
         if self._stream_open:
-            tail = raw[self._stream_sent:]
+            tail = args[self._stream_sent:]
             if tail:
                 out.append(("tool_args", tail))
-            self._emit(out, raw, kind="tool_end")
+            self._emit(out, args, kind="tool_end")
             return True
-        self._emit(out, raw)
+        self._emit(out, args)
         return True
+
+    def _stream_args(self, out: list, certain: int) -> None:
+        """Send what is certain of the open call's arguments (`certain` counts from the start of the buffer)."""
+        if not self._stream_open:
+            ws = len(self.buf) - len(self.buf.lstrip())
+            self._call_text += self.buf[:ws]
+            self.buf = self.buf[ws:]
+            certain -= ws
+            self._stream_open, self._stream_sent = True, 0
+            out.append(("tool_start", self.name.strip()))
+        if certain > self._stream_sent:
+            out.append(("tool_args", self.buf[self._stream_sent:certain]))
+            self._stream_sent = certain
 
     def _emit(self, out: list, args_json: str, kind: str = "content") -> None:
         out.append((kind, call_text(self.name, args_json)))
@@ -319,7 +346,7 @@ class NemochonkDialect:
         self.state, self.name, self._call_text = "text", "", ""
 
     def _step_array(self, out: list, final: bool) -> bool:
-        end = _scan_balanced(self.buf, "[", "]")
+        end, _ = _scan_balanced(self.buf, "[")
         if end == -2 or (end == -1 and final):
             self._call_text += self.buf
             self.buf = ""
@@ -334,7 +361,7 @@ class NemochonkDialect:
         raw, self.buf = self.buf[:end].strip(), self.buf[end:]
         try:
             items = json.loads(raw)
-        except ValueError:
+        except (ValueError, RecursionError):
             items = None
         if not isinstance(items, list) or not items or not all(isinstance(x, dict) and isinstance(x.get("name"), str) and isinstance(x.get("arguments", {}), (dict, str)) for x in items):
             self._call_text += raw

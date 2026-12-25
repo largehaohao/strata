@@ -148,6 +148,11 @@ def data_url(b: bytes) -> str:
     return "data:image/png;base64," + base64.b64encode(b).decode("ascii")
 
 
+def serve_expands_pictures() -> bool:
+    from serve import server
+    return hasattr(server, "nemochonk_images")
+
+
 class ServeWithTheNcxEngine(unittest.TestCase):
     """serve/server.py + the mock in its ncx-pictures mode: 200s, and the GEN line holds the full layout."""
 
@@ -171,6 +176,7 @@ class ServeWithTheNcxEngine(unittest.TestCase):
                     rows = []
         return out
 
+    @unittest.skipUnless(serve_expands_pictures(), "serve/server.py does not use nemochonk_images on this branch: the split engine has no vision")
     def test_openai_chat_one_two_and_earlier_turn_pictures(self):
         from serve.test_nemochonk_serve_e2e import post_json
         small, mid, wide = data_url(png(64, 64)), data_url(png(448, 448)), data_url(png(1000, 300))
@@ -199,6 +205,7 @@ class ServeWithTheNcxEngine(unittest.TestCase):
             _, _, ids = h.gens()[-1]
             self.assertEqual(self.blocks(ids), [(3, 3), (16, 16)])
 
+    @unittest.skipUnless(serve_expands_pictures(), "serve/server.py does not use nemochonk_images on this branch: the split engine has no vision")
     def test_anthropic_messages_with_a_base64_picture(self):
         from serve.test_nemochonk_serve_e2e import post_json
         b64 = base64.b64encode(png(448, 448)).decode("ascii")
@@ -208,6 +215,15 @@ class ServeWithTheNcxEngine(unittest.TestCase):
                                                                                               {"type": "text", "text": "describe"}]}]})
             self.assertEqual(r["content"][-1]["text"], "Grey.")
             self.assertEqual(self.blocks(h.gens()[-1][2]), [(16, 16)])
+
+    @unittest.skipIf(serve_expands_pictures(), "serve expands pictures")
+    def test_a_picture_is_a_400_and_nothing_is_sent(self):
+        from serve.test_nemochonk_serve_e2e import post_error, post_json
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as td, self.harness(td, ["hi</s>"]) as h:
+            code, _ = post_error(f"{h.base}/v1/chat/completions", {"messages": [{"role": "user", "content": [{"type": "text", "text": "what?"}, {"type": "image_url", "image_url": {"url": data_url(png(64, 64))}}]}]})
+            self.assertEqual(code, 400)
+            post_json(f"{h.base}/v1/chat/completions", {"messages": [{"role": "user", "content": "hi"}]})
+            self.assertEqual(len(h.gens()), 1)
 
     def test_text_only_prompts_are_the_same_ids_as_before(self):
         from serve.test_nemochonk_serve_e2e import post_json

@@ -176,6 +176,59 @@ class NemoChonkDialectTests(unittest.TestCase):
         self.assertTrue(any(e.kind == "tool_start" for e in evs2))
         self.assertFalse(any(e.kind == "tool_call" for e in evs2))
 
+    def each_way(self, reply, reason="stop"):
+        """The calls that run and the text of `reply`, read whole and streamed, in pieces of several sizes.  The streamed pieces of a call must add up to its arguments."""
+        whole = nemochonk_dialect.call_text
+        for stream, size in [(s, n) for s in (False, True) for n in (1, 3, 7, len(reply))]:
+            d, calls, text, name, sent = nemochonk_dialect.NemochonkDialect(stream_tools=stream), [], "", "", ""
+            events = [e for i in range(0, len(reply), size) for e in d.feed_channels(reply[i:i + size])]
+            for kind, t in events + d.feed_channels("", final=True, reason=reason):
+                if kind == "tool_start":
+                    name, sent = t, ""
+                elif kind == "tool_args":
+                    sent += t
+                elif kind == "tool_end":
+                    self.assertEqual(whole(name, sent), t)
+                    calls.append(t)
+                elif kind == "tool_abort":
+                    text += "<aborted>"
+                elif t.startswith("<tool_call>"):
+                    calls.append(t)
+                elif kind != "reasoning":
+                    text += t
+            yield calls, text
+
+    def test_a_list_left_open_at_the_end_of_its_object_is_closed(self):
+        whole = nemochonk_dialect.call_text
+        todo = '[TOOL_CALLS]todo[ARGS]{"op": "init", "list": [{"phase": "Fix ]}", "items": ["Read", "Edit [x"}, {"phase": "Test", "items": ["Run"}]}'
+        fixed = whole("todo", '{"op": "init", "list": [{"phase": "Fix ]}", "items": ["Read", "Edit [x"]}, {"phase": "Test", "items": ["Run"]}]}')
+        for after, more in (("", []), ("\n", []), ("[THINK]ok[/THINK]", []), ('[TOOL_CALLS]read[ARGS]{"path": "x"}', [whole("read", '{"path": "x"}')])):
+            for calls, text in self.each_way(todo + after):
+                self.assertEqual((calls, text.strip()), ([fixed, *more], ""), after)
+
+    def test_a_broken_call_is_not_guessed_and_takes_nothing_with_it(self):
+        read = nemochonk_dialect.call_text("read", '{"path": "x"}')
+        for raw in ('{"list": ["a", "b"}, "op": "init"}',                    # a `}` for the `]`: must not run without "op"
+                    '{"list": [[1, 2]}',                                     # [[1, 2]] or [[1], 2]
+                    '{"list": ["a", {"b": 1',                                # never closed
+                    '{"list": ["a"}, "text": "[TOOL_CALLS]rm[ARGS]{}"]',     # a call in one of its strings is no call
+                    '{"op": "init"]\nNow the 5" case. '):                    # the text after it is not part of it
+            for calls, text in self.each_way("[TOOL_CALLS]todo[ARGS]" + raw + '[TOOL_CALLS]read[ARGS]{"path": "x"} done [1]'):
+                self.assertEqual(calls, [read], raw)
+                self.assertTrue(text.endswith(" done [1]"), text)
+                if not text.startswith("<aborted>"):                         # streamed: the client already has the start of the call
+                    self.assertEqual(text, "[TOOL_CALLS]todo[ARGS]" + raw + " done [1]")
+        for reason in ("length", "cancel"):                                  # cut off here: `, "op": "init"}` may have been next
+            for calls, _ in self.each_way('[TOOL_CALLS]todo[ARGS]{"list": ["a", "b"}', reason):
+                self.assertEqual(calls, [], reason)
+
+    def test_the_parser_tells_the_dialect_that_the_reply_was_cut(self):
+        cls = frontend.parser_for_template(OFFICIAL_TEMPLATE)
+        for reason, n in (("stop", 1), ("length", 0)):
+            p = cls(tools=[{"name": "todo", "parameters": {"type": "object"}}])
+            events = p.feed('[TOOL_CALLS]todo[ARGS]{"list": ["a", "b"}') + p.finish(reason)
+            self.assertEqual(sum(e.kind == "tool_call" for e in events), n, reason)
+
 
 if __name__ == "__main__":
     unittest.main()
