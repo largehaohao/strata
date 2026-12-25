@@ -772,6 +772,126 @@ void test_sampler_distribution() {
     assert(smp.sample(none.data(), V, greedy, nullptr, 0, rng, 5, acc) == 0 && !acc);
 }
 
+// A draft drawn from a drafter's distribution and tested against the target: the results follow the target, and the draft is kept
+// as often as the two distributions overlap. sample_top() does what sample() does.
+void test_drawn_drafts() {
+    constexpr int V = 64, DRAWS = 60000;
+    std::mt19937 gen(9);
+    std::normal_distribution<float> nd(0.0f, 1.5f);
+    std::vector<float> lg((size_t) V), dl((size_t) V);
+    for (int t = 0; t < V; ++t) {
+        lg[(size_t) t] = nd(gen);
+        dl[(size_t) t] = 0.7f * lg[(size_t) t] + 0.7f * nd(gen);
+    }
+    lg[9] = -INFINITY;   // the target never makes 9, the drafter likes it
+    dl[9] = 4.0f;
+    // The drafter knows two thirds of the tokens, in two parts and in no order. One row has no token.
+    std::vector<int32_t> ids[2];
+    std::vector<float> rows[2];
+    for (int t = V - 1; t >= 0; --t) {
+        if (t % 3 == 1) continue;
+        ids[t % 2].push_back(t);
+        rows[t % 2].push_back(dl[(size_t) t]);
+    }
+    ids[1].push_back(-1);
+    rows[1].push_back(3.0f);
+    const std::vector<NcSampler::DraftRows> parts = {{rows[0].data(), ids[0].data(), (int) ids[0].size()},
+                                                     {rows[1].data(), ids[1].data(), (int) ids[1].size()}};
+    for (const float min_p : {0.0f, 0.05f}) {
+        for (const float temp : {0.6f, 1.0f}) {
+            SampleParams sp;
+            sp.temperature = temp;
+            sp.min_p = min_p;
+            const float top = *std::max_element(lg.begin(), lg.end());
+            std::vector<double> prob((size_t) V, 0.0);
+            double sum = 0.0;
+            for (int t = 0; t < V; ++t) {
+                const double w = std::exp((lg[(size_t) t] - top) / temp);
+                if (w >= min_p && w > 0.0) sum += prob[(size_t) t] = w;
+            }
+            for (double& p : prob) p /= sum;
+
+            NcSampler smp;
+            std::mt19937_64 rng(3);
+            DraftDist q;
+            std::vector<int> cnt((size_t) V, 0);
+            int kept = 0;
+            for (int i = 0; i < DRAWS; ++i) {
+                const int d = NcSampler::draw_draft(parts, sp, rng, q);
+                assert(d >= 0 && d < V && d % 3 != 1 && q.at(d) > 0.0);
+                bool acc = false;
+                const int y = smp.sample(lg.data(), V, sp, nullptr, 0, rng, d, acc, &q);
+                assert(acc == (y == d));
+                ++cnt[(size_t) y];
+                kept += acc;
+            }
+            double overlap = 0.0, q_sum = 0.0;
+            for (int t = 0; t < V; ++t) {
+                const double p = prob[(size_t) t], f = (double) cnt[(size_t) t] / DRAWS;
+                overlap += std::min(p, q.at(t));
+                q_sum += q.at(t);
+                assert(p > 0.0 || cnt[(size_t) t] == 0);
+                assert(std::fabs(f - p) <= 5.0 * std::sqrt(p * (1.0 - p) / DRAWS) + 4.0 / DRAWS);
+            }
+            assert(std::fabs(q_sum - 1.0) < 1e-5);
+            assert(std::fabs((double) kept / DRAWS - overlap) < 0.011);
+
+            if (min_p == 0.0f) continue;
+            std::vector<std::pair<float, int>> near;
+            for (int t = 0; t < V; ++t) if (lg[(size_t) t] >= top - NcSampler::range(sp) - 0.5f) near.push_back({lg[(size_t) t], t});
+            std::shuffle(near.begin(), near.end(), gen);
+            for (int i = 0; i < 2000; ++i) {
+                std::mt19937_64 r1((uint64_t) i), r2((uint64_t) i);
+                const int d = (i % 3 == 0) ? -1 : NcSampler::draw_draft(parts, sp, rng, q);
+                const DraftDist* from = (i % 3 == 1) ? &q : nullptr;
+                bool a1 = false, a2 = false;
+                const int y1 = smp.sample(lg.data(), V, sp, nullptr, 0, r1, d, a1, from);
+                const int y2 = smp.sample_top(near, top, sp, r2, d, a2, from);
+                assert(y1 == y2 && a1 == a2 && r1 == r2);
+            }
+        }
+    }
+    SampleParams greedy;
+    assert(NcSampler::range(greedy) == INFINITY);
+    const std::vector<float> none((size_t) ids[0].size(), -INFINITY);
+    DraftDist q;
+    std::mt19937_64 rng(1);
+    SampleParams warm;
+    warm.temperature = 1.0f;
+    assert(NcSampler::draw_draft({{none.data(), ids[0].data(), (int) none.size()}}, warm, rng, q) == -1);
+    std::printf("  [PASS] Drawn drafts: exact output distribution, kept as often as the distributions overlap\n");
+}
+
+void test_draft_depth() {
+    const NcDraftDepth fresh;
+    // A sure drafter goes on, an unsure one stops at once, and a chain of fair tokens ends by itself.
+    double reach = 1.0;
+    assert(!fresh.stop_after(0.99f, reach) && reach > 0.9);
+    reach = 1.0;
+    assert(fresh.stop_after(0.1f, reach));
+    reach = 1.0;
+    int depth = 1;
+    while (!fresh.stop_after(0.9f, reach)) assert(++depth < 7);
+    assert(std::fabs(fresh.reach_of(std::vector<float>((size_t) depth, 0.9f)) - reach) < 1e-9);
+
+    // A short match is worth less than the drafter, a long one more. Nothing is copied behind drafts that will not be kept.
+    assert(!fresh.copy_beats_drafter(3, fresh.copied(3, 7, 1.0)));
+    assert(fresh.copy_beats_drafter(8, fresh.copied(8, 7, 1.0)));
+    assert(fresh.copied(8, 7, 1.0) > fresh.copied(8, 7, 0.4));
+    assert(fresh.copied(8, 7, 0.0) == 0);
+
+    // The measured rates take over.
+    NcDraftDepth good, bad;
+    for (int i = 0; i < 300; ++i) {
+        for (NcDraftDepth* d : {&good, &bad}) d->record_round(7.5, 9.0, 2, {0.9f, 0.6f}, 0, 0, 1);
+        good.record_round(12.0, 12.5, 8, {}, 7, 9, 7);
+        bad.record_round(12.0, 12.5, 1, {}, 7, 9, 0);
+    }
+    assert(good.copied(9, 7, 1.0) == 7 && good.copy_beats_drafter(9, 7));
+    assert(!bad.copy_beats_drafter(9, bad.copied(9, 7, 1.0)));
+    std::printf("  [PASS] NcDraftDepth: draft length from acceptance and cost\n");
+}
+
 void test_experts_by_prior() {
     const int total = PRIOR_MOE_LAYERS * NEXP;
     for (int n : {0, 1, 11766, total}) {
@@ -807,6 +927,8 @@ int main() {
     test_prefix_cache();
     test_sample_params_default_greedy();
     test_sampler_distribution();
+    test_drawn_drafts();
+    test_draft_depth();
     test_experts_by_prior();
     std::printf("All split_nemochonk_test checks passed!\n");
     return 0;

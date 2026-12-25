@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <climits>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -1070,6 +1071,25 @@ void NcModel::record_prefill_hits(int c, int moe_idx, const int32_t* topk_ids, i
     if (m) ec.misses.fetch_add(m, std::memory_order_relaxed);
 }
 
+// The least used expert in the next slots of the clock, without those the last pass used (slot_ref 2). Looking for a slot that
+// was never hit goes through all of them once there is none, which takes 35 us, and clears every reference bit on its way.
+static int coldest_near_hand(NcExpertCache& ec) {
+    constexpr int WINDOW = 512;
+    int best = -1, best_hits = INT_MAX;
+    for (int i = 0; i < std::min(WINDOW, ec.n_vram_slots); ++i) {
+        const int s = ec.clock_hand;
+        ec.clock_hand = (ec.clock_hand + 1) % ec.n_vram_slots;
+        if (ec.slot_ref[(size_t) s] == 2) continue;
+        const int ge = ec.slot_to_exp[(size_t) s];
+        const int hits = ge < 0 ? -1 : ec.exp_hits[(size_t) ge];
+        if (hits < best_hits) {
+            best = s;
+            best_hits = hits;
+        }
+    }
+    return best;
+}
+
 void NcModel::finish_decode_step(int c, const int32_t* step_topk, void* stream_void, int B) {
     NcExpertCache& ec = cards_[c].ecache;
     if (ec.total_experts <= 0) return;
@@ -1146,8 +1166,10 @@ void NcModel::finish_decode_step(int c, const int32_t* step_topk, void* stream_v
 
             // Frequency-protected CLOCK victim scan:
             // Pass 1: prefer zero-hit cold experts (`exp_hits == 0`, `slot_ref == 0`) while ageing `ref == 1 -> 0`
-            int victim = -1;
-            for (int scan = 0; scan < ec.n_vram_slots; ++scan) {
+            int victim = nc_fast_paths() ? coldest_near_hand(ec) : -1;
+            if (victim >= 0 && ec.slot_to_exp[(size_t) victim] >= 0 &&
+                ec.exp_hits[(size_t) ec.slot_to_exp[(size_t) victim]] >= ec.exp_hits[(size_t) ge]) continue;
+            for (int scan = 0; victim < 0 && scan < ec.n_vram_slots; ++scan) {
                 const int s = ec.clock_hand;
                 ec.clock_hand = (ec.clock_hand + 1) % ec.n_vram_slots;
                 const int old_ge_s = ec.slot_to_exp[(size_t) s];
@@ -1274,7 +1296,7 @@ void NcModel::fill_lent(int c, void* stream_void) {
     ck(cudaStreamSynchronize(st), "lent fill sync");
 }
 
-void NcModel::promote_hot_from_prefill(int c, const uint32_t* pf_hist, void* stream_void) {
+void NcModel::promote_hot_from_prefill(int c, const uint32_t* pf_hist, int max_swaps, void* stream_void) {
     NcExpertCache& ec = cards_[c].ecache;
     if (!pf_hist || ec.total_experts <= 0 || ec.n_vram_slots <= 0 ||
         ec.n_vram_slots >= ec.total_experts || ec.free_hslot < 0 || !ec.promote_on) {
@@ -1285,7 +1307,7 @@ void NcModel::promote_hot_from_prefill(int c, const uint32_t* pf_hist, void* str
         ec.exp_hits[(size_t) ge] = (uint16_t) std::min<uint32_t>(nv, 65000u);
     }
     fill_lent(c, stream_void);
-    const int max_pf_swaps = (int) std::max<long>(0, env_long("FNX_PREFILL_MAX_SWAPS", 2048));
+    const int max_pf_swaps = std::min(max_swaps, (int) std::max<long>(0, env_long("FNX_PREFILL_MAX_SWAPS", 2048)));
     if (max_pf_swaps == 0) return;
     const uint32_t min_pf_hits = (uint32_t) std::max<long>(2, env_long("FNX_PREFILL_MIN_HITS", 2));
     constexpr uint32_t HYST_MARGIN = 4u;

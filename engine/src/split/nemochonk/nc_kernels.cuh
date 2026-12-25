@@ -829,7 +829,8 @@ static __global__ void k_q8s_gemv_argmax_indexed_part_sudot4(
     float*          __restrict__ part_val,
     int32_t*        __restrict__ part_id,
     float*          __restrict__ part_val2 = nullptr,
-    int32_t id_off = 0) {                // d_rows == nullptr: rows 0..n_rows-1; id_off is added to the ids
+    int32_t id_off = 0,                  // d_rows == nullptr: rows 0..n_rows-1; id_off is added to the ids
+    float*          __restrict__ row_logits = nullptr) {   // [n_rows], -INFINITY for a row id below 0
     const int warp = threadIdx.x >> 5;
     const int lane = threadIdx.x & 31;
     const int pos0 = (blockIdx.x * 8 + warp) * ROWS_W;
@@ -876,9 +877,11 @@ static __global__ void k_q8s_gemv_argmax_indexed_part_sudot4(
             const float sum = nc_warp_sum(acc[r]);
             if (lane == 0) {
                 nc_top2_update(wv, wi, wv2, sum, row + id_off);
+                if (row_logits) row_logits[pos0 + r] = sum;
             }
         }
     }
+    if (row_logits && lane < ROWS_W && pos0 + lane < n_rows && rows[lane] < 0) row_logits[pos0 + lane] = -INFINITY;
 
     __shared__ float   s_val[8];
     __shared__ int32_t s_idx[8];
@@ -919,7 +922,8 @@ static __global__ void k_q8s_gemm_small_b_argmax_part_sudot4(
     int n_in,
     int n_out,
     float*          __restrict__ part_val,  // [MAX_T, n_parts]
-    int32_t*        __restrict__ part_id) { // [MAX_T, n_parts]
+    int32_t*        __restrict__ part_id,   // [MAX_T, n_parts]
+    float*          __restrict__ logits = nullptr) { // optional [MAX_T, n_out]
     constexpr int ROWS_W = (MAX_T <= 4) ? 2 : 1;
     const int warp    = threadIdx.x >> 5;
     const int lane    = threadIdx.x & 31;
@@ -970,6 +974,7 @@ static __global__ void k_q8s_gemm_small_b_argmax_part_sudot4(
             for (int r = 0; r < ROWS_W; ++r) {
                 const float sum = nc_warp_sum(acc[r][t]);
                 const int row = row0 + r;
+                if (logits && lane == 0 && row < n_out) logits[(size_t) t * n_out + row] = sum;
                 if (lane == 0 && row < n_out && isfinite(sum) && (wi[t] < 0 || sum > wv[t] || (sum == wv[t] && row < wi[t]))) {
                     wv[t] = sum;
                     wi[t] = row;
@@ -1007,6 +1012,47 @@ static __global__ void k_q8s_gemm_small_b_argmax_part_sudot4(
                 part_id[(size_t) t * n_parts + blockIdx.x]  = bi;
             }
         }
+    }
+}
+
+// The tokens of each row whose logit is at most *range below the row's best, after k_q8s_gemm_small_b_argmax_part_sudot4
+// Grid: (CAND_BLOCKS, B), Block: 256
+static __global__ void k_select_candidates(
+    const float* __restrict__ logits,   // [B, n]
+    int n,
+    const float* __restrict__ part_val, // [B, n_parts]
+    int n_parts,
+    const float* __restrict__ range,
+    CandBlock*   __restrict__ out) {    // [B, CAND_BLOCKS]
+    __shared__ float s_max[8];
+    __shared__ int   s_n;
+    const int tid = threadIdx.x, t = blockIdx.y;
+
+    float best = -INFINITY;
+    for (int i = tid; i < n_parts; i += 256) best = fmaxf(best, part_val[(size_t) t * n_parts + i]);
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) best = fmaxf(best, __shfl_down_sync(0xffffffffu, best, off));
+    if ((tid & 31) == 0) s_max[tid >> 5] = best;
+    if (tid == 0) s_n = 0;
+    __syncthreads();
+    best = s_max[0];
+    #pragma unroll
+    for (int w = 1; w < 8; ++w) best = fmaxf(best, s_max[w]);
+
+    CandBlock& o = out[(size_t) t * CAND_BLOCKS + blockIdx.x];
+    const float floor = best - *range;
+    for (int i = blockIdx.x * 256 + tid; i < n; i += CAND_BLOCKS * 256) {
+        const float v = logits[(size_t) t * n + i];
+        if (!(v >= floor && v < INFINITY)) continue;
+        const int slot = atomicAdd(&s_n, 1);
+        if (slot >= CandBlock::CAP) continue;
+        o.id[slot]    = i;
+        o.logit[slot] = v;
+    }
+    __syncthreads();
+    if (tid == 0) {
+        o.row_max = best;
+        o.n       = s_n;
     }
 }
 
@@ -8167,6 +8213,119 @@ static __device__ __forceinline__ float nc_lane_value(float v, uint32_t lane) {
 }
 #endif
 
+// GEMM for a short prompt on RDNA3: fp16 x by split-Q8_0 or fp16 weights, with fp16 WMMA and fp32 sums. The tiles of the
+// long-prompt kernels walk all of K alone, one memory round trip per 64 columns, so a call costs the same for 32 tokens as for
+// 128. Here the 8 waves of a block take an eighth of K each and add up in K order, and a weight row is read once for all tokens.
+// 3072 x 4608, 26 tokens: 246 -> 27 us; 64: 179 -> 46 us; 275: 256 -> 165 us; no gain from about 512 (RX 7900 XTX).
+// Grid: (tokens / BM, rows / SHORT_GEMM_ROWS), Block: 256
+constexpr int SHORT_GEMM_ROWS = 32;
+template <int BM, bool Q8>
+static __global__ void __launch_bounds__(256) k_short_gemm_wmma(
+    const __half*   __restrict__ x,      // [B, n_in]
+    const void*     __restrict__ W,      // [n_out, n_in] int8 or fp16
+    const uint16_t* __restrict__ W_d,    // Q8: one fp16 scale per 32 weights
+    float*          __restrict__ y,      // [B, y_stride]
+    int B, int n_out, int n_in, int y_stride, float scale, bool add_to_y, bool apply_relu2) {
+#if defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || defined(__gfx1150__) || defined(__gfx1151__)
+    constexpr int WAVES = 8, BK = 32, NM = BM / 16, NR = SHORT_GEMM_ROWS / 16;
+    __shared__ float part[NM][NR][8][32];
+    const int tid = threadIdx.x, wave = tid >> 5, lane = tid & 31, l16 = lane & 15, hi = lane >> 4;
+    const int m0 = blockIdx.x * BM, row0 = blockIdx.y * SHORT_GEMM_ROWS;
+    const int nk = n_in / BK, k_begin = nk * wave / WAVES * BK, k_end = nk * (wave + 1) / WAVES * BK;
+
+    struct Cols {   // 32 columns of this lane's tokens and rows
+        nc_half16v x[NM][2];
+        nc_half16v w[NR][Q8 ? 1 : 2];
+        uint16_t   d[NR];
+    };
+    auto load = [&](Cols& c, int k) {
+        #pragma unroll
+        for (int i = 0; i < NM; ++i) {
+            const __half* p = x + (size_t) min(m0 + 16 * i + l16, B - 1) * n_in + k;
+            c.x[i][0] = *reinterpret_cast<const nc_half16v*>(p);
+            c.x[i][1] = *reinterpret_cast<const nc_half16v*>(p + 16);
+        }
+        #pragma unroll
+        for (int j = 0; j < NR; ++j) {
+            const size_t at = (size_t) min(row0 + 16 * j + l16, n_out - 1) * n_in + k;
+            if constexpr (Q8) {
+                c.w[j][0] = *reinterpret_cast<const nc_half16v*>(static_cast<const int8_t*>(W) + at);
+                c.d[j]    = W_d[at / 32];
+            } else {
+                c.w[j][0] = *reinterpret_cast<const nc_half16v*>(static_cast<const __half*>(W) + at);
+                c.w[j][1] = *reinterpret_cast<const nc_half16v*>(static_cast<const __half*>(W) + at + 16);
+            }
+        }
+    };
+    nc_float8v acc[NM][NR];
+    #pragma unroll
+    for (int i = 0; i < NM * NR; ++i) acc[i / NR][i % NR] = nc_float8v{0, 0, 0, 0, 0, 0, 0, 0};
+    Cols cur, next;
+    if (k_begin < k_end) load(cur, k_begin);
+    for (int k = k_begin; k < k_end; k += BK) {
+        if (k + BK < k_end) load(next, k + BK);
+        #pragma unroll
+        for (int h = 0; h < 2; ++h) {
+            nc_half16v w[NR];
+            #pragma unroll
+            for (int j = 0; j < NR; ++j) {
+                if constexpr (Q8) {
+                    uint32_t q[8];
+                    __builtin_memcpy(q, &cur.w[j][0], sizeof(q));
+                    const _Float16 s = __builtin_bit_cast(_Float16, cur.d[j]);
+                    const nc_half2v d = {s, s};
+                    nc_half2v v[8];
+                    #pragma unroll
+                    for (int g = 0; g < 4; ++g) nc_i8x4_to_half(q[4 * h + g], d, v[2 * g], v[2 * g + 1]);
+                    __builtin_memcpy(&w[j], v, sizeof(w[j]));
+                } else {
+                    w[j] = cur.w[j][h];
+                }
+            }
+            #pragma unroll
+            for (int i = 0; i < NM; ++i) {
+                #pragma unroll
+                for (int j = 0; j < NR; ++j) acc[i][j] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(cur.x[i][h], w[j], acc[i][j]);
+            }
+        }
+        cur = next;
+    }
+    for (int turn = 0; turn < WAVES; ++turn) {   // K order, so that a repeated call gives the same bits
+        if (wave == turn) {
+            #pragma unroll
+            for (int i = 0; i < NM * NR; ++i) {
+                #pragma unroll
+                for (int e = 0; e < 8; ++e) {
+                    float& sum = part[i / NR][i % NR][e][lane];
+                    sum = (turn ? sum : 0.0f) + acc[i / NR][i % NR][e];
+                }
+            }
+        }
+        __syncthreads();
+    }
+    if (wave != 0) return;
+    #pragma unroll
+    for (int j = 0; j < NR; ++j) {
+        const int row = row0 + 16 * j + l16;
+        if (row >= n_out) continue;
+        #pragma unroll
+        for (int i = 0; i < NM; ++i) {
+            #pragma unroll
+            for (int e = 0; e < 8; ++e) {
+                const int t = m0 + 16 * i + 2 * e + hi;
+                if (t >= B) continue;
+                float v = part[i][j][e][lane] * scale;
+                if (apply_relu2) v = clamped_relu_sqr(v);
+                float& out = y[(size_t) t * y_stride + row];
+                out = add_to_y ? out + v : v;
+            }
+        }
+    }
+#else
+    (void) x; (void) W; (void) W_d; (void) y; (void) B; (void) n_out; (void) n_in; (void) y_stride; (void) scale; (void) add_to_y; (void) apply_relu2;
+#endif
+}
+
 // k_mqa_attn_shared_q8 for a prefill on RDNA3: Q x K^T with fp16 WMMA (fp32 sums), softmax and V in fp32. Each of the 4 waves
 // takes a quarter of a token's keys for all 8 heads, 16 keys at a time, and the quarters are joined at the end. Q and K are
 // rounded to fp16. 7.5 ms -> 2.4 ms for 2048 tokens x 2048 keys (RX 7900 XTX). Grid = B, Block = 128
@@ -10706,6 +10865,126 @@ static __global__ void __launch_bounds__(256) k_mxfp4_moe_wmma_tile(
 #else
     (void) ep; (void) d_n_tiles; (void) tile_exp; (void) tile_off; (void) tile_cnt; (void) grp_tk; (void) grp_w;
     (void) x; (void) moe_h; (void) upd; (void) upd_stride;
+#endif
+}
+
+// The down half of k_mxfp4_moe_wmma_tile for a short prompt, whose experts have a few tokens each. That kernel keeps 256 weight
+// rows of a tile in 46 KB of LDS, so few tiles run at once. Here a wave reads 32 rows and a quarter of the columns itself.
+// Per layer, 65 tokens: 507 -> 308 us; 275: 742 -> 618 us; no gain from about 512 (RX 7900 XTX).
+// Grid: (MOE_LATENT / 64, tiles), Block: 256
+static __global__ void __launch_bounds__(256) k_mxfp4_moe_down_short(
+    const char* const* __restrict__ ep_dn,
+    const int32_t*     __restrict__ d_n_tiles,
+    const int32_t*     __restrict__ tile_exp,
+    const int32_t*     __restrict__ tile_off,
+    const int32_t*     __restrict__ tile_cnt,
+    const int32_t*     __restrict__ grp_tk,
+    const float*       __restrict__ grp_w,
+    const __half*      __restrict__ moe_h,     // [B * TOPK, FF_EXP_CARD]
+    float*             __restrict__ upd,       // [B, upd_stride]
+    int upd_stride) {
+#if defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || defined(__gfx1150__) || defined(__gfx1151__)
+    constexpr int K = FF_EXP_CARD, BK = 32, KW = 4, RW = 2, NR = 2;   // waves over the columns and over the rows, 16-row pieces of a wave
+    constexpr size_t ROW_BYTES = (size_t) EXP_DN_NB * 16;
+    static_assert(MOE_LATENT % (RW * NR * 16) == 0 && K % (KW * BK) == 0, "tile layout");
+    const int ti = blockIdx.y;
+    if (ti >= *d_n_tiles) return;
+    const int tid = threadIdx.x, wave = tid >> 5, lane = tid & 31, l16 = lane & 15, hi = lane >> 4;
+    const int rw = wave / KW, kw = wave % KW, k_begin = K / KW * kw, k_end = k_begin + K / KW;
+    const int off = tile_off[ti], nt = tile_cnt[ti], row0 = (blockIdx.x * RW + rw) * NR * 16;
+    const uint8_t* W = reinterpret_cast<const uint8_t*>(ep_dn[tile_exp[ti]]);
+    __shared__ float part[RW][4][NR][8][32];
+
+    auto run = [&](auto pieces) {
+        constexpr int NM = decltype(pieces)::value;   // 16-token pieces in this tile
+        const __half* xp[NM];
+        #pragma unroll
+        for (int i = 0; i < NM; ++i) xp[i] = moe_h + (size_t) grp_tk[off + min(16 * i + l16, nt - 1)] * K;
+        struct Cols {   // 32 columns of this lane's tokens and rows
+            nc_half16v x[NM][2];
+            uint4      q[NR];
+            uint8_t    e[NR];
+        };
+        auto load = [&](Cols& c, int k) {
+            #pragma unroll
+            for (int i = 0; i < NM; ++i) {
+                c.x[i][0] = *reinterpret_cast<const nc_half16v*>(xp[i] + k);
+                c.x[i][1] = *reinterpret_cast<const nc_half16v*>(xp[i] + k + 16);
+            }
+            #pragma unroll
+            for (int j = 0; j < NR; ++j) {
+                const size_t row = (size_t) (row0 + 16 * j + l16);
+                c.q[j] = *reinterpret_cast<const uint4*>(W + row * ROW_BYTES + (k >> 1));
+                c.e[j] = W[EXP_DN_QS_BYTES + row * EXP_DN_NB + (k >> 5)];
+            }
+        };
+        nc_float8v acc[NM][NR];
+        #pragma unroll
+        for (int i = 0; i < NM * NR; ++i) acc[i / NR][i % NR] = nc_float8v{0, 0, 0, 0, 0, 0, 0, 0};
+        Cols cur, next;
+        load(cur, k_begin);
+        for (int k = k_begin; k < k_end; k += BK) {
+            if (k + BK < k_end) load(next, k + BK);
+            uint32_t w[2][NR][8];   // columns 0..15 are the low nibbles, 16..31 the high ones
+            #pragma unroll
+            for (int j = 0; j < NR; ++j) {
+                const _Float16 s64 = (_Float16) (e8m0_to_fp32_half(cur.e[j]) * 64.0f);
+                const nc_half2v d = {s64, s64};
+                const uint32_t q[4] = {cur.q[j].x, cur.q[j].y, cur.q[j].z, cur.q[j].w};
+                #pragma unroll
+                for (int g = 0; g < 4; ++g) {
+                    uint32_t o[4];
+                    nc_mxfp4x8_to_half(q[g], d, o);
+                    w[0][j][2 * g] = o[0]; w[0][j][2 * g + 1] = o[1];
+                    w[1][j][2 * g] = o[2]; w[1][j][2 * g + 1] = o[3];
+                }
+            }
+            #pragma unroll
+            for (int h = 0; h < 2; ++h) {
+                #pragma unroll
+                for (int j = 0; j < NR; ++j) {
+                    nc_half16v b;
+                    __builtin_memcpy(&b, w[h][j], sizeof(b));
+                    #pragma unroll
+                    for (int i = 0; i < NM; ++i) acc[i][j] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(cur.x[i][h], b, acc[i][j]);
+                }
+            }
+            cur = next;
+        }
+        for (int turn = 0; turn < KW; ++turn) {
+            if (kw == turn) {
+                #pragma unroll
+                for (int i = 0; i < NM * NR; ++i) {
+                    #pragma unroll
+                    for (int e = 0; e < 8; ++e) {
+                        float& sum = part[rw][i / NR][i % NR][e][lane];
+                        sum = (turn ? sum : 0.0f) + acc[i / NR][i % NR][e];
+                    }
+                }
+            }
+            __syncthreads();
+        }
+        if (kw != 0) return;
+        #pragma unroll
+        for (int i = 0; i < NM; ++i) {
+            #pragma unroll
+            for (int e = 0; e < 8; ++e) {
+                const int m = 16 * i + 2 * e + hi;
+                if (m >= nt) continue;
+                float* out = upd + (size_t) (grp_tk[off + m] / TOPK) * upd_stride + N + row0 + l16;
+                #pragma unroll
+                for (int j = 0; j < NR; ++j) atomicAdd(out + 16 * j, grp_w[off + m] * part[rw][i][j][e][lane]);
+            }
+        }
+    };
+    const int pieces = (nt + 15) >> 4;
+    if (pieces <= 1)      run(std::integral_constant<int, 1>{});
+    else if (pieces == 2) run(std::integral_constant<int, 2>{});
+    else if (pieces == 3) run(std::integral_constant<int, 3>{});
+    else                  run(std::integral_constant<int, 4>{});
+#else
+    (void) ep_dn; (void) d_n_tiles; (void) tile_exp; (void) tile_off; (void) tile_cnt; (void) grp_tk; (void) grp_w;
+    (void) moe_h; (void) upd; (void) upd_stride;
 #endif
 }
 

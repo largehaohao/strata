@@ -10,6 +10,8 @@
 //   roll     verify_batch(8) with wrong drafts after the fifth token, rolled back every time
 //   pp       the whole text as one prompt per 64 scored tokens (the prefill path), last logits only
 //   cache    prompt restored from the prefix cache, then forward_one
+//   ext      the prompt from the cache, then 16, 24, 32 ... scored tokens appended in one go (an agent's next turn)
+// Score a reply of the model itself: outside its own replies an instruct model predicts badly and the passes drift apart.
 // Per path: mean NLL (nats/token), mean and worst KL against `one`, top-1 agreement, exact logit rows.
 #include <algorithm>
 #include <atomic>
@@ -202,6 +204,14 @@ int main(int argc, char** argv) {
                     eng.eval_prompt(pr, no_cancel, nullptr);
                     // greedy sample() reads the same buffer; forward_batch returns it, so read one row through a B>1 tail
                     s.add(to_row(eng.last_logits()), ids[(size_t) (warm + i + 1)], &ref[(size_t) i], i);
+                }
+            } else if (name == "ext") {
+                fresh();
+                for (int k = 16; k <= n; k += 8) {
+                    eng.eval_prompt(prompt, no_cancel, nullptr);
+                    const std::vector<int> longer(ids.begin(), ids.begin() + warm + k);
+                    eng.eval_prompt(longer, no_cancel, nullptr);
+                    s.add(to_row(eng.last_logits()), ids[(size_t) (warm + k)], &ref[(size_t) (k - 1)], k - 1);
                 }
             } else {
                 throw std::runtime_error("unknown path " + name);

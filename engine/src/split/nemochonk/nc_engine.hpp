@@ -74,17 +74,21 @@ public:
                     const std::atomic<bool>& cancel_flag,
                     const std::function<void(int, int)>& on_progress,
                     int* out_processed = nullptr);
+    // The work a prompt leaves that its first token does not need: moves the experts it used often into VRAM and adds its tokens
+    // to the draft vocabulary. Call it once the first token is out.
+    void finish_prompt();
 
     // Sample next token from the latest logits buffer
     int sample(const SampleParams& sp, const std::vector<int>& history, std::mt19937_64& rng) const;
 
     // Speculative verification & GDP state rollback (B in [2, MAX_VERIFY_B])
-    void verify_batch(const int32_t* token_ids, int B, bool need_full_logits);
+    // For verify_sample_step(), `sp` lets the cards send only the tokens it can draw; verify_logits() then has no rows.
+    void verify_batch(const int32_t* token_ids, int B, bool need_full_logits, const SampleParams* sp = nullptr);
     void rollback_verify(int n_keep);
     int verify_argmax(int row) const { return verify_argmax_id_[row]; }
     const float* verify_logits(int row) const { return host_verify_logits_ + (size_t) row * VOCAB; }
     int verify_sample_step(int row, int draft_tok, const SampleParams& sp, int hist_len,
-                           std::mt19937_64& rng, bool& accepted_draft) const;
+                           std::mt19937_64& rng, bool& accepted_draft, const DraftDist* drawn_from = nullptr) const;
 
     int pos() const { return pos_; }
     int max_ctx() const { return max_ctx_; }
@@ -105,9 +109,16 @@ public:
     // Native NemoChonk MTP (MistralLarge5MTP) speculative drafting & state sync
     bool has_mtp() const { return model_.has_mtp(); }
     int  mtp_pos() const { return mtp_pos_; }
+    // With `draw`, a draft is drawn from the drafter's distribution instead of being its likeliest token (see draws_drafts()).
+    struct DraftDraw {
+        const SampleParams& sp;
+        std::mt19937_64&    rng;
+        std::vector<DraftDist> dist;   // out: one per draft
+    };
+    bool draws_drafts() const;
     void mtp_draft(int anchor_tok, int K, std::vector<int>& out_drafts, float* out_step0_hidden = nullptr,
                    std::vector<float>* out_probs = nullptr,
-                   std::function<bool(int depth, int tok, float prob)> stop_cb = nullptr);
+                   std::function<bool(int depth, int tok, float prob)> stop_cb = nullptr, DraftDraw* draw = nullptr);
     void mtp_sync_after_verify(const int32_t* verify_toks, int n_matched_kv, bool used_mtp_step0);
     void mtp_sync_after_one(int tok);
     void rollback_and_mtp_sync(int n_keep, const int32_t* verify_toks, int n_matched_kv, bool used_mtp_step0);
@@ -129,10 +140,14 @@ private:
     int mtp_pos_       = 0;
     int prefill_chunk_ = 64;
     bool dirty_state_  = false;
+    int  promote_tokens_ = 0;     // tokens of the last prompt whose expert use finish_prompt() still has to act on
+    int  cur_promote_swaps_ = 0;  // for Cmd::PromotePrefill: the most experts a card may move into VRAM
     uint64_t ar_epoch_ = 0;      // raised by a reset() after an error: the cards may have counted different numbers of passes
     bool ar_resync_    = false;  // this Reset sets both cards' d_ar_seq to ar_epoch_ << 32
     std::vector<int> history_;
     mutable NcSampler sampler_;
+    mutable std::vector<std::pair<float, int>> cand_rows_;
+    DraftDraw* mtp_draw_ = nullptr;   // during mtp_draft()
 
     std::unique_ptr<CardState> cs_[NCARD];
 
@@ -192,7 +207,9 @@ private:
     int     cur_pos_                = 0;
     bool    cur_need_logits_        = false;
     bool    cur_verify_mode_        = false;
-    bool    cur_verify_full_logits_ = false;
+    enum class VerifyOut { Argmax, Candidates, Logits };
+    VerifyOut cur_verify_out_       = VerifyOut::Argmax;
+    float   cur_cand_range_         = 0.0f;
     int     verify_pos0_            = 0;
     int     verify_B_               = 0;
     int     cur_rollback_keep_      = 0;
@@ -247,16 +264,16 @@ private:
 
     void worker_loop(int c);
     void dispatch_cmd(Cmd c);
+    void promote_prompt_experts(int max_swaps);
     enum class PassRole { Single, First, Second };
-    static constexpr int PAIR_SPLIT_MIN  = 512;   // a last chunk of at least this many tokens is split into two passes
     static constexpr int PAIR_SECOND_MIN = 256;   // fewer tokens after a chunk do not get a second pass
     bool    pair_prefill_ = false;
     void enqueue_pass_card(int c, const int32_t* tokens, int B, int pos0, bool need_logits, int ckpt_off, PassRole role);
     void run_forward_card(int c, const int32_t* tokens, int B, int pos0, bool need_logits);
     void run_forward_decode_body(int c, bool long_ctx, bool need_logits);
     template <int B_VAL>
-    void run_forward_verify_body(int c, bool long_ctx, bool full_logits);
-    void run_forward_verify_dispatch(int c, int B, bool long_ctx, bool full_logits);
+    void run_forward_verify_body(int c, bool long_ctx, VerifyOut out_kind);
+    void run_forward_verify_dispatch(int c, int B, bool long_ctx, VerifyOut out_kind);
     void run_mtp_forward_step_body(int c, bool long_ctx, bool compute_logits);
     void run_mtp_forward_step_card(int c, int tok, const float* d_h_in, int mtp_p,
                                    bool compute_logits, float* d_h_out);

@@ -29,6 +29,16 @@ inline bool nc_fast_paths() {
 }
 constexpr int GDP_CONV_BT   = 256;
 constexpr int MAX_VERIFY_B    = 8;
+
+// What a card sends of one row of logits when the best tokens are enough: one block for every CAND_BLOCKS-th run of 256 tokens
+constexpr int CAND_BLOCKS = 32;
+struct CandBlock {
+    static constexpr int CAP = 31;
+    float   row_max;     // over the card's half of the row
+    int32_t n;           // tokens found; only the first CAP are kept
+    int32_t id[CAP];     // rows of the card's half, in no order
+    float   logit[CAP];
+};
 constexpr int IDX_SUB_B       = 64;
 constexpr int IDX_ENV_PAGE    = 64;
 constexpr int MQA_SPLIT_K_V   = 32;

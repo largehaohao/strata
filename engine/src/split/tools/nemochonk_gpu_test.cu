@@ -2218,6 +2218,48 @@ void test_dual_gpu_e2e_and_bench(bool do_bench) {
         }
         std::printf("  [PASS] Dual-GPU verify_batch(B=6) + GPU argmax + GDP rollback_verify(3) logit parity (ctx=64 & ctx=2560)\n");
 
+        // 1c2. Draws from the tokens the cards select match draws from whole rows. These rows are flat, so a low temperature keeps
+        // the draws to a few tokens; at temperature 1 more tokens are in range than fit, and the rows are fetched after all.
+        {
+            constexpr int DRAWS = 1200;
+            SampleParams cold, warm;
+            cold.temperature = 0.02f;
+            cold.min_p = 0.02f;
+            warm.temperature = 1.0f;
+            warm.min_p = 0.005f;
+            std::vector<float> rows;
+            std::vector<int> drawn[2];
+            auto draw = [&](const SampleParams& sp, int i) {
+                std::mt19937_64 rng((uint64_t) i);
+                bool ok = false;
+                return eng.verify_sample_step(i % 6, i % 2 ? vtok[(i + 1) % 6] : -1, sp, 64, rng, ok);
+            };
+            for (const SampleParams* sp : {(const SampleParams*) nullptr, (const SampleParams*) &cold, (const SampleParams*) &warm}) {
+                eng.reset();
+                eng.eval_prompt(varied_prompt(64), cancel, nullptr, nullptr);
+                eng.verify_batch(vtok, 6, true, sp);
+                if (sp == &warm) {
+                    for (int t = 0; t < 6; ++t) {
+                        (void) draw(warm, t);
+                        check_logits("row fetched after an overflow", eng.verify_logits(t), rows.data() + (size_t) t * VOCAB);
+                    }
+                    continue;
+                }
+                for (int i = 0; i < DRAWS; ++i) drawn[sp ? 1 : 0].push_back(draw(cold, i));
+                float* host = const_cast<float*>(eng.verify_logits(0));
+                if (!sp) rows.assign(host, host + (size_t) 6 * VOCAB);
+                std::fill_n(host, (size_t) 6 * VOCAB, std::numeric_limits<float>::quiet_NaN());
+            }
+            int same = 0;
+            for (int i = 0; i < DRAWS; ++i) same += drawn[0][(size_t) i] == drawn[1][(size_t) i];
+            std::printf("  draws from selected candidates: %d of %d as from whole rows\n", same, DRAWS);
+            if (same < DRAWS * 9 / 10) {
+                std::fprintf(stderr, "  [FAIL] candidate sampling\n");
+                std::exit(1);
+            }
+            std::printf("  [PASS] Sampling from selected candidates matches sampling from whole rows\n");
+        }
+
         // 1d. Sweep verify_batch(B = 2, 3, 4, 8) HIP Graph (repeat twice to verify graph replay!) + rollback parity
         const int32_t sweep_toks[8] = {19, 37, 53, 71, 89, 107, 131, 149};
         // From 2045, B=4 and B=8 cross position 2048: their first rows see fewer tokens than the indexer selects
@@ -2490,6 +2532,26 @@ void test_dual_gpu_mtp() {
             // Confirm another mtp_draft round runs cleanly after verify + sync + forward_one
             eng.mtp_draft(43, 3, drafts);
             assert((int) drafts.size() == 3);
+            // Drawn drafts: the distribution holds each draft, adds up to 1, and peaks at the draft made without drawing.
+            eng.set_mtp_draft_vocab(4096);
+            if (eng.draws_drafts()) {
+                SampleParams sp;
+                sp.temperature = 1.0f;
+                std::mt19937_64 rng(7);
+                eng.mtp_draft(43, 1, drafts);
+                const int best = drafts[0];
+                NcEngine::DraftDraw draw{sp, rng, {}};
+                eng.mtp_draft(43, 3, drafts, nullptr, nullptr, nullptr, &draw);
+                assert(drafts.size() == 3 && draw.dist.size() == 3);
+                for (size_t k = 0; k < 3; ++k) {
+                    double sum = 0.0;
+                    for (const auto& e : draw.dist[k].p) sum += e.second;
+                    assert(std::fabs(sum - 1.0) < 1e-3 && draw.dist[k].at(drafts[k]) > 0.0);
+                    if (k == 0) for (const auto& e : draw.dist[k].p) assert(e.second <= draw.dist[k].at(best));
+                }
+                std::printf("  [PASS] Drawn MTP drafts (ctx=%d, %zu tokens to draw from)\n", ctx_len, draw.dist[0].p.size());
+            }
+            eng.set_mtp_draft_vocab(0);
             std::printf("  [PASS] Dual-GPU MTP parity + E2E draft(K=3)/verify/rollback/sync (ctx=%d, mtp_draft_3=%.2f ms)\n",
                         ctx_len, draft_ms);
         }
@@ -2574,6 +2636,58 @@ void test_phase2_kernels() {
             CK(cudaFree(d_tk));
         }
         std::printf("  [PASS] GPU k_indexer_topk_det_fast (n_kv=10000 continuous & 5000-tie)\n");
+    }
+
+    // 1b. k_select_candidates finds exactly the tokens in range, and counts those that do not fit
+    {
+        constexpr int B = 3, PART = 16, N_PARTS = VOCAB_CARD / PART;
+        std::normal_distribution<float> nd(0.0f, 2.0f);
+        std::vector<float> lg((size_t) B * VOCAB_CARD), part((size_t) B * N_PARTS, -INFINITY);
+        for (float& v : lg) v = nd(rng);
+        lg[5] = std::numeric_limits<float>::quiet_NaN();
+        lg[6] = -INFINITY;
+        std::fill(lg.begin() + 2 * VOCAB_CARD, lg.end(), -INFINITY);   // a row without tokens
+        for (size_t i = 0; i < lg.size(); ++i) if (std::isfinite(lg[i])) part[i / PART] = std::max(part[i / PART], lg[i]);
+        float *d_lg = nullptr, *d_part = nullptr, *d_range = nullptr;
+        CandBlock* d_out = nullptr;
+        CK(cudaMalloc(&d_lg, lg.size() * sizeof(float)));
+        CK(cudaMalloc(&d_part, part.size() * sizeof(float)));
+        CK(cudaMalloc(&d_range, sizeof(float)));
+        CK(cudaMalloc(&d_out, (size_t) B * CAND_BLOCKS * sizeof(CandBlock)));
+        CK(cudaMemcpy(d_lg, lg.data(), lg.size() * sizeof(float), cudaMemcpyHostToDevice));
+        CK(cudaMemcpy(d_part, part.data(), part.size() * sizeof(float), cudaMemcpyHostToDevice));
+        for (const float range : {2.0f, 7.0f}) {
+            CK(cudaMemcpy(d_range, &range, sizeof(float), cudaMemcpyHostToDevice));
+            k_select_candidates<<<dim3((unsigned) CAND_BLOCKS, (unsigned) B), 256>>>(d_lg, VOCAB_CARD, d_part, N_PARTS, d_range, d_out);
+            CK(cudaDeviceSynchronize());
+            std::vector<CandBlock> out((size_t) B * CAND_BLOCKS);
+            CK(cudaMemcpy(out.data(), d_out, out.size() * sizeof(CandBlock), cudaMemcpyDeviceToHost));
+            bool overflow = false;
+            for (int t = 0; t < 2; ++t) {
+                const float* row = lg.data() + (size_t) t * VOCAB_CARD;
+                float best = -INFINITY;
+                for (int i = 0; i < VOCAB_CARD; ++i) if (std::isfinite(row[i])) best = std::max(best, row[i]);
+                std::vector<std::vector<int>> want((size_t) CAND_BLOCKS);
+                for (int i = 0; i < VOCAB_CARD; ++i) if (row[i] >= best - range) want[(size_t) (i / 256 % CAND_BLOCKS)].push_back(i);
+                for (int b = 0; b < CAND_BLOCKS; ++b) {
+                    const CandBlock& o = out[(size_t) (t * CAND_BLOCKS + b)];
+                    const std::vector<int>& w = want[(size_t) b];
+                    check_or_die(o.row_max == best && o.n == (int) w.size(), "k_select_candidates count");
+                    std::vector<int> got(o.id, o.id + std::min(o.n, CandBlock::CAP));
+                    for (size_t i = 0; i < got.size(); ++i) check_or_die(o.logit[i] == row[got[i]], "k_select_candidates logit");
+                    std::sort(got.begin(), got.end());
+                    overflow |= o.n > CandBlock::CAP;
+                    check_or_die(o.n > CandBlock::CAP ? std::includes(w.begin(), w.end(), got.begin(), got.end()) : got == w, "k_select_candidates tokens");
+                }
+            }
+            check_or_die(out[2 * CAND_BLOCKS].row_max == -INFINITY, "k_select_candidates empty row");
+            check_or_die(overflow == (range > 5.0f), "k_select_candidates overflow");
+        }
+        CK(cudaFree(d_lg));
+        CK(cudaFree(d_part));
+        CK(cudaFree(d_range));
+        CK(cudaFree(d_out));
+        std::printf("  [PASS] GPU k_select_candidates (all tokens in range, overflow counted)\n");
     }
 
     // 2. Two-Stage 64-token Envelope-Pruned Indexer vs full-scan (n_kv=16384, B=1 & B=3, 0 false negatives!)
@@ -3512,6 +3626,7 @@ void test_kv_lending(bool bench) {
             const double t0 = now_ms();
             eng.eval_prompt(p, cancel, nullptr, nullptr);
             r.prefill_s += (now_ms() - t0) / 1000.0;
+            eng.finish_prompt();
             const int steps = bench ? 400 : 12;
             double t1 = now_ms();
             for (int i = 0; i < steps; ++i) {

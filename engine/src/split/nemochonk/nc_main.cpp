@@ -42,6 +42,7 @@ struct CliArgs {
     int lookup_k = -1;
     int mtp_k = -1;
     int mtp_draft_vocab = 65536;
+    int mtp_sampled_k = 0;   // most drafts to draw from the drafter's distribution for a sampled reply (0: take its likeliest tokens, mtp_k)
     int mtp_skip_lookup = 4;
     float mtp_stop_margin = 0.0f;
     bool lookup_sam = false;
@@ -226,6 +227,7 @@ CliArgs parse_cli(int argc, char** argv) {
     a.lookup_sam      = (read_env_int_clamped("FNX_LOOKUP_SAM", 0, 0, 1) != 0);
     a.lookup_bigram   = (read_env_int_clamped("FNX_LOOKUP_BIGRAM", 0, 0, 1) != 0);
     a.lookup_bigram_k = read_env_int_clamped("FNX_LOOKUP_BIGRAM_K", 2, 0, 3);
+    a.mtp_sampled_k = read_env_int_clamped("FNX_MTP_SAMPLED_K", fnx::nc::nc_fast_paths() ? 5 : 0, 0, fnx::nc::MAX_VERIFY_B - 1);
     a.mtp_draft_vocab = read_env_int_clamped("FNX_MTP_DRAFT_VOCAB", 32768, 0, fnx::nc::VOCAB);
     a.mtp_skip_lookup = read_env_int_clamped("FNX_MTP_SKIP_LOOKUP", 3, 1, fnx::nc::MAX_VERIFY_B);
     if (const char* sm = std::getenv("FNX_MTP_STOP_MARGIN")) {
@@ -371,6 +373,7 @@ int main(int argc, char** argv) {
         fnx::nc::NcSuffixDrafter session_sfx;
         fnx::nc::NcPredCursor pred_cursor;
         fnx::nc::NcSpecPolicy spec_policy;
+        fnx::nc::NcDraftDepth draft_depth;
         std::vector<int> pending_pred;
         std::vector<int> session_drafter_hist;
 
@@ -494,6 +497,7 @@ int main(int argc, char** argv) {
                             return;
                         }
                         if (req.prefill_only || req.max_new == 0) {
+                            engine.finish_prompt();
                             session_drafter_hist.clear();
                             say(format_done(0, processed, prompt_ms, 0.0, "stop", reused));
                             return;
@@ -510,6 +514,7 @@ int main(int argc, char** argv) {
                                                   req.sp.presence_penalty == 0.0f &&
                                                   req.sp.frequency_penalty == 0.0f);
                         const bool allow_spec = fast_greedy || args.spec_sampled;
+                        const bool draws = !fast_greedy && args.mtp_k > 0 && args.mtp_sampled_k > 0 && args.spec_policy && engine.draws_drafts();
                         const bool look = allow_spec && args.lookup_k > 0;
                         if (look) {
                             if (!args.spec_policy && !session_v3) {   // the suffix drafter takes its place under spec_policy
@@ -564,6 +569,7 @@ int main(int argc, char** argv) {
                         int x = engine.sample(req.sp, engine.history(), rng);
                         say("T " + std::to_string(x));
                         generated++;
+                        engine.finish_prompt();
                         commit_drafter_tok(x);
                         if (pred_cursor.active()) pred_cursor.begin(x);   // after the commit: begin() counts x itself
                         if (is_eos(x)) {
@@ -586,7 +592,7 @@ int main(int argc, char** argv) {
                                 }
                                 checkpoint_if_due();
                                 const int cfg_max_k = allow_spec
-                                    ? std::max(args.lookup_k, engine.has_mtp() ? args.mtp_k : 0)
+                                    ? std::max(args.lookup_k, !engine.has_mtp() ? 0 : draws ? args.mtp_sampled_k : args.mtp_k)
                                     : 0;
                                 int max_k = std::min({
                                     cfg_max_k,
@@ -598,8 +604,11 @@ int main(int argc, char** argv) {
                                     const int next_ckpt = ((engine.pos() / DECODE_CKPT_STRIDE) + 1) * DECODE_CKPT_STRIDE;
                                     max_k = std::min(max_k, next_ckpt - engine.pos() - 1);
                                 }
+                                const auto tr0 = std::chrono::steady_clock::now();
+                                const int generated0 = generated;
                                 std::vector<int> drafts;
                                 std::vector<float> mtp_probs;
+                                fnx::nc::NcEngine::DraftDraw draw{req.sp, rng, {}};
                                 auto draft_src = fnx::nc::NcSpecPolicy::SRC_NONE;
                                 int draft_bin = 0;
                                 bool used_bigram = false;
@@ -630,28 +639,33 @@ int main(int argc, char** argv) {
                                         drafts = v3->propose(lk, -1, fnx::nc::VOCAB);
                                         look_match_len = (int) drafts.size();
                                     }
+                                    if (draws) {
+                                        drafts.resize((size_t) draft_depth.copied(look_match_len, (int) drafts.size(), 1.0));
+                                        if (!draft_depth.copy_beats_drafter(look_match_len, (int) drafts.size())) drafts.clear();
+                                    }
                                     if (!drafts.empty()) {
                                         draft_src = fnx::nc::NcSpecPolicy::SRC_LOOK;
                                         draft_bin = fnx::nc::NcSpecPolicy::look_bin(look_match_len);
                                     }
                                 }
                                 // 3. Native MTP with optional renewal-reward depth gating
-                                const bool skip_mtp_for_look = args.spec_policy
+                                const bool skip_mtp_for_look = draws ? !drafts.empty() : args.spec_policy
                                     ? spec_policy.should_skip_mtp_for_lookup((int) drafts.size(), look_match_len, args.mtp_skip_lookup, engine.has_mtp())
                                     : ((int) drafts.size() >= args.mtp_skip_lookup);
                                 if (allow_spec && engine.has_mtp() && draft_src != fnx::nc::NcSpecPolicy::SRC_PRED && !skip_mtp_for_look && max_k >= 1) {
-                                    const int mk = std::min(max_k, args.mtp_k);
+                                    const int mk = std::min(max_k, draws ? args.mtp_sampled_k : args.mtp_k);
                                     if (mk >= 1) {
                                         drafts.clear();
                                         const auto tp0 = std::chrono::steady_clock::now();
                                         if (args.spec_policy) {
-                                            double e_cur = 1.0, run_cur = 1.0;
+                                            double e_cur = 1.0, run_cur = 1.0, reach = 1.0;
                                             auto stop_cb = [&](int depth_idx, int tok_d, float prob_d) -> bool {
                                                 if (is_eos(tok_d)) return true;
+                                                if (draws) return draft_depth.stop_after(prob_d, reach);
                                                 const double spent = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tp0).count();
                                                 return spec_policy.should_stop_mtp_chain(depth_idx, prob_d, mk, e_cur, run_cur, spent);
                                             };
-                                            engine.mtp_draft(x, mk, drafts, nullptr, &mtp_probs, stop_cb);
+                                            engine.mtp_draft(x, mk, drafts, nullptr, &mtp_probs, stop_cb, draws ? &draw : nullptr);
                                         } else {
                                             engine.mtp_draft(x, mk, drafts);
                                         }
@@ -659,6 +673,7 @@ int main(int argc, char** argv) {
                                         prof_draft_ms += d_ms;
                                         if (args.spec_policy && !drafts.empty()) {
                                             spec_policy.record_draft_step_ms(d_ms / (double) drafts.size());
+                                            if (draws) draft_depth.record_draft(d_ms, (int) drafts.size());
                                         }
                                         used_mtp = !drafts.empty();
                                         used_bigram = false;
@@ -666,8 +681,12 @@ int main(int argc, char** argv) {
                                         if (used_mtp && args.lookup_k > 0 && (int) drafts.size() < max_k) {
                                             const int lk_tail = std::min(max_k - (int) drafts.size(), args.lookup_k);
                                             auto tail = sfx
-                                                ? sfx->propose_after_chain(drafts, lk_tail, fnx::nc::VOCAB)
+                                                ? sfx->propose_after_chain(drafts, lk_tail, fnx::nc::VOCAB, &look_match_len)
                                                 : (v3 ? v3->propose_after_chain(drafts, lk_tail, fnx::nc::VOCAB) : std::vector<int>{});
+                                            if (draws) {
+                                                const double reach = is_eos(drafts.back()) ? 0.0 : draft_depth.reach_of(mtp_probs);
+                                                tail.resize((size_t) draft_depth.copied(look_match_len, (int) tail.size(), reach));
+                                            }
                                             drafts.insert(drafts.end(), tail.begin(), tail.end());
                                         }
                                     }
@@ -707,7 +726,7 @@ int main(int argc, char** argv) {
 
                                 const int base_hist_len = (int) engine.history().size();
                                 const auto tv0 = std::chrono::steady_clock::now();
-                                engine.verify_batch(verify_toks, B, !fast_greedy);
+                                engine.verify_batch(verify_toks, B, !fast_greedy, &req.sp);
                                 const double v_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tv0).count();
                                 prof_verify_ms += v_ms;
                                 prof_rounds++;
@@ -724,7 +743,8 @@ int main(int argc, char** argv) {
                                         target = engine.verify_argmax(i);
                                         ok = (target == drafts[(size_t) i]);
                                     } else {
-                                        target = engine.verify_sample_step(i, drafts[(size_t) i], req.sp, row_hist_len, rng, ok);
+                                        target = engine.verify_sample_step(i, drafts[(size_t) i], req.sp, row_hist_len, rng, ok,
+                                                                           (size_t) i < draw.dist.size() ? &draw.dist[(size_t) i] : nullptr);
                                     }
                                     say("T " + std::to_string(target));
                                     generated++;
@@ -780,7 +800,7 @@ int main(int argc, char** argv) {
                                 drafts_offered  += K;
                                 drafts_accepted += accepted;
                                 if (args.spec_policy) {
-                                    spec_policy.record_verify(B, v_ms, draft_src, draft_bin, K, accepted, mtp_probs);
+                                    spec_policy.record_verify(B, v_ms, draft_src, draft_bin, K, accepted, draws ? std::vector<float>{} : mtp_probs);
                                 }
                                 if (used_bigram && bigram) {
                                     bigram->observe(accepted);
@@ -795,6 +815,10 @@ int main(int argc, char** argv) {
                                     prof_sync_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - ts0).count();
                                 } else if (n_keep < B) {
                                     engine.rollback_verify(n_keep);
+                                }
+                                if (draws && (draft_src == fnx::nc::NcSpecPolicy::SRC_MTP || draft_src == fnx::nc::NcSpecPolicy::SRC_LOOK)) {
+                                    const double round_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tr0).count();
+                                    draft_depth.record_round(v_ms, round_ms, generated - generated0, mtp_probs, K - (int) mtp_probs.size(), look_match_len, accepted);
                                 }
                                 if (done_now) break;
                                 checkpoint_if_due();

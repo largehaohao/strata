@@ -207,7 +207,7 @@ public:
     void finish_decode_step(int c, const int32_t* step_topk, void* stream, int B = 1);
 
     // End-of-prefill batch promotion of hottest host experts based on per-expert activation histogram [n_moe * NEXP]
-    void promote_hot_from_prefill(int c, const uint32_t* pf_hist, void* stream);
+    void promote_hot_from_prefill(int c, const uint32_t* pf_hist, int max_swaps, void* stream);
 
     // Lent slots of card c. The card must be idle for resize_lent. fill_lent copies the most used host experts into the empty ones.
     void resize_lent(int c, int n_slots);

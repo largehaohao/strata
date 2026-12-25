@@ -485,4 +485,103 @@ struct NcSpecPolicy {
     }
 };
 
+// How many drafts to make when the drafter's are drawn from its own distribution. One rule for them and for tokens copied after
+// a matching run: one more draft pays while the token it is expected to add is worth more than what the engine makes in the
+// same time, at its rate over the last rounds.
+class NcDraftDepth {
+public:
+    // `q` is the probability the drafter gave the token it has just drawn. `reach` is the chance that the verify pass gets as
+    // far as the next draft: 1.0 before the first draft of a round.
+    bool stop_after(float q, double& reach) const {
+        const double a = drawn_[NcSpecPolicy::prob_bin(q)].rate();
+        reach *= a;
+        return !pays(reach * a, draft_ms_ + row_ms());   // the next draft will do about as well as this one
+    }
+
+    // The chance that the verify pass keeps all the drawn drafts, which have the probabilities `q`
+    double reach_of(const std::vector<float>& q) const {
+        double reach = 1.0;
+        for (const float p : q) reach *= drawn_[NcSpecPolicy::prob_bin(p)].rate();
+        return reach;
+    }
+
+    // How many of `n` tokens copied after a run of `match_len` equal ones to verify, behind drafts that are kept with chance `reach`
+    int copied(int match_len, int n, double reach) const {
+        const Copy& c = copy_[match_len >= LONG_MATCH];
+        reach *= c.first.rate();
+        int k = 0;
+        for (; k < n && pays(reach, row_ms()); ++k) reach *= c.next.rate();
+        return k;
+    }
+
+    // Whether a round of `n` copied tokens alone beats a round with the drafter
+    bool copy_beats_drafter(int match_len, int n) const {
+        const Copy& c = copy_[match_len >= LONG_MATCH];
+        double tokens = 1.0, reach = c.first.rate();
+        for (int k = 0; k < n; ++k, reach *= c.next.rate()) tokens += reach;
+        return n > 0 && pays(tokens - drafter_.tokens, all_.ms + row_ms() * (1 + n - mean_b_) - drafter_.ms);
+    }
+
+    void record_draft(double ms, int n_drafts) { draft_ms_ += 0.1 * (ms / n_drafts - draft_ms_); }
+
+    // A round verified the drawn drafts with the probabilities `q` and then `n_copied` tokens, and kept `accepted` of them all.
+    void record_round(double verify_ms, double round_ms, int tokens, const std::vector<float>& q, int n_copied, int match_len, int accepted) {
+        const int n_drawn = (int) q.size(), B = 1 + n_drawn + n_copied;
+        // The first pass of a size also builds its command graph.
+        if (!seen_[B]) {
+            seen_[B] = true;
+            return;
+        }
+        all_.add(tokens, round_ms);
+        if (n_drawn > 0) drafter_.add(tokens, round_ms);
+        const double db = B - mean_b_, dv = verify_ms - mean_v_;
+        mean_b_ += NEW * db;
+        mean_v_ += NEW * dv;
+        var_b_  = (1.0 - NEW) * (var_b_ + NEW * db * db);
+        cov_bv_ = (1.0 - NEW) * (cov_bv_ + NEW * db * dv);
+        for (int d = 0; d < n_drawn && d <= accepted; ++d) drawn_[NcSpecPolicy::prob_bin(q[(size_t) d])].add(d < accepted);
+        Copy& c = copy_[match_len >= LONG_MATCH];
+        for (int d = n_drawn; d < n_drawn + n_copied && d <= accepted; ++d) (d == n_drawn ? c.first : c.next).add(d < accepted);
+    }
+
+private:
+    static constexpr double NEW        = 0.02;   // weight of the newest round in the averages
+    static constexpr int    LONG_MATCH = 4;
+
+    // How often drafts of one kind are kept, starting from a measured value
+    struct Kept {
+        double prior, tested = 0.0, kept = 0.0;
+        double rate() const { return (kept + 32.0 * prior) / (tested + 32.0); }
+        void add(bool ok) {
+            tested = 0.98 * tested + 1.0;
+            kept   = 0.98 * kept + (ok ? 1.0 : 0.0);
+        }
+    };
+    struct Copy {
+        Kept first, next;   // the first copied token, and one whose predecessor was kept
+    };
+    // The mean round
+    struct Round {
+        double tokens = 2.0, ms = 9.0;
+        void add(double t, double m) {
+            tokens += NEW * (t - tokens);
+            ms     += NEW * (m - ms);
+        }
+    };
+
+    bool pays(double tokens, double ms) const { return tokens * all_.ms > all_.tokens * ms; }
+
+    // What one more row adds to a verify pass: the slope of its time over its size, held near the start value while sizes vary little
+    double row_ms() const { return std::max(0.0, (cov_bv_ + 0.5 * ROW_MS) / (var_b_ + 0.5)); }
+
+    // The start values were measured on coding-agent replies at temperature 1, on two RX 7900 XTX.
+    static constexpr double ROW_MS = 0.8;
+    Round  all_, drafter_;
+    double draft_ms_ = 0.5;
+    double mean_b_ = 3.0, mean_v_ = 7.5, var_b_ = 1.0, cov_bv_ = ROW_MS;
+    Kept   drawn_[NcSpecPolicy::P_BINS] = {{0.33}, {0.45}, {0.48}, {0.52}, {0.57}, {0.64}, {0.67}, {0.93}};
+    Copy   copy_[2] = {{{0.34}, {0.68}}, {{0.70}, {0.77}}};
+    bool   seen_[NcSpecPolicy::MAX_T + 1]{};
+};
+
 }  // namespace fnx::nc
