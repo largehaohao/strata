@@ -411,7 +411,9 @@ class TensorReader:
         qs = name[: -len(".weight")] + ".qscale_weight"
         if name.endswith(".weight") and qs in self.items:
             scale = self.read_f32(qs, rows)[:, :, None]
-            w = (round_e4m3(w.reshape(n, -1, 32) / scale) * scale).reshape(w.shape)
+            w_blk = w.reshape(n, -1, 32)
+            safe_scale = np.where(scale != 0.0, scale, 1.0)
+            w = np.where(scale != 0.0, round_e4m3(w_blk / safe_scale) * scale, 0.0).reshape(w.shape)
         return w
 
 

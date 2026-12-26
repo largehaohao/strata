@@ -148,6 +148,70 @@ static __device__ __forceinline__ void nc_sys_store_u64(uint64_t* p, uint64_t v)
 #endif
 }
 
+static __device__ __forceinline__ void nc_sys_store_u64_rlx(uint64_t* p, uint64_t v) {
+#if defined(__HIP_PLATFORM_AMD__) || defined(FNX_HIP)
+    __hip_atomic_store(p, v, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
+#else
+    *reinterpret_cast<volatile uint64_t*>(p) = v;
+#endif
+}
+
+static __device__ __forceinline__ void nc_sys_store_u32_rlx(uint32_t* p, uint32_t v) {
+#if defined(__HIP_PLATFORM_AMD__) || defined(FNX_HIP)
+    __hip_atomic_store(p, v, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
+#else
+    *reinterpret_cast<volatile uint32_t*>(p) = v;
+#endif
+}
+
+static __device__ __forceinline__ void nc_sys_store_i32_rlx(int32_t* p, int32_t v) {
+#if defined(__HIP_PLATFORM_AMD__) || defined(FNX_HIP)
+    __hip_atomic_store(p, v, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
+#else
+    *reinterpret_cast<volatile int32_t*>(p) = v;
+#endif
+}
+
+static __device__ __forceinline__ int32_t nc_sys_load_i32_rlx(const int32_t* p) {
+#if defined(__HIP_PLATFORM_AMD__) || defined(FNX_HIP)
+    return __hip_atomic_load(p, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
+#else
+    return *reinterpret_cast<const volatile int32_t*>(p);
+#endif
+}
+
+static __device__ __forceinline__ void nc_sys_store_f32_rlx(float* p, float v) {
+#if defined(__HIP_PLATFORM_AMD__) || defined(FNX_HIP)
+    __hip_atomic_store(p, v, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
+#else
+    *reinterpret_cast<volatile float*>(p) = v;
+#endif
+}
+
+static __device__ __forceinline__ float nc_sys_load_f32_rlx(const float* p) {
+#if defined(__HIP_PLATFORM_AMD__) || defined(FNX_HIP)
+    return __hip_atomic_load(p, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
+#else
+    return *reinterpret_cast<const volatile float*>(p);
+#endif
+}
+
+static __device__ __forceinline__ void nc_sys_store_f4_rlx(float* p, const float4& v) {
+    uint64_t w[2];
+    __builtin_memcpy(w, &v, sizeof(w));
+    uint64_t* p64 = reinterpret_cast<uint64_t*>(p);
+    nc_sys_store_u64_rlx(p64 + 0, w[0]);
+    nc_sys_store_u64_rlx(p64 + 1, w[1]);
+}
+
+static __device__ __forceinline__ void nc_sys_store_u4_rlx(uint4* p, const uint4& v) {
+    uint64_t w[2];
+    __builtin_memcpy(w, &v, sizeof(w));
+    uint64_t* p64 = reinterpret_cast<uint64_t*>(p);
+    nc_sys_store_u64_rlx(p64 + 0, w[0]);
+    nc_sys_store_u64_rlx(p64 + 1, w[1]);
+}
+
 static __device__ __forceinline__ int nc_dp4a(int a, int b, int c) {
 #if defined(__HIP_PLATFORM_AMD__) || defined(FNX_HIP)
 #if defined(__GFX11__) || defined(__GFX12__)
@@ -1629,6 +1693,30 @@ static __device__ __forceinline__ float nc_gl2_load_f32(const float* p) {
 #endif
 }
 
+static __device__ __forceinline__ void nc_gl2_store_i32(int32_t* p, int32_t v) {
+#if defined(__HIP_PLATFORM_AMD__) || defined(FNX_HIP)
+    __hip_atomic_store(p, v, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+#else
+    *reinterpret_cast<volatile int32_t*>(p) = v;
+#endif
+}
+
+static __device__ __forceinline__ int32_t nc_gl2_load_i32(const int32_t* p) {
+#if defined(__HIP_PLATFORM_AMD__) || defined(FNX_HIP)
+    return __hip_atomic_load(p, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+#else
+    return *reinterpret_cast<const volatile int32_t*>(p);
+#endif
+}
+
+static __device__ __forceinline__ void nc_gl2_store_u32(uint32_t* p, uint32_t v) {
+#if defined(__HIP_PLATFORM_AMD__) || defined(FNX_HIP)
+    __hip_atomic_store(p, v, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+#else
+    *reinterpret_cast<volatile uint32_t*>(p) = v;
+#endif
+}
+
 static __device__ __forceinline__ uint32_t nc_atomic_inc_agent(uint32_t* p) {
 #if defined(__HIP_PLATFORM_AMD__) || defined(FNX_HIP)
     return __hip_atomic_fetch_add(p, 1u, __ATOMIC_ACQ_REL, __HIP_MEMORY_SCOPE_AGENT);
@@ -1836,7 +1924,7 @@ static __global__ void k_q8s_gemv_p2p_hc_write_decode(
     const uint64_t* m_flag = my_fl + slot * (size_t) fl_stride + bx;
 
     if (tid < 32) {
-        *reinterpret_cast<volatile float*>(p_dst + tid) = s_lv[tid];
+        nc_sys_store_f32_rlx(p_dst + tid, s_lv[tid]);
     }
     __syncthreads();
 
@@ -2992,15 +3080,15 @@ static __device__ __forceinline__ void nc_cpu_moe_kick(
     // most layers miss nothing: then the inputs stay on the card
     __shared__ uint64_t s_off[TOTAL];
     __shared__ int s_n_miss;
-    if (tid < TOTAL) s_off[tid] = (uint64_t) ((uintptr_t) ep_up[topk_ids[tid]] - h_pool_dev);
+    if (tid < TOTAL) s_off[tid] = (uint64_t) ((uintptr_t) ep_up[nc_gl2_load_i32(topk_ids + tid)] - h_pool_dev);
     __syncthreads();
     if (tid == 0) {
         int n_miss = 0;
         for (int p = 0; p < TOTAL; ++p) {
             if (s_off[p] < (uint64_t) h_pool_bytes) {
-                mb->miss_pair[n_miss] = p;
-                mb->miss_off[n_miss]  = s_off[p];
-                mb->miss_w[n_miss]    = topk_w[p];
+                nc_sys_store_i32_rlx(mb->miss_pair + n_miss, p);
+                nc_sys_store_u64_rlx(mb->miss_off + n_miss, s_off[p]);
+                nc_sys_store_f32_rlx(mb->miss_w + n_miss, nc_gl2_load_f32(topk_w + p));
                 ++n_miss;
             }
         }
@@ -3010,15 +3098,16 @@ static __device__ __forceinline__ void nc_cpu_moe_kick(
     __syncthreads();
     if (s_n_miss == 0) return;
     for (int i = tid; i < B_VAL * (MOE_LATENT / 4); i += blockDim.x) {
-        reinterpret_cast<int*>(mb->lat_xq)[i] = reinterpret_cast<const int*>(lat_xq)[i];
+        nc_sys_store_i32_rlx(reinterpret_cast<int32_t*>(mb->lat_xq) + i,
+                             reinterpret_cast<const int32_t*>(lat_xq)[i]);
     }
     for (int i = tid; i < B_VAL * EXP_UP_NB; i += blockDim.x) {
-        mb->lat_xd[i] = lat_xd[i];
+        nc_sys_store_f32_rlx(mb->lat_xd + i, lat_xd[i]);
     }
     __syncthreads();
     if (tid == 0) {
-        mb->batch_b = B_VAL;
-        mb->n_miss  = s_n_miss;
+        nc_sys_store_i32_rlx(&mb->batch_b, B_VAL);
+        nc_sys_store_i32_rlx(&mb->n_miss, s_n_miss);
         const uint64_t seq = (*d_cpu_seq) + 1ULL;
         *d_cpu_seq = seq;
         __threadfence_system();
@@ -3057,7 +3146,14 @@ static __device__ __forceinline__ void nc_cpu_moe_collect(
                 }
             }
 #else
-            while (*reinterpret_cast<const volatile uint64_t*>(&mb->done_seq) < want) {}
+            const long long t0 = clock64();
+            while (*reinterpret_cast<const volatile uint64_t*>(&mb->done_seq) < want) {
+                if ((*reinterpret_cast<const volatile uint32_t*>(d_err) & 1u) || clock64() - t0 > 30000000000LL) {
+                    atomicCAS(d_err, 0u, 3u);
+                    s_n_miss = 0;
+                    break;
+                }
+            }
 #endif
             __threadfence_system();
         }
@@ -3065,12 +3161,12 @@ static __device__ __forceinline__ void nc_cpu_moe_collect(
     __syncthreads();
     const int n_miss = s_n_miss;
     for (int mi = 0; mi < n_miss; ++mi) {
-        const int pair = mb->miss_pair[mi];
+        const int pair = nc_sys_load_i32_rlx(mb->miss_pair + mi);
         if (pair < pair0 || pair >= pair1) continue;
         const float* src = mb->out_y + (size_t) mi * MOE_LATENT;
         float* dst = part_dn + (size_t) pair * MOE_LATENT;
         for (int r = tid; r < MOE_LATENT; r += blockDim.x) {
-            dst[r] = src[r];
+            dst[r] = nc_sys_load_f32_rlx(src + r);
         }
     }
 }
@@ -3144,8 +3240,8 @@ static __global__ void k_router_topk_kick_batch(
             denom = 1.0f;
         }
         if (tid < TOPK) {
-            out_ids[(size_t) t * TOPK + tid]   = s_ids[tid];
-            out_w[(size_t) t * TOPK + tid]     = (wv / denom) * scale;
+            nc_gl2_store_i32(out_ids + (size_t) t * TOPK + tid, s_ids[tid]);
+            nc_gl2_store_f32(out_w + (size_t) t * TOPK + tid, (wv / denom) * scale);
             step_topk[(size_t) t * TOPK + tid] = s_ids[tid];
         }
     }
@@ -3153,8 +3249,8 @@ static __global__ void k_router_topk_kick_batch(
     if (!mb) return;
     if (tid == 0) {
         __threadfence();
-        s_last = atomicAdd(d_done, 1u) == B_VAL - 1;
-        if (s_last) *d_done = 0u;
+        s_last = nc_atomic_inc_agent(d_done) == (uint32_t) (B_VAL - 1);
+        if (s_last) nc_gl2_store_u32(d_done, 0u);
         __threadfence();
     }
     __syncthreads();
@@ -4559,7 +4655,7 @@ static __global__ void k_p2p_allreduce_f32_moe_decode(
     const uint64_t* m_flag = my_fl + slot * (size_t) fl_stride + bx;
 
     if (i < N + MOE_LATENT) {
-        *reinterpret_cast<volatile float*>(p_dst + i) = lv;
+        nc_sys_store_f32_rlx(p_dst + i, lv);
     }
     __syncthreads();
 
@@ -4624,7 +4720,7 @@ static __global__ void k_p2p_allreduce_f32_moe_latent_q8_decode(
         const int i = tid + k * 1024;
         const float v = upd[i];
         lv_u[k] = v;
-        *reinterpret_cast<volatile float*>(p_dst + i) = v;
+        nc_sys_store_f32_rlx(p_dst + i, v);
     }
     float lv_m = 0.0f;
     if (tid < MOE_LATENT) {
@@ -4632,7 +4728,7 @@ static __global__ void k_p2p_allreduce_f32_moe_latent_q8_decode(
         for (int p = 0; p < N_PARTS; ++p) {
             lv_m += part_dn[(size_t) p * MOE_LATENT + tid];
         }
-        *reinterpret_cast<volatile float*>(p_dst + N + tid) = lv_m;
+        nc_sys_store_f32_rlx(p_dst + N + tid, lv_m);
     }
     __syncthreads();
 
@@ -4744,7 +4840,7 @@ static __global__ void k_p2p_allreduce_f32(
     const uint64_t* m_flag = my_fl + slot * (size_t) fl_stride + bx;
 
     for (int e = e0 + threadIdx.x; e < e1; e += blockDim.x) {
-        *reinterpret_cast<volatile float*>(p_dst + e) = x[e];
+        nc_sys_store_f32_rlx(p_dst + e, x[e]);
     }
     __syncthreads();
 
@@ -4805,7 +4901,7 @@ static __global__ void k_p2p_allreduce_f32_hc_write(
     float lv = 0.0f;
     if (i < N) {
         lv = upd[i];
-        *reinterpret_cast<volatile float*>(p_dst + i) = lv;
+        nc_sys_store_f32_rlx(p_dst + i, lv);
     }
     __syncthreads();
 
@@ -4871,7 +4967,7 @@ static __global__ void k_p2p_allreduce_f32_hc_write_1blk(
         const int i = tid + k * 1024;
         const float v = upd[i];
         lv[k] = v;
-        *reinterpret_cast<volatile float*>(p_dst + i) = v;
+        nc_sys_store_f32_rlx(p_dst + i, v);
     }
     __syncthreads();
 
@@ -4950,7 +5046,7 @@ static __global__ void k_p2p_allreduce_f32_hc_write_rmsnorm_1blk(
         const int i = (k * 32 + warp) * 32 + lane;
         const float v = upd[i];
         lv[k] = v;
-        *reinterpret_cast<volatile float*>(p_dst + i) = v;
+        nc_sys_store_f32_rlx(p_dst + i, v);
     }
     __syncthreads();
 
@@ -5070,7 +5166,7 @@ static __global__ void k_p2p_allreduce_f32_hc_write_rmsnorm_pair_1blk(
         const int i = (k * 32 + warp) * 32 + lane;
         const float v = upd[i];
         lv[k] = v;
-        *reinterpret_cast<volatile float*>(p_dst + i) = v;
+        nc_sys_store_f32_rlx(p_dst + i, v);
     }
     __syncthreads();
 
@@ -5186,9 +5282,8 @@ static __global__ void k_p2p_allreduce_f32_hc_write_batch_bblk(
     const uint64_t* m_flag = my_fl + slot * (size_t) fl_stride + t;
 
     const float* u_tok = upd + (size_t) t * N;
-    float4* p_dst4 = reinterpret_cast<float4*>(p_dst);
-    p_dst4[tid] = *reinterpret_cast<const float4*>(u_tok + (tid << 2));
-    if (tid < 256) p_dst4[512 + tid] = *reinterpret_cast<const float4*>(u_tok + ((512 + tid) << 2));
+    nc_sys_store_f4_rlx(p_dst + (tid << 2), *reinterpret_cast<const float4*>(u_tok + (tid << 2)));
+    if (tid < 256) nc_sys_store_f4_rlx(p_dst + ((512 + tid) << 2), *reinterpret_cast<const float4*>(u_tok + ((512 + tid) << 2)));
     __syncthreads();
 
     if (tid == 0) {
@@ -5270,9 +5365,8 @@ static __global__ void k_p2p_allreduce_f32_hc_write_rmsnorm_batch_bblk(
     const uint64_t* m_flag = my_fl + slot * (size_t) fl_stride + t;
 
     const float* u_tok = upd + (size_t) t * N;
-    float4* p_dst4 = reinterpret_cast<float4*>(p_dst);
-    p_dst4[tid] = *reinterpret_cast<const float4*>(u_tok + (tid << 2));
-    if (tid < 256) p_dst4[512 + tid] = *reinterpret_cast<const float4*>(u_tok + ((512 + tid) << 2));
+    nc_sys_store_f4_rlx(p_dst + (tid << 2), *reinterpret_cast<const float4*>(u_tok + (tid << 2)));
+    if (tid < 256) nc_sys_store_f4_rlx(p_dst + ((512 + tid) << 2), *reinterpret_cast<const float4*>(u_tok + ((512 + tid) << 2)));
     __syncthreads();
 
     if (tid == 0) {
@@ -5415,6 +5509,7 @@ static __global__ void k_p2p_allreduce_f32_moe_latent_q8_batch_bblk(
     if constexpr (N_PARTS > 0) {
         if (mb) nc_cpu_moe_collect(mb, d_cpu_seq, d_last_n_miss, part_dn, t * N_PARTS, (t + 1) * N_PARTS, d_err);
         __syncthreads();
+        if (*reinterpret_cast<const volatile uint32_t*>(d_err) & 1u) return;
     }
     const int tid  = threadIdx.x;
     const int warp = tid >> 5;
@@ -5430,10 +5525,8 @@ static __global__ void k_p2p_allreduce_f32_moe_latent_q8_batch_bblk(
     __shared__ float s_lvm[MOE_LATENT];
 
     float* u_tok = upd + (size_t) t * STRIDE;
-    float4* p_dst4 = reinterpret_cast<float4*>(p_dst);
-    float4* p_dst_m4 = reinterpret_cast<float4*>(p_dst + N);
-    p_dst4[tid] = *reinterpret_cast<const float4*>(u_tok + (tid << 2));
-    if (tid < 256) p_dst4[512 + tid] = *reinterpret_cast<const float4*>(u_tok + ((512 + tid) << 2));
+    nc_sys_store_f4_rlx(p_dst + (tid << 2), *reinterpret_cast<const float4*>(u_tok + (tid << 2)));
+    if (tid < 256) nc_sys_store_f4_rlx(p_dst + ((512 + tid) << 2), *reinterpret_cast<const float4*>(u_tok + ((512 + tid) << 2)));
     float2 lv_m = make_float2(0.0f, 0.0f);
     if constexpr (N_PARTS > 0) {
         if (tid < (MOE_LATENT >> 1)) {
@@ -5448,11 +5541,11 @@ static __global__ void k_p2p_allreduce_f32_moe_latent_q8_batch_bblk(
         }
         __syncthreads();
         if (tid < (MOE_LATENT >> 2)) {
-            p_dst_m4[tid] = *reinterpret_cast<const float4*>(s_lvm + (tid << 2));
+            nc_sys_store_f4_rlx(p_dst + N + (tid << 2), *reinterpret_cast<const float4*>(s_lvm + (tid << 2)));
         }
     } else {
         if (tid < (MOE_LATENT >> 2)) {
-            p_dst_m4[tid] = *reinterpret_cast<const float4*>(u_tok + N + (tid << 2));
+            nc_sys_store_f4_rlx(p_dst + N + (tid << 2), *reinterpret_cast<const float4*>(u_tok + N + (tid << 2)));
         }
     }
     __syncthreads();
@@ -5531,13 +5624,21 @@ static __global__ void k_p2p_allreduce_f32_moe_latent_q8_batch_bblk(
     }
 }
 
+static __device__ __forceinline__ float nc_clamp_f16(float v) {
+    // Saturate finite FP32 values to max finite IEEE-754 binary16 (+/-65504)
+    // so outlier partials cannot overflow to +/-Inf and yield (+Inf)+(-Inf)=NaN.
+    if (v > 65504.0f) return 65504.0f;
+    if (v < -65504.0f) return -65504.0f;
+    return v;
+}
+
 static __device__ __forceinline__ float4 nc_round_f16(const float4& v) {
-    const float2 a = __half22float2(__floats2half2_rn(v.x, v.y));
-    const float2 b = __half22float2(__floats2half2_rn(v.z, v.w));
+    const float2 a = __half22float2(__floats2half2_rn(nc_clamp_f16(v.x), nc_clamp_f16(v.y)));
+    const float2 b = __half22float2(__floats2half2_rn(nc_clamp_f16(v.z), nc_clamp_f16(v.w)));
     return make_float4(a.x, a.y, b.x, b.y);
 }
 
-// Packed __half2 P2P Push AllReduce (Prefill B >= 8: halves PCIe payload, 16B uint4 writes)
+// Packed __half2 P2P Push AllReduce (Prefill B >= 8: halves PCIe payload, 8B system-scope writes)
 static __global__ void k_p2p_allreduce_f16(
     float* __restrict__ x,
     int count,  // must be even
@@ -5573,16 +5674,16 @@ static __global__ void k_p2p_allreduce_f16(
         for (int e = e0 + threadIdx.x; e < e1; e += blockDim.x) {
             const float4 va = x4[e * 2 + 0];
             const float4 vb = x4[e * 2 + 1];
-            const __half2 h0 = __floats2half2_rn(va.x, va.y);
-            const __half2 h1 = __floats2half2_rn(va.z, va.w);
-            const __half2 h2 = __floats2half2_rn(vb.x, vb.y);
-            const __half2 h3 = __floats2half2_rn(vb.z, vb.w);
+            const __half2 h0 = __floats2half2_rn(nc_clamp_f16(va.x), nc_clamp_f16(va.y));
+            const __half2 h1 = __floats2half2_rn(nc_clamp_f16(va.z), nc_clamp_f16(va.w));
+            const __half2 h2 = __floats2half2_rn(nc_clamp_f16(vb.x), nc_clamp_f16(vb.y));
+            const __half2 h3 = __floats2half2_rn(nc_clamp_f16(vb.z), nc_clamp_f16(vb.w));
             uint4 pkt;
             __builtin_memcpy(&pkt.x, &h0, 4);
             __builtin_memcpy(&pkt.y, &h1, 4);
             __builtin_memcpy(&pkt.z, &h2, 4);
             __builtin_memcpy(&pkt.w, &h3, 4);
-            p_dst4[e] = pkt;
+            nc_sys_store_u4_rlx(p_dst4 + e, pkt);
         }
         __syncthreads();
 
@@ -5644,10 +5745,10 @@ static __global__ void k_p2p_allreduce_f16(
     float2* x2 = reinterpret_cast<float2*>(x);
     for (int e = e0 + threadIdx.x; e < e1; e += blockDim.x) {
         const float2 v = x2[e];
-        const __half2 h = __floats2half2_rn(v.x, v.y);
+        const __half2 h = __floats2half2_rn(nc_clamp_f16(v.x), nc_clamp_f16(v.y));
         uint32_t bits;
         __builtin_memcpy(&bits, &h, 4);
-        *reinterpret_cast<volatile uint32_t*>(p_dst + e) = bits;
+        nc_sys_store_u32_rlx(p_dst + e, bits);
     }
     __syncthreads();
 
@@ -5676,7 +5777,7 @@ static __global__ void k_p2p_allreduce_f16(
         __half2 rh;
         __builtin_memcpy(&rh, &rb, 4);
         const float2 vp = __half22float2(rh);
-        const float2 vs = __half22float2(__floats2half2_rn(x2[e].x, x2[e].y));
+        const float2 vs = __half22float2(__floats2half2_rn(nc_clamp_f16(x2[e].x), nc_clamp_f16(x2[e].y)));
         x2[e] = (card == 0) ? make_float2(vs.x + vp.x, vs.y + vp.y) : make_float2(vp.x + vs.x, vp.y + vs.y);
     }
 }
@@ -6416,6 +6517,12 @@ static __global__ void k_indexer_hist_thresh_decode(
             if (lane >= off) wt += up;
         }
         s_woff[lane] = wt - s_wtot[lane];
+        if (lane == 31 && wt < (uint32_t) IDX_TOP_K) {
+            idx_meta[0] = 0u;
+            idx_meta[1] = 0u;
+            idx_meta[2] = 0u;
+            idx_meta[3] = 1u;
+        }
     }
     __syncthreads();
 
@@ -6918,6 +7025,9 @@ static __global__ void k_indexer_hist_thresh_batch(
         uint32_t ex = 0u;
         #pragma unroll
         for (int k = 0; k < 16; ++k) { s_woff[k] = ex; ex += s_wtot[k]; }
+        if (ex < (uint32_t) IDX_TOP_K) {
+            meta[0] = 0u; meta[1] = 0u; meta[2] = 0u; meta[3] = 1u;
+        }
     }
     __syncthreads();
 
@@ -11111,9 +11221,8 @@ static __global__ void k_p2p_allreduce_f32_mtp_init_kv_batch_bblk(
     const uint64_t* m_flag = my_fl + slot * (size_t) fl_stride + t;
 
     const float* u_tok = upd + (size_t) t * N;
-    float4* p_dst4 = reinterpret_cast<float4*>(p_dst);
     if (tid < (N >> 2)) {
-        p_dst4[tid] = *reinterpret_cast<const float4*>(u_tok + (tid << 2));
+        nc_sys_store_f4_rlx(p_dst + (tid << 2), *reinterpret_cast<const float4*>(u_tok + (tid << 2)));
     }
     __syncthreads();
 
@@ -11217,7 +11326,7 @@ static __global__ void k_p2p_allreduce_f32_mtp_init_1blk(
         const int i = (k * 32 + warp) * 32 + lane;
         const float v = upd[i];
         rv[k] = v;
-        *reinterpret_cast<volatile float*>(p_dst + i) = v;
+        nc_sys_store_f32_rlx(p_dst + i, v);
     }
     __syncthreads();
 
@@ -11382,7 +11491,7 @@ static __global__ void k_p2p_allreduce_f32_res_rmsnorm_1blk(
         const int i = (k * 32 + warp) * 32 + lane;
         const float v = upd[i];
         lv[k] = v;
-        *reinterpret_cast<volatile float*>(p_dst + i) = v;
+        nc_sys_store_f32_rlx(p_dst + i, v);
     }
     __syncthreads();
 
@@ -12055,10 +12164,15 @@ static __global__ void k_idx_seed_tau_batch(
             acc += s_sh[b];
             if (acc >= (uint32_t) IDX_TOP_K) { b_lb = (uint32_t) b; break; }
         }
-        // Lower bound float corresponding to bin b_lb (smallest ordered uint32 in bin b_lb)
-        const uint32_t ord_lo = b_lb << 22;
-        const uint32_t raw_u  = (ord_lo & 0x80000000u) ? (ord_lo ^ 0x80000000u) : ~ord_lo;
-        tau_lb_out[t] = __uint_as_float(raw_u);
+        if (b_lb <= 1u || b_lb >= 1022u) {
+            // Bins 0..1 map to -NaN/-Inf and bins 1022..1023 map to +Inf/+NaN; fall back to -1e30f so valid pages are never dropped.
+            tau_lb_out[t] = -1e30f;
+        } else {
+            // Lower bound float corresponding to bin b_lb (smallest ordered uint32 in bin b_lb)
+            const uint32_t ord_lo = b_lb << 22;
+            const uint32_t raw_u  = (ord_lo & 0x80000000u) ? (ord_lo ^ 0x80000000u) : ~ord_lo;
+            tau_lb_out[t] = __uint_as_float(raw_u);
+        }
     }
 }
 

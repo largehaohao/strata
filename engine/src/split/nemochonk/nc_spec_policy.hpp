@@ -522,11 +522,15 @@ public:
         return n > 0 && pays(tokens - drafter_.tokens, all_.ms + row_ms() * (1 + n - mean_b_) - drafter_.ms);
     }
 
-    void record_draft(double ms, int n_drafts) { draft_ms_ += 0.1 * (ms / n_drafts - draft_ms_); }
+    void record_draft(double ms, int n_drafts) {
+        if (n_drafts <= 0) return;
+        draft_ms_ += 0.1 * (ms / n_drafts - draft_ms_);
+    }
 
     // A round verified the drawn drafts with the probabilities `q` and then `n_copied` tokens, and kept `accepted` of them all.
     void record_round(double verify_ms, double round_ms, int tokens, const std::vector<float>& q, int n_copied, int match_len, int accepted) {
         const int n_drawn = (int) q.size(), B = 1 + n_drawn + n_copied;
+        if (B <= 0 || B > NcSpecPolicy::MAX_T) return;
         // The first pass of a size also builds its command graph.
         if (!seen_[B]) {
             seen_[B] = true;
