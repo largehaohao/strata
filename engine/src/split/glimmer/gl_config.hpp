@@ -18,7 +18,7 @@
 namespace fnx::gl {
 
 constexpr int NCARD = FNX_NCARD;
-static_assert(NCARD == 2 || NCARD == 4, "strata-split-glimmer supports 2 or 4 cards");
+static_assert(NCARD == 2, "strata-split-glimmer requires 2 cards (FF=78*256 and DF_TAP_DIM=130*256 require TP2 for QK_K=256 superblocks)");
 
 // Canonical Muse-Glimmer-1.5-30B geometry (verified against unsloth/Muse-Glimmer-1.5-30B-GGUF)
 constexpr int N             = 6656;    // embedding_length (26 * 256)
@@ -35,13 +35,20 @@ constexpr int EOT_ID        = 200008;
 constexpr int PAD_ID        = 200018;
 constexpr int MASK_ID       = 201818;
 
-// Tensor-parallel per-card geometry (clean divisibility for NCARD=2; N_KV=2 -> 1 KV head/card on 2 cards)
+// Tensor-parallel per-card geometry (clean divisibility for NCARD=2 and NCARD=4:
+// each card's Q heads map cleanly to 1 KV head on both TP2 and TP4)
 constexpr int N_HEAD_CARD   = N_HEAD / NCARD;
 static_assert(N_HEAD % NCARD == 0, "N_HEAD must divide evenly across NCARD");
-constexpr int N_KV_CARD     = (N_KV >= NCARD && (N_KV % NCARD) == 0) ? (N_KV / NCARD) : N_KV;
+constexpr int N_KV_CARD     = (N_KV >= NCARD && (N_KV % NCARD) == 0) ? (N_KV / NCARD) : 1;
 constexpr bool KV_SHARDED   = (N_KV >= NCARD && (N_KV % NCARD) == 0);
+static_assert((N_KV >= NCARD && (N_KV % NCARD) == 0) ||
+              ((NCARD % N_KV) == 0 && ((N_HEAD / N_KV) % N_HEAD_CARD) == 0),
+              "Each card's Q heads must map cleanly to N_KV_CARD KV heads");
+constexpr int kv_head_start(int card) {
+    return KV_SHARDED ? (card * N_KV_CARD) : ((card * N_KV) / NCARD);
+}
 constexpr int Q_DIM_CARD    = N_HEAD_CARD * HD;   // 2048 on 2 cards (8 * 256)
-constexpr int KV_DIM_CARD   = N_KV_CARD * HD;     // 128 on 2 cards
+constexpr int KV_DIM_CARD   = N_KV_CARD * HD;     // 128 on 2 and 4 cards
 constexpr int FF_CARD       = FF / NCARD;         // 9984 on 2 cards (39 * 256)
 static_assert(FF % NCARD == 0 && (FF_CARD % 256) == 0, "FF_CARD must be a multiple of 256 (QK_K)");
 constexpr int VOCAB_CARD    = VOCAB / NCARD;      // 101024 on 2 cards
@@ -85,9 +92,7 @@ constexpr float ROPE_BASE_DEFAULT     = 500000.0f;
 constexpr float LOGIT_SCALE_DEFAULT   = 0.1961161345243454f;
 constexpr float LOGIT_SOFTCAP_DEFAULT = 20.0f;
 
-// Rows of the target's KV caches. All layers keep the whole context (no ring for the sliding-window layers), so a prompt that shares
-// any prefix with the last one continues from there. The draft block is written behind the last token; the attention reads
-// tiles of 16 keys.
+// Rows of the target's full-attention KV caches. The draft block is written behind the last token; attention reads tiles of 16 keys.
 inline int kv_rows(int max_ctx) { return (max_ctx + MAX_VERIFY_B + 15) & ~15; }
 
 // Rows of the drafter's KV caches, whose layers see `window` keys only (0: all). They hold the last rows of a longer context; when
@@ -98,6 +103,18 @@ static_assert(DF_KV_SPARE % 16 == 0 && DF_KV_SHIFT % 16 == 0 && DF_KV_SPARE >= P
 inline int df_kv_rows(int window, int max_ctx) {
     const int all = kv_rows(max_ctx);
     return window > 0 && window < all ? std::min(((window + 15) & ~15) + DF_KV_SPARE, all) : all;
+}
+
+// Rows of the target's 39 sliding-window (SWA) KV caches: the last ones of a longer context, which saves about 4.3 GiB per card at
+// 262K. A prompt can go back SWA_KV_FREE tokens for free. The drafter may then read its own window (`draft_window`) again, and the
+// target the same tokens with it, so that window comes on top.
+constexpr int SWA_KV_FREE  = 20480;
+constexpr int SWA_KV_SHIFT = 2048;      // rows dropped at a time, at least
+constexpr int SWA_KV_SPARE = SWA_KV_FREE + SWA_KV_SHIFT + MAX_VERIFY_B + 16;
+static_assert(SWA_KV_SPARE % 16 == 0 && SWA_KV_SHIFT % 16 == 0 && SWA_KV_SPARE >= PREFILL_CHUNK + MAX_VERIFY_B + 16);
+inline int swa_kv_rows(int window, int max_ctx, int draft_window = 0) {
+    const int all = kv_rows(max_ctx);
+    return window > 0 && window < all ? std::min(((window + draft_window + 15) & ~15) + SWA_KV_SPARE, all) : all;
 }
 
 // The drafter's cache as a window on the positions: row 0 holds position `base`, a multiple of 16.
@@ -116,6 +133,35 @@ struct DraftWindow {
         return base <= first ? reused : base = first & ~15;
     }
 };
+
+// The target's SWA caches as a shiftable window: row 0 holds position `base` (multiple of 16).
+// Unlike the drafter (which only attends after prefill), target SWA layers attend during prefill, so resuming at `reused`
+// requires all keys in [max(0, reused - window), reused) to still be resident; otherwise it cleanly restarts from 0.
+struct SwaWindow {
+    int rows = 0;
+    int base = 0;
+
+    int shift_for(int pos, int n) const {
+        const int over = pos + n - base - rows;
+        return over <= 0 ? 0 : std::max(SWA_KV_SHIFT, (over + 15) & ~15);
+    }
+    int go_back(int reused, int window) {
+        const int first = std::max(0, reused - window);
+        if (base == 0 || base <= first) return reused;
+        base = 0;
+        return 0;
+    }
+};
+
+// A prompt shares `reused` tokens with the last one. Returns where both models have to start: where the drafter reads its window
+// again, the target reads the same tokens with it, and without the target's keys both start from 0. The drafter is asked once: it
+// starts at the front of its window, so asking again from there would go back one more window each time. `df` is null without one.
+inline int go_back(DraftWindow* df, int df_window, SwaWindow& swa, int swa_window, int reused) {
+    if (df) reused = df->go_back(reused, df_window);
+    reused = swa.go_back(reused, swa_window);
+    if (df && reused == 0) df->go_back(0, df_window);
+    return reused;
+}
 
 // What the drafter proposes: 16 candidates for each of the 15 positions behind the anchor. score[r][i][j]: the log-probability, up
 // to a constant, of candidate j at position r behind candidate i of the position before (position 0: behind the anchor, i = 0).
@@ -202,7 +248,7 @@ inline bool is_supported_dequant_type(uint32_t t) {
 }
 
 // Shared host/device helpers
-#if defined(__CUDACC__) || defined(__HIPCC__)
+#if defined(__CUDACC__) || defined(__HIPCC__) || defined(__CUDA__) || defined(__HIP__)
 #define GL_HD __host__ __device__ __forceinline__
 #else
 #define GL_HD inline
@@ -629,6 +675,12 @@ inline uint16_t f32_to_bf16(float x) {
 inline void dequant_row_bf16(uint32_t ggml_type, const uint8_t* src, uint16_t* dst, int n) {
     if (ggml_type == 30) {
         std::memcpy(dst, src, (size_t) n * sizeof(uint16_t));
+        return;
+    }
+    if (n <= 4096) {
+        float f[4096];
+        dequant_row_generic(ggml_type, src, f, n);
+        for (int i = 0; i < n; ++i) dst[i] = f32_to_bf16(f[i]);
         return;
     }
     std::vector<float> f((size_t) n);

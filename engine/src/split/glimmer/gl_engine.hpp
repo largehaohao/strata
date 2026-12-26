@@ -26,9 +26,9 @@ namespace kernels { struct RowMap; }
 
 struct SampleParams {
     float temperature       = 0.0f;   // greedy: the server leaves the key out for temperature 0
-    float top_p             = 0.95f;
+    float top_p             = 1.0f;   // 1.0 = disabled (server.py omits top_p when 1.0)
     float min_p             = 0.0f;
-    int   top_k             = 64;
+    int   top_k             = 0;      // 0 = disabled (server.py sends explicit top_k from model card / request)
     float repeat_penalty    = 1.0f;
     float presence_penalty  = 0.0f;
     float frequency_penalty = 0.0f;
@@ -42,7 +42,7 @@ enum class Logits {
     Candidates,   // the SAMPLE_TOPK best of each row
     All,
 };
-// What sampling with `sp` needs.
+// What sampling with `sp` needs (when penalties are evaluated on CPU).
 inline Logits logits_for(const SampleParams& sp) {
     const bool penalties = sp.repeat_penalty != 1.0f || sp.presence_penalty != 0.0f || sp.frequency_penalty != 0.0f;
     if (penalties) return Logits::All;
@@ -80,14 +80,16 @@ public:
     GlEngine& operator=(const GlEngine&) = delete;
 
     void reset();
+    void sync();
 
-    // Evaluate prompt tokens with prefix reuse. Returns the reused token count, which is up to draft_window() + 15 below the shared
-    // prefix when the drafter's caches do not reach back that far.
+    // Evaluate prompt tokens with prefix reuse. Returns the reused token count, which may be below the shared prefix when the
+    // drafter's or SWA layers' windows do not reach back that far.
     // on_progress(done, total): first with the reused prefix, then after every chunk.
     int eval_prompt(const std::vector<int>& tokens,
                     const std::atomic<bool>& cancel_flag,
                     const std::function<void(int, int)>& on_progress,
-                    int* out_processed = nullptr);
+                    int* out_processed = nullptr,
+                    bool compute_logits = true);
 
     // Forward a single token at current pos_ (advances pos_ and ingests DFlash tap if enabled).
     const float* forward_one(int token_id, bool compute_logits);
@@ -103,15 +105,18 @@ public:
     // those the target is likely to draw: a rare token with much noise comes before a likelier one without.
     const DraftTable& draft_propose(int32_t anchor_tok, const Draw& draw = {});
 
-    // True when a verify pass may hold alternatives to its drafts (matrix attention and FP16 KV only).
+    // True when a verify pass may hold alternatives to its drafts (gfx11 WMMA, both FP16 and Q8Full KV).
     bool can_verify_alternatives() const;
 
     // Run 52-layer TP2 target forward on the plan's rows starting at pos_,
     // capturing taps for all rows without advancing pos_ yet.
     void verify(const VerifyPlan& plan, Logits need);
+    // Same as verify(), applying repeat/presence/frequency penalties on GPU when possible so penalized decode stays on Logits::Candidates.
+    // prefix_ids[0..n_prefix-1]: tokens strictly before plan.token[0] (i.e. seen.data(), seen.size() - 1).
+    void verify_for(const VerifyPlan& plan, const SampleParams& sp, const int* prefix_ids, int n_prefix);
     void verify_batch(const int32_t* token_ids, int B, Logits need);   // B main rows
 
-    // The target's token behind row `row` of the last verify pass, which was run with verify_logits_for(sp).
+    // The target's token behind row `row` of the last verify pass, which was run with verify_logits_for(sp) or verify_for().
     int verify_sample(int row, const SampleParams& sp, const std::vector<int>& history, const TokenNoise& noise) const;
 
     // The target's likeliest tokens behind row `row` of the last verify pass at `temperature`. Empty unless the pass left candidates.
@@ -149,9 +154,11 @@ private:
     KvMode kv_mode_ = KvMode::Fp16;
     int pos_             = 0;
     int df_pos_          = 0;
+    SwaWindow   swa_kv_;     // the positions the target's 39 SWA KV caches hold
     DraftWindow df_kv_;      // the positions the drafter's KV caches hold
     std::vector<int> history_;
     mutable std::vector<float> sample_buf_;
+    mutable std::vector<int32_t> pen_counts_;
 
     std::unique_ptr<CardState> cs_[NCARD];
 
@@ -168,6 +175,7 @@ private:
     float*    host_emb_           = nullptr;  // host-pinned [PREFILL_CHUNK * N]
     float*    host_logits_        = nullptr;  // host-pinned [VOCAB]
     float*    host_verify_logits_ = nullptr;  // host-pinned [MAX_VERIFY_B * VOCAB]
+    int32_t*  host_pen_ids_       = nullptr;  // host-pinned [512] for GPU-side penalty application
     int32_t   verify_argmax_id_[MAX_VERIFY_B]{};
 
     // Per-card top-16 / argmax staging on host
@@ -177,7 +185,7 @@ private:
         HostCand   argmax[MAX_VERIFY_B];
         HostCand   cands[MAX_VERIFY_B * SAMPLE_TOPK];
         HostCand   df_topk[DF_DRAFT_K * DF_SEL_TOPK];
-        HostCand   df_merged[DF_DRAFT_K * DF_SEL_TOPK];     // card 0: of both cards
+        HostCand   df_merged[DF_DRAFT_K * DF_SEL_TOPK];     // card 0: of both cards (fallback non-P2P path)
         DraftTable draft;                                   // card 0
         uint32_t   err;                                     // an AllReduce has timed out
     };
@@ -221,14 +229,20 @@ private:
     int     commit_row_     = 0;
     VerifyPlan plan_;               // the last verify pass
     bool    job_branched_   = false;   // the pass is a tree: rows stand where plan_.at says and see plan_.path
+    bool    job_pen_gpu_    = false;   // apply penalties on GPU inside TargetForward
+    int     job_pen_len_    = 0;
+    SampleParams job_pen_sp_;
+    bool    verify_pen_gpu_ = false;   // the last verify pass already applied penalties on GPU
     int32_t job_anchor_     = 0;
     Draw    job_draw_;
 
     void cleanup() noexcept;
     void worker_loop(int c);
     void dispatch_job(JobKind kind);
+    void check_peer_err() const;
     void recover();
     void require_finite(int rows);
+    void make_swa_room(int rows);
     void make_draft_room(int rows);
     void allreduce(int c, float* d_buf, int n_elems);
     void allreduce_on(int c, cudaStream_t stream, float* d_buf, int n_elems, bool half = false);
@@ -240,6 +254,8 @@ private:
     void* peer_slot(int c, const GlMatrix& m) const;
     bool attend_block(int c, const __half* ck, const __half* cv, int pos0, int T, int kv_len, int n_head, int n_kv, int sw_win,
                       bool causal, const float* gate, const kernels::RowMap& map);
+    bool attend_block_q8(int c, const int8_t* ck, const __half* cks, const int8_t* cv, const __half* cvs,
+                         int pos0, int T, int kv_len, int n_head, int n_kv, bool causal, const float* gate, const kernels::RowMap& map);
     template <typename Layer> bool can_fuse_ffn(const Layer& l) const;
     template <typename Layer> void prefetch_ffn(int c, const Layer& l, bool wide);
     template <typename Layer> void fused_ffn(int c, const Layer& l, int n, int n_ff, int rows, float* out, void* peer = nullptr);
@@ -255,6 +271,8 @@ private:
     void dense_project(int c, const GlMatrix& m, const __half* x, int ldx, float* out, int rows);
     void attend(int c, const __half* ck, const __half* cv, int pos0, int T, int kv_len,
                 int n_head, int n_kv, int sw_win, bool causal, const kernels::RowMap& map);
+    void attend_q8(int c, const int8_t* ck, const __half* cks, const int8_t* cv, const __half* cvs,
+                   int pos0, int T, int kv_len, int n_head, int n_kv, bool causal, const kernels::RowMap& map);
     void run_target_forward(int c);
     void run_draft_ingest_taps(int c);
     void run_draft_propose(int c);

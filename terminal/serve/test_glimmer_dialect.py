@@ -104,6 +104,18 @@ class GlimmerTests(unittest.TestCase):
         self.assertEqual(parse(cut[:cut.index("finished")], reason="length")[2], [])
         self.assertEqual(parse("plain text with no header at all")[1], "plain text with no header at all")
 
+    def test_empty_buffer_eos_closes_open_tool_call(self):
+        no_close = '<|start|>assistant to=write_file<|message|><atem:function_calls>\n<atem:invoke name="write_file">\n<atem:parameter name="path">/tmp/x</atem:parameter>'
+        open_val = '<|start|>assistant to=write_file<|message|><atem:function_calls>\n<atem:invoke name="write_file">\n<atem:parameter name="path">/tmp/x'
+        for step in (1, 3, 1000):
+            self.assertEqual(parse(no_close, step, reason="stop")[2], [("write_file", {"path": "/tmp/x"})])
+            self.assertEqual(parse(no_close, step, reason="length")[2], [])
+            self.assertEqual(parse(open_val, step, reason="stop")[2], [("write_file", {"path": "/tmp/x"})])
+            self.assertEqual(parse(open_val, step, reason="length")[2], [])
+            for reason in ("cancel", "error"):      # cut off, not finished: half a call must not run
+                self.assertEqual(parse(no_close, step, reason=reason)[2], [])
+                self.assertEqual(parse(open_val, step, reason=reason)[2], [])
+
     def test_effort_and_sampling(self):
         frontend.use_family("glimmer")
         self.assertEqual(frontend.effort_kwargs(None), {})

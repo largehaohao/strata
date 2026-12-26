@@ -61,6 +61,26 @@ __device__ __forceinline__ float warp_max(float v) {
     return v;
 }
 
+// NaN-preserving FP16 finite saturation: prevents large intermediate activations (e.g. SwiGLU / col-split partial sums)
+// from overflowing to +-Inf in FP16 and turning into NaN on subsequent RMSNorm / matmul, while keeping genuine NaNs intact.
+__device__ __forceinline__ float clamp_f16(float x) {
+    return (x > 65504.0f) ? 65504.0f : ((x < -65504.0f) ? -65504.0f : x);
+}
+__device__ __forceinline__ __half f32_to_half_sat(float x) {
+    return __float2half(clamp_f16(x));
+}
+__device__ __forceinline__ __half2 floats2half2_sat(float a, float b) {
+    return __floats2half2_rn(clamp_f16(a), clamp_f16(b));
+}
+
+// Optional fused DFlash-2 tap slice written directly from the residual update (all indices in float4 units).
+struct TapSlice {
+    float* dst      = nullptr;
+    int    res_i0   = 0;
+    int    res_i1   = 0;
+    int    dst_off4 = 0;
+};
+
 // The next projection's input leaves its producer as FP32 (quantized dot products) or directly as FP16 (matrix kernels).
 __device__ __forceinline__ void store4(float* p, size_t i4, const float4& v) { reinterpret_cast<float4*>(p)[i4] = v; }
 __device__ __forceinline__ float4 load4(const float* p, size_t i4) { return reinterpret_cast<const float4*>(p)[i4]; }
@@ -70,7 +90,7 @@ __device__ __forceinline__ float4 load4(const __half* p, size_t i4) {
     return make_float4(a.x, a.y, b.x, b.y);
 }
 __device__ __forceinline__ void store4(__half* p, size_t i4, const float4& v) {
-    const __half2 h[2] = {__floats2half2_rn(v.x, v.y), __floats2half2_rn(v.z, v.w)};
+    const __half2 h[2] = {floats2half2_sat(v.x, v.y), floats2half2_sat(v.z, v.w)};
     uint2 u;
     __builtin_memcpy(&u, h, 8);
     reinterpret_cast<uint2*>(p)[i4] = u;
@@ -107,15 +127,17 @@ __global__ void k_embed_q8_0(const uint8_t* __restrict__ rows, float* __restrict
     for (int i = 0; i < 32; ++i) out[i] = s * (float) q[i];
 }
 
-__global__ void k_rmsnorm(const float* __restrict__ x, const float* __restrict__ w,
-                          float* __restrict__ y, int n_embd, float eps) {
+// Note: y may alias x (in-place norm on df_ctx), so neither x nor y is marked __restrict__.
+template <typename Out = float>
+__global__ void k_rmsnorm(const float* x, const float* __restrict__ w,
+                          Out* y, int n_embd, float eps) {
     const int row  = blockIdx.x;
     const int lane = threadIdx.x & 31;
     const int warp = threadIdx.x >> 5;
     const int nw   = blockDim.x >> 5;
 
     const float* xr = x + (size_t) row * n_embd;
-    float*       yr = y + (size_t) row * n_embd;
+    Out*         yr = y + (size_t) row * n_embd;
 
     float sq = 0.0f;
     if ((n_embd & 3) == 0) {
@@ -147,28 +169,71 @@ __global__ void k_rmsnorm(const float* __restrict__ x, const float* __restrict__
         const int n4 = n_embd >> 2;
         const float4* xr4 = reinterpret_cast<const float4*>(xr);
         const float4* w4  = reinterpret_cast<const float4*>(w);
-        float4*       yr4 = reinterpret_cast<float4*>(yr);
         for (int i = threadIdx.x; i < n4; i += blockDim.x) {
             const float4 xv = xr4[i];
             const float4 wv = w4[i];
-            yr4[i] = make_float4(xv.x * inv * wv.x, xv.y * inv * wv.y,
-                                 xv.z * inv * wv.z, xv.w * inv * wv.w);
+            store4(yr, i, make_float4(xv.x * inv * wv.x, xv.y * inv * wv.y,
+                                      xv.z * inv * wv.z, xv.w * inv * wv.w));
         }
     } else {
         for (int i = threadIdx.x; i < n_embd; i += blockDim.x) {
-            yr[i] = xr[i] * inv * w[i];
+            const float v = xr[i] * inv * w[i];
+            if constexpr (std::is_same_v<Out, __half>) yr[i] = f32_to_half_sat(v);
+            else                                       yr[i] = v;
         }
     }
 }
 
+// Writes RMSNorm(x) * w simultaneously as FP32 (for conv) and FP16 (for tiled matmul). n_embd is a multiple of 4.
+__global__ void k_rmsnorm_dual(const float* __restrict__ x, const float* __restrict__ w,
+                               float* __restrict__ y, __half* __restrict__ y_f16,
+                               int n_embd, float eps) {
+    const int row  = blockIdx.x;
+    const int lane = threadIdx.x & 31;
+    const int warp = threadIdx.x >> 5;
+    const int nw   = blockDim.x >> 5;
+    const int n4   = n_embd >> 2;
+    const size_t base = (size_t) row * n_embd;
+    const float4* xr4 = reinterpret_cast<const float4*>(x + base);
+    const float4* w4  = reinterpret_cast<const float4*>(w);
+    float4*       yr4 = reinterpret_cast<float4*>(y + base);
+    __half*       yh  = y_f16 + base;
+
+    float sq = 0.0f;
+    for (int i = threadIdx.x; i < n4; i += blockDim.x) {
+        const float4 v = xr4[i];
+        sq += v.x * v.x + v.y * v.y + v.z * v.z + v.w * v.w;
+    }
+    sq = warp_sum(sq);
+    __shared__ float s_w[32];
+    if (lane == 0) s_w[warp] = sq;
+    __syncthreads();
+    if (warp == 0) {
+        float tot = (lane < nw) ? s_w[lane] : 0.0f;
+        tot = warp_sum(tot);
+        if (lane == 0) s_w[0] = rsqrtf(tot / (float) n_embd + eps);
+    }
+    __syncthreads();
+    const float inv = s_w[0];
+    for (int i = threadIdx.x; i < n4; i += blockDim.x) {
+        const float4 xv = xr4[i], wv = w4[i];
+        const float4 u = make_float4(xv.x * inv * wv.x, xv.y * inv * wv.y,
+                                     xv.z * inv * wv.z, xv.w * inv * wv.w);
+        yr4[i] = u;
+        store4(yh, i, u);
+    }
+}
+
 // res += RMSNorm(branch, post_eps) * post_w, then out_norm = RMSNorm(res, next_eps) * next_w. n_embd is a multiple of 4.
+// If tap.dst is set, also writes this card's DFlash-2 tap slice directly from registers.
 template <typename Out, typename Branch>
 __global__ void k_residual_post_rmsnorm(float* __restrict__ res,
                                         const Branch* __restrict__ branch,
                                         const float* __restrict__ post_w,
                                         const float* __restrict__ next_w,
                                         Out* __restrict__ out_norm,
-                                        int n_embd, float post_eps, float next_eps) {
+                                        int n_embd, float post_eps, float next_eps,
+                                        TapSlice tap = {}) {
     const int lane = threadIdx.x & 31;
     const int warp = threadIdx.x >> 5;
     const int nw   = blockDim.x >> 5;
@@ -179,6 +244,7 @@ __global__ void k_residual_post_rmsnorm(float* __restrict__ res,
     const Branch* br = branch + row;
     const float4* pw = reinterpret_cast<const float4*>(post_w);
     const float4* xw = reinterpret_cast<const float4*>(next_w);
+    float4*       tr = tap.dst ? reinterpret_cast<float4*>(tap.dst + (size_t) blockIdx.x * DF_TAP_CARD) : nullptr;
 
     __shared__ float s_sum[32];
     auto inv_rms = [&](float sq, float eps) {
@@ -203,6 +269,7 @@ __global__ void k_residual_post_rmsnorm(float* __restrict__ res,
         const float4 r = rr[i], b = load4(br, i), p = pw[i];
         const float4 u = make_float4(r.x + b.x * binv * p.x, r.y + b.y * binv * p.y, r.z + b.z * binv * p.z, r.w + b.w * binv * p.w);
         rr[i] = u;
+        if (tr && i >= tap.res_i0 && i < tap.res_i1) tr[tap.dst_off4 + (i - tap.res_i0)] = u;
         sq += u.x * u.x + u.y * u.y + u.z * u.z + u.w * u.w;
     }
     const float rinv = inv_rms(sq, next_eps);
@@ -279,10 +346,10 @@ __global__ void k_f32_to_f16(const float* __restrict__ src, __half* __restrict__
     const int i  = blockIdx.x * blockDim.x + threadIdx.x;
     if (i < n2) {
         const float2 v = reinterpret_cast<const float2*>(src)[i];
-        reinterpret_cast<__half2*>(dst)[i] = __float22half2_rn(v);
+        reinterpret_cast<__half2*>(dst)[i] = floats2half2_sat(v.x, v.y);
     } else {
         const int tail = (n2 << 1) + (i - n2);
-        if (tail < total) dst[tail] = __float2half(src[tail]);
+        if (tail < total) dst[tail] = f32_to_half_sat(src[tail]);
     }
 }
 
@@ -312,6 +379,12 @@ __global__ void k_fill_mask_rows(float* __restrict__ df_x, const float* __restri
 // Q8_1 Activation Quantization + Quantized GEMM (13 qdot types + BF16 / F16 / F32)
 // ---------------------------------------------------------------------------
 
+__device__ __forceinline__ int8_t quant_i8_clamped(float x, float d) {
+    if (!(d > 0.0f)) return 0;
+    const int q = (int) roundf(x / d);
+    return (int8_t) (q > 127 ? 127 : (q < -127 ? -127 : q));
+}
+
 __global__ void k_quantize_q8_1(const float* __restrict__ x, block_q8_1* __restrict__ q,
                                 int rows, int cols) {
     const int nb = cols >> 5;
@@ -325,10 +398,10 @@ __global__ void k_quantize_q8_1(const float* __restrict__ x, block_q8_1* __restr
     const float amax = warp_max(fabsf(xi));
     const float sum  = warp_sum(xi);
     const float d    = amax / 127.0f;
-    const int8_t qv  = (amax == 0.0f) ? 0 : (int8_t) roundf(xi / d);
+    const int8_t qv  = quant_i8_clamped(xi, d);
     block_q8_1& out  = q[(size_t) row * nb + b];
     out.qs[lane]     = qv;
-    if (lane == 0) out.ds = make_half2(__float2half(d), __float2half(sum));
+    if (lane == 0) out.ds = make_half2(f32_to_half_sat(d), f32_to_half_sat(sum));
 }
 
 // Strided Q8_1 quantization: quantizes [rows, cols] from src (stride `src_stride`, offset `col_offset`)
@@ -345,10 +418,10 @@ __global__ void k_quantize_q8_1_strided(const float* __restrict__ x, block_q8_1*
     const float amax = warp_max(fabsf(xi));
     const float sum  = warp_sum(xi);
     const float d    = amax / 127.0f;
-    const int8_t qv  = (amax == 0.0f) ? 0 : (int8_t) roundf(xi / d);
+    const int8_t qv  = quant_i8_clamped(xi, d);
     block_q8_1& out  = q[(size_t) row * nb + b];
     out.qs[lane]     = qv;
-    if (lane == 0) out.ds = make_half2(__float2half(d), __float2half(sum));
+    if (lane == 0) out.ds = make_half2(f32_to_half_sat(d), f32_to_half_sat(sum));
 }
 
 template <fnx::GgmlType type>
@@ -611,8 +684,15 @@ __global__ void k_qk_norm_rope_kv(float* __restrict__ q,
     x1 = x1 * inv * nw[i1];
 
     if (use_rope) {
-        const float freq  = powf(rope_base, -2.0f * (float) tid / (float) head_dim);
+        const float freq  = exp2f((-2.0f * log2f(rope_base) / (float) head_dim) * (float) tid);
+#if defined(__CUDA_ARCH__) && !defined(__HIP_DEVICE_COMPILE__)
+        // CUDA builds enable --use_fast_math, which lowers sinf/cosf to low-range __sinf/__cosf;
+        // wrap theta into [-pi, pi] in double so 262K positions stay phase-accurate.
+        const double turns = (double) (pos0 + map[row]) * ((double) freq * 0.15915494309189533577);
+        const float  theta = (float) ((turns - floor(turns)) * 6.2831853071795864769);
+#else
         const float theta = (float) (pos0 + map[row]) * freq;
+#endif
         const float cs    = cosf(theta);
         const float sn    = sinf(theta);
         const float r0    = x0 * cs - x1 * sn;
@@ -629,15 +709,16 @@ __global__ void k_qk_norm_rope_kv(float* __restrict__ q,
         const int slot = slot0 + row;
         __half* ck = cache_k + ((size_t) slot * n_kv + kv_h) * head_dim;
         const float* vr = v + ((size_t) row * n_kv + kv_h) * head_dim;
-        ck[i0] = __float2half(x0);
-        ck[i1] = __float2half(x1);
-        cache_v[kv_v_index(slot, n_kv, kv_h, i0)] = __float2half(vr[i0]);
-        cache_v[kv_v_index(slot, n_kv, kv_h, i1)] = __float2half(vr[i1]);
+        ck[i0] = f32_to_half_sat(x0);
+        ck[i1] = f32_to_half_sat(x1);
+        cache_v[kv_v_index(slot, n_kv, kv_h, i0)] = f32_to_half_sat(vr[i0]);
+        cache_v[kv_v_index(slot, n_kv, kv_h, i1)] = f32_to_half_sat(vr[i1]);
     }
 }
 
 // Hybrid Q8 KV writer for NoPE full-attention layers (head_dim == 128):
 // Quantizes K (after K-Norm) and V into 4 blocks of 32 int8_t + 4 fp16 scales per head.
+// cache_v_q8 is stored in 16-key transposed tile layout (kv_v_index) so WMMA Q8 attention reads contiguous V^T tiles.
 // Grid: (n_head + n_kv, B), Block: 128 (4 wave32 warps, 1 warp = 32 elements = 1 Q8 block).
 __global__ void k_qk_norm_nope_kv_q8(float* __restrict__ q,
                                      const float* __restrict__ k,
@@ -655,8 +736,8 @@ __global__ void k_qk_norm_nope_kv_q8(float* __restrict__ q,
     const int tid  = threadIdx.x; // 0..127
     const int lane = tid & 31;
     const int warp = tid >> 5;    // 0..3 (4 Q8 sub-blocks of 32 elems each)
-    const bool is_q = (h < n_head);
-    const int kv_h  = h - n_head;
+    const bool is_q = (q != nullptr && h < n_head);
+    const int kv_h  = (q != nullptr) ? (h - n_head) : h;
 
     float x = is_q ? q[((size_t) row * n_head + h) * 128 + tid]
                    : k[((size_t) row * n_kv + kv_h) * 128 + tid];
@@ -673,19 +754,20 @@ __global__ void k_qk_norm_nope_kv_q8(float* __restrict__ q,
         return;
     }
 
-    const size_t base = (size_t) (pos0 + row) * n_kv + kv_h;
+    const int    slot = pos0 + row;
+    const size_t base = (size_t) slot * n_kv + kv_h;
     // Quantize K (32 elems per warp)
     const float k_amax = warp_max(fabsf(x));
     const float k_d    = k_amax / 127.0f;
-    cache_k_q8[base * 128 + tid] = (k_amax == 0.0f) ? (int8_t) 0 : (int8_t) roundf(x / k_d);
-    if (lane == 0) cache_k_s[base * 4 + warp] = __float2half(k_d);
+    cache_k_q8[base * 128 + tid] = quant_i8_clamped(x, k_d);
+    if (lane == 0) cache_k_s[base * 4 + warp] = f32_to_half_sat(k_d);
 
-    // Quantize V (32 elems per warp)
+    // Quantize V (32 elems per warp) in key-transposed 16-key tile layout
     const float vv     = v[((size_t) row * n_kv + kv_h) * 128 + tid];
     const float v_amax = warp_max(fabsf(vv));
     const float v_d    = v_amax / 127.0f;
-    cache_v_q8[base * 128 + tid] = (v_amax == 0.0f) ? (int8_t) 0 : (int8_t) roundf(vv / v_d);
-    if (lane == 0) cache_v_s[base * 4 + warp] = __float2half(v_d);
+    cache_v_q8[kv_v_index(slot, n_kv, kv_h, tid)] = quant_i8_clamped(vv, v_d);
+    if (lane == 0) cache_v_s[base * 4 + warp] = f32_to_half_sat(v_d);
 }
 
 // ---------------------------------------------------------------------------
@@ -817,12 +899,12 @@ k_gqa_attention_q8_w32(const float* __restrict__ q,
         m = m_new;
         l = l * alpha + pr;
 
-        const uint32_t v_pk = reinterpret_cast<const uint32_t*>(cache_v_q8 + base * 128)[lane];
-        const float    vs   = pr * __half2float(cache_v_s[base * 4 + sb]);
-        a0 = a0 * alpha + vs * (float) static_cast<int8_t>(v_pk & 0xFFu);
-        a1 = a1 * alpha + vs * (float) static_cast<int8_t>((v_pk >> 8) & 0xFFu);
-        a2 = a2 * alpha + vs * (float) static_cast<int8_t>((v_pk >> 16) & 0xFFu);
-        a3 = a3 * alpha + vs * (float) static_cast<int8_t>((v_pk >> 24) & 0xFFu);
+        const int8_t* vp = cache_v_q8 + kv_v_index(p, n_kv, kv_h, lane * 4);
+        const float   vs = pr * __half2float(cache_v_s[base * 4 + sb]);
+        a0 = a0 * alpha + vs * (float) vp[0];
+        a1 = a1 * alpha + vs * (float) vp[16];
+        a2 = a2 * alpha + vs * (float) vp[32];
+        a3 = a3 * alpha + vs * (float) vp[48];
     }
 
     if (n_splits == 1) {
@@ -876,7 +958,7 @@ k_gqa_split_reduce(const float* __restrict__ split_buf,
     float y = acc * inv_l;
     if (gate) y /= 1.0f + expf(-gate[at]);
     if constexpr (std::is_same_v<Out, float>) out[at] = y;
-    else                                      out[at] = __float2half(y);
+    else                                      out[at] = f32_to_half_sat(y);
 }
 
 // Splits of the key range so that a small batch still fills the card. rows_per_wave: 16 (matrix attention) or 1.
@@ -904,7 +986,7 @@ __global__ void k_dflash_conv(const float* __restrict__ x,
     const float* bk = base + side * 2 * H + c;
     const float a = (bk[0] + d[0]) * x[i];
     const float p = (b == 0) ? 0.0f : ((bk[H] + d[416]) * x[i - H]);
-    if constexpr (std::is_same_v<Out, __half>) y[i] = __float2half(a + p);
+    if constexpr (std::is_same_v<Out, __half>) y[i] = f32_to_half_sat(a + p);
     else                                        y[i] = a + p;
 }
 
@@ -1106,14 +1188,17 @@ k_topk16_local(const float* __restrict__ logits,
     }
 }
 
-// DraftTable::score. BF16 codebooks as uint16_t (portable across HIP and CUDA). `cand` and `score` lie in host memory, so every read
-// of them is a trip over the bus: all of a block's go at once. Grid: DF_DRAFT_K, Block: 512, a wave per candidate.
+// DraftTable::score. BF16 codebooks as uint16_t (portable across HIP and CUDA).
+// Caches pred_cb[s_prev[i]] in LDS (16x fewer HBM reads) and stages scores in LDS for coalesced float4 PCIe writes.
+// Grid: DF_DRAFT_K, Block: 512, a wave per candidate.
 __global__ void k_dflash_pairs(const uint16_t* __restrict__ pred_cb, const uint16_t* __restrict__ succ_cb, const DraftCand* __restrict__ cand,
                                const float* __restrict__ gate, float* __restrict__ score, int32_t anchor) {
     constexpr int PER = DF_SEL_RANK / 32;
     const int r = blockIdx.x, j = threadIdx.x >> 5, lane = threadIdx.x & 31;
     __shared__ int32_t   s_prev[DF_SEL_TOPK];
     __shared__ DraftCand s_cand[DF_SEL_TOPK];
+    __shared__ uint16_t  s_pred[DF_SEL_RANK];
+    __shared__ float     s_out[DF_SEL_TOPK][DF_SEL_TOPK];
     if (threadIdx.x < DF_SEL_TOPK) {
         s_cand[threadIdx.x] = cand[r * DF_SEL_TOPK + threadIdx.x];
         s_prev[threadIdx.x] = r ? cand[(r - 1) * DF_SEL_TOPK + threadIdx.x].id : anchor;
@@ -1127,14 +1212,24 @@ __global__ void k_dflash_pairs(const uint16_t* __restrict__ pred_cb, const uint1
         const int at = k * 32 + lane;
         g[k] = ok ? gate[r * DF_SEL_RANK + at] * bf16_to_f32(succ_cb[(size_t) succ.id * DF_SEL_RANK + at]) : 0.0f;
     }
-    for (int i = 0; i < (r ? DF_SEL_TOPK : 1); ++i) {
+    const int n_prev = r ? DF_SEL_TOPK : 1;
+    for (int i = 0; i < n_prev; ++i) {
         const int32_t id = s_prev[i];
-        const uint16_t* pred = pred_cb + (size_t) (id >= 0 && id < VOCAB ? id : 0) * DF_SEL_RANK + lane;
+        const uint16_t* pred = pred_cb + (size_t) (id >= 0 && id < VOCAB ? id : 0) * DF_SEL_RANK;
+        if (threadIdx.x < DF_SEL_RANK) s_pred[threadIdx.x] = pred[threadIdx.x];
+        __syncthreads();
         float v = 0.0f;
 #pragma unroll
-        for (int k = 0; k < PER; ++k) v += g[k] * bf16_to_f32(pred[k * 32]);
+        for (int k = 0; k < PER; ++k) v += g[k] * bf16_to_f32(s_pred[k * 32 + lane]);
         v = warp_sum(v);
-        if (lane == 0) score[(r * DF_SEL_TOPK + i) * DF_SEL_TOPK + j] = ok ? succ.score + v : -1e30f;
+        if (lane == 0) s_out[i][j] = ok ? succ.score + v : -1e30f;
+        __syncthreads();
+    }
+    // Coalesced 16-byte writes of the finished score block to host-pinned memory.
+    const int n4 = (n_prev * DF_SEL_TOPK) >> 2;
+    if ((int) threadIdx.x < n4) {
+        reinterpret_cast<float4*>(score + (size_t) r * DF_SEL_TOPK * DF_SEL_TOPK)[threadIdx.x] =
+            reinterpret_cast<const float4*>(&s_out[0][0])[threadIdx.x];
     }
 }
 
@@ -1161,6 +1256,40 @@ __global__ void k_move_kv_rows(__half* __restrict__ k0, __half* __restrict__ v0,
         v[kv_v_index(pos0 + i, n_kv, kv_h, d)] = vr[i];
     }
 }
+
+// Same row compaction for Hybrid Q8 full-attention layers (contiguous byte stride `layer_bytes` between full layers).
+// Grid: n_full_layers x n_kv, Block: 128
+__global__ void k_move_kv_rows_q8(char* __restrict__ base0, size_t ks_off, size_t v_off, size_t vs_off,
+                                  size_t layer_bytes, int n_kv, int pos0, RowMoves m) {
+    const int l = blockIdx.x / n_kv, kv_h = blockIdx.x % n_kv, d = threadIdx.x;
+    char*   lb = base0 + (size_t) l * layer_bytes;
+    int8_t* k  = reinterpret_cast<int8_t*>(lb);
+    __half* ks = reinterpret_cast<__half*>(lb + ks_off);
+    int8_t* v  = reinterpret_cast<int8_t*>(lb + v_off);
+    __half* vs = reinterpret_cast<__half*>(lb + vs_off);
+    int8_t kr[MAX_VERIFY_B], vr[MAX_VERIFY_B];
+    __half ksr[MAX_VERIFY_B], vsr[MAX_VERIFY_B];
+    for (int i = 0; i < m.n; ++i) {
+        const int from = pos0 + m.from[i];
+        kr[i] = k[((size_t) from * n_kv + kv_h) * 128 + d];
+        vr[i] = v[kv_v_index(from, n_kv, kv_h, d)];
+        if (d < 4) {
+            ksr[i] = ks[((size_t) from * n_kv + kv_h) * 4 + d];
+            vsr[i] = vs[((size_t) from * n_kv + kv_h) * 4 + d];
+        }
+    }
+    for (int i = 0; i < m.n; ++i) {
+        if (m.from[i] == i) continue;
+        const int dst = pos0 + i;
+        k[((size_t) dst * n_kv + kv_h) * 128 + d] = kr[i];
+        v[kv_v_index(dst, n_kv, kv_h, d)] = vr[i];
+        if (d < 4) {
+            ks[((size_t) dst * n_kv + kv_h) * 4 + d] = ksr[i];
+            vs[((size_t) dst * n_kv + kv_h) * 4 + d] = vsr[i];
+        }
+    }
+}
+
 // The same for rows of `width` floats, a multiple of 4. Grid: ceil(width / 1024), Block: 256
 __global__ void k_move_rows(float* __restrict__ x, int width, RowMoves m) {
     const int c = blockIdx.x * 256 + threadIdx.x;
@@ -1169,6 +1298,60 @@ __global__ void k_move_rows(float* __restrict__ x, int width, RowMoves m) {
     float4 r[MAX_VERIFY_B];
     for (int i = 0; i < m.n; ++i) r[i] = x4[(size_t) m.from[i] * (width / 4)];
     for (int i = 0; i < m.n; ++i) if (m.from[i] != i) x4[(size_t) i * (width / 4)] = r[i];
+}
+
+// GPU-side repeat / presence / frequency penalty application over s.logits[B, vocab_card].
+// Keeps penalized verify passes on the fast Logits::Candidates path (avoids 25.8 MB D2H copy and keeps DraftHints::saw active).
+// Grid: B, Block: 256
+constexpr int PEN_MAX_HIST = 512;
+struct PenPlan {
+    int32_t token[MAX_VERIFY_B];
+    int8_t  parent[MAX_VERIFY_B];
+    int8_t  at[MAX_VERIFY_B];
+};
+__global__ void __launch_bounds__(256)
+k_apply_penalties(float* __restrict__ logits, const int32_t* __restrict__ prefix_ids, int n_prefix,
+                  PenPlan plan, int repeat_last_n,
+                  float repeat_penalty, float presence_penalty, float frequency_penalty,
+                  int vocab_card, int vocab_offset) {
+    const int row = blockIdx.x, tid = threadIdx.x;
+    __shared__ int32_t s_path[MAX_VERIFY_B];
+    __shared__ int32_t s_tok[PEN_MAX_HIST];
+    const int depth = plan.at[row];
+    const int p_len = depth + 1;
+    if (tid == 0) {
+        for (int r = row, k = depth; k >= 0; r = plan.parent[r], --k) s_path[k] = plan.token[r];
+    }
+    __syncthreads();
+    const int cap       = repeat_last_n < PEN_MAX_HIST ? repeat_last_n : PEN_MAX_HIST;
+    const int total     = n_prefix + p_len;
+    const int L         = total < cap ? total : cap;
+    const int take_path = L < p_len ? L : p_len;
+    const int take_pref = L - take_path;
+    const int pref0     = n_prefix - take_pref;
+    const int path0     = p_len - take_path;
+    for (int i = tid; i < L; i += 256) {
+        s_tok[i] = (i < take_pref) ? prefix_ids[pref0 + i] : s_path[path0 + (i - take_pref)];
+    }
+    __syncthreads();
+    float* lr = logits + (size_t) row * vocab_card;
+    for (int i = tid; i < L; i += 256) {
+        const int32_t id = s_tok[i];
+        if (id < vocab_offset || id >= vocab_offset + vocab_card) continue;
+        bool first = true;
+        for (int j = 0; j < i; ++j) {
+            if (s_tok[j] == id) { first = false; break; }
+        }
+        if (!first) continue;
+        int cnt = 1;
+        for (int j = i + 1; j < L; ++j) {
+            if (s_tok[j] == id) ++cnt;
+        }
+        float v = lr[id - vocab_offset];
+        if (repeat_penalty != 1.0f) v = (v > 0.0f) ? (v / repeat_penalty) : (v * repeat_penalty);
+        v -= presence_penalty + frequency_penalty * (float) cnt;
+        lr[id - vocab_offset] = v;
+    }
 }
 
 // Fast per-card local argmax over [vocab_card] logits for each row in [0, B)
