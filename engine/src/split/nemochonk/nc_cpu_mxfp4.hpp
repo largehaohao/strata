@@ -790,21 +790,19 @@ private:
             bar_cnt_.store(0, std::memory_order_relaxed);
             bar_gen_.store(gen + 1, std::memory_order_release);
         } else {
-            while (bar_gen_.load(std::memory_order_acquire) == gen) {
-#if defined(__x86_64__) || defined(_M_X64)
-                _mm_pause();
-#endif
-            }
+            for (unsigned n = 0; bar_gen_.load(std::memory_order_acquire) == gen;) spin_wait(n);
         }
     }
 
     void helper_loop(int wi) {
         uint64_t seen = 0;
+        unsigned idle = 0;
         while (true) {
             // A job that was handed out is always done, also after set_active(false) or stop(): the others wait at its barriers.
             const uint64_t epoch = sub_epoch_.load(std::memory_order_acquire);
             if (epoch != seen) {
                 seen = epoch;
+                idle = 0;
                 run_task_range(wi);
                 sub_pending_.fetch_sub(1, std::memory_order_release);
                 continue;
@@ -824,14 +822,13 @@ private:
                 }
                 continue;
             }
-#if defined(__x86_64__) || defined(_M_X64)
-            _mm_pause();
-#endif
+            spin_wait(idle);
         }
     }
 
     void coord_loop() {
         const bool simd = cpu_mxfp4_detail::cpu_has_avx512_vnni() || cpu_mxfp4_detail::cpu_has_avx2();
+        unsigned idle = 0;
         while (true) {
             if (!active_.load(std::memory_order_acquire)) {
                 std::unique_lock<std::mutex> lk(mu_);
@@ -844,11 +841,10 @@ private:
             }
             const uint64_t seq = __atomic_load_n(&mb_->req_seq, __ATOMIC_ACQUIRE);
             if (seq == last_seq_) {
-#if defined(__x86_64__) || defined(_M_X64)
-                _mm_pause();
-#endif
+                spin_wait(idle);
                 continue;
             }
+            idle = 0;
             last_seq_ = seq;
             cur_n_miss_ = mb_->n_miss;
             const int B = mb_->batch_b;
@@ -888,11 +884,7 @@ private:
                     }
                 }
                 run_task_range(0);
-                while (sub_pending_.load(std::memory_order_acquire) != 0) {
-#if defined(__x86_64__) || defined(_M_X64)
-                    _mm_pause();
-#endif
-                }
+                for (unsigned n = 0; sub_pending_.load(std::memory_order_acquire) != 0;) spin_wait(n);
                 jobs_done_.fetch_add((uint64_t) cur_n_miss_, std::memory_order_relaxed);
             }
             __atomic_store_n(&mb_->done_seq, seq, __ATOMIC_RELEASE);

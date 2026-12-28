@@ -190,11 +190,8 @@ private:
                 phase.store(p + 1, std::memory_order_release);
                 return !aborted.load(std::memory_order_acquire);
             }
-            while (phase.load(std::memory_order_acquire) == p) {
+            for (unsigned n = 0; phase.load(std::memory_order_acquire) == p; spin_wait(n)) {
                 if (aborted.load(std::memory_order_acquire)) return false;
-#if defined(__x86_64__) || defined(_M_X64)
-                __builtin_ia32_pause();
-#endif
             }
             return !aborted.load(std::memory_order_acquire);
         }

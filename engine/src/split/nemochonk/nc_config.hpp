@@ -9,6 +9,7 @@
 #include <cstring>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <vector>
 
 #ifndef FNX_NCARD
@@ -311,6 +312,18 @@ inline float dot_q8_0_f32_host(const uint8_t* src, const float* x, int n) {
         sum += d * acc;
     }
     return sum;
+}
+
+// One step of a wait for another thread. Waits here last microseconds; after that the thread offers its core to others, because
+// the awaited one may be off its core (other processes on the machine). It never sleeps: a wake-up would take longer than the wait.
+inline void spin_wait(unsigned& n) {
+    if (++n < 2048) {
+#if defined(__x86_64__) || defined(_M_X64)
+        __builtin_ia32_pause();
+#endif
+    } else {
+        std::this_thread::yield();
+    }
 }
 
 }  // namespace fnx::nc
