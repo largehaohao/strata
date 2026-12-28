@@ -16,7 +16,8 @@
     1
   ],
   "port": 8081,
-  "host": "127.0.0.1",
+  "host": "0.0.0.0",
+  "api_key": "strata-key-100",
   "model": "NemoChonk-Nano-95B-A7B-Preview-MXFP4_MOE",
   "model_name": "nemochonk-nano-95b-a7b-mxfp4-moe",
   "arch": "nemochonk",
@@ -47,6 +48,7 @@
     "FNX_SPEC_SAMPLED": "1",
     "STRATA_ENGINE_NICE": "0",
     "FNX_EXPERT_PRIOR": "1",
-    "FNX_KV_LEND": "1"
+    "FNX_KV_LEND": "1",
+    "FNX_NC_FAST": "1"
   }
 }
