@@ -2873,8 +2873,9 @@ void NcEngine::ensure_kv_mapped(int min_tokens) {
     bool changed = false;
     for (int c = 0; c < NCARD; ++c) {
         CardState& st = *cs_[c];
-        size_t before = st.lent_buf.mapped_bytes();
-        for (const auto& eb : st.kv_elastic) before += eb.mapped_bytes();
+        size_t kv_mapped = 0;
+        for (const auto& eb : st.kv_elastic) kv_mapped += eb.mapped_bytes();
+        const size_t before = st.lent_buf.mapped_bytes() + kv_mapped;
         auto map_all = [&]() {
             for (int a = 0; a < n_attn; ++a) {
                 for (int k = 0; k < 6; ++k) {
@@ -2883,14 +2884,28 @@ void NcEngine::ensure_kv_mapped(int min_tokens) {
             }
             return true;
         };
-        if (st.lent_buf.mapped_bytes() > 0) shrink_lent(c, kv_bytes_for(max_ctx_) - kv_bytes_for(min_tokens));
+        const size_t kv_need = kv_bytes_for(min_tokens);
+        if (st.lent_buf.mapped_bytes() > 0) shrink_lent(c, kv_bytes_for(max_ctx_) - kv_need);
+        if (st.lent_buf.mapped_bytes() > 0 && kv_need > kv_mapped) {
+            // Another program may have taken VRAM since: the experts give up more, so that the reserve stays free.
+            size_t free_b = 0, total_b = 0;
+            const size_t want = kv_need - kv_mapped + kv_lend_reserve_b_;
+            if (cudaSetDevice(st.dev) == cudaSuccess && cudaMemGetInfo(&free_b, &total_b) == cudaSuccess && free_b < want) {
+                const size_t lent = st.lent_buf.mapped_bytes();
+                shrink_lent(c, lent - std::min(lent, want - free_b));
+            }
+        }
         bool ok = map_all();
         if (!ok && st.lent_buf.mapped_bytes() > 0) {
             shrink_lent(c, 0);
             ok = map_all();
         }
+        for (int i = 0; !ok && i < 30; ++i) {   // the driver takes a moment to give back what was just freed
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+            ok = map_all();
+        }
         if (!ok) {
-            throw std::runtime_error("nemochonk: ElasticBuf::ensure failed at tokens=" + std::to_string(min_tokens));
+            throw KvMemoryError("card " + std::to_string(c) + " has no memory left for a context of " + std::to_string(min_tokens) + " tokens");
         }
         size_t after = st.lent_buf.mapped_bytes();
         for (const auto& eb : st.kv_elastic) after += eb.mapped_bytes();
@@ -3188,7 +3203,7 @@ int NcEngine::eval_prompt(const std::vector<int>& tokens,
     constexpr int P = NcPrefixCache::PAGE_TOKS;
     const int total = (int) tokens.size();
     kv_plan_tokens_ = total;
-    if (kv_lend_) ensure_kv_mapped(total);   // take the lent memory back once, not at every chunk
+    ensure_kv_mapped(total);   // once, not at every chunk: a prompt that does not fit fails here, before any work
     // Without reasoning the server ends the prompt with an empty thinking block, which the next turn's history leaves
     // out. A checkpoint with a part of it inside would never match again.
     const int tail = (total >= 2 && tokens[(size_t) total - 2] == THINK_ID && tokens[(size_t) total - 1] == THINK_END_ID) ? 2 : 1;

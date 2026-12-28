@@ -896,8 +896,12 @@ NcModel::NcModel(const std::string& gguf_path, const int devs[NCARD], int max_ct
 
         std::unique_ptr<fnx::Gguf> mtp_g;
         if (!mtp_gguf_path.empty()) {
-            mtp_g = std::make_unique<fnx::Gguf>(mtp_gguf_path);
-            has_mtp_ = true;
+            try {
+                mtp_g = std::make_unique<fnx::Gguf>(mtp_gguf_path);
+                has_mtp_ = true;
+            } catch (const std::exception& ex) {   // it only makes replies faster
+                std::fprintf(stderr, "nemochonk: the drafter was not loaded, replies are written without it (slower): %s\n", ex.what());
+            }
         }
 
         // Put token_embd in mapped pinned host RAM (0.86 GB, read once per token: zero VRAM cost on both cards)

@@ -3724,6 +3724,64 @@ void test_kv_lending(bool bench) {
     unsetenv("FNX_PREFIX_CACHE");
 }
 
+// Another program fills card 0 while the engine runs. Lent experts make room and the reserve stays free. With nothing
+// lent, a long prompt ends with KvMemoryError and the engine goes on.
+void test_kv_on_a_full_card() {
+    constexpr int MAX_CTX = 262144;
+    int ndev = 0;
+    CK(cudaGetDeviceCount(&ndev));
+    if (ndev < 2) {
+        std::printf("  [SKIP] KV on a full card needs 2 GPUs\n");
+        return;
+    }
+    SyntheticFixture fx(6000, 0, MAX_CTX);
+    setenv("FNX_PREFIX_CACHE", "0", 1);
+    auto free_bytes = [] {
+        size_t free_b = 0, total_b = 0;
+        CK(cudaSetDevice(0));
+        CK(cudaMemGetInfo(&free_b, &total_b));
+        return free_b;
+    };
+    for (const char* lend : {"1", "0"}) {
+        setenv("FNX_KV_LEND", lend, 1);
+        NcEngine eng(*fx.model, MAX_CTX);
+        std::atomic<bool> cancel{false};
+        auto answer = [&](int n) {
+            std::vector<int> p((size_t) n);
+            for (int i = 0; i < n; ++i) p[(size_t) i] = 1 + (int) (((uint32_t) i * 2654435761u) % 100000u);
+            eng.eval_prompt(p, cancel, nullptr, nullptr);
+            eng.finish_prompt();
+            const float* l = eng.forward_one(5, true);
+            return std::vector<float>(l, l + VOCAB);
+        };
+        const std::vector<float> before = answer(600);
+        std::vector<void*> taken;
+        for (size_t mib : {256, 16, 2}) {
+            void* p = nullptr;
+            while (free_bytes() >= (mib << 20) && cudaMalloc(&p, mib << 20) == cudaSuccess) taken.push_back(p);
+        }
+        bool refused = false;
+        try {
+            answer(40000);
+        } catch (const KvMemoryError&) {
+            refused = true;
+            eng.reset();
+        }
+        const size_t left = free_bytes();
+        const std::vector<float> after = answer(600);
+        for (void* p : taken) CK(cudaFree(p));
+        check_logits("short prompt on a full card", after.data(), before.data());
+        const bool lends = lend[0] == '1';
+        if (refused == lends || (lends && left < ((size_t) 128 << 20))) {
+            std::fprintf(stderr, "  [FAIL] full card, lend=%s: refused %d, %zu MiB free\n", lend, (int) refused, left >> 20);
+            std::exit(1);
+        }
+    }
+    unsetenv("FNX_KV_LEND");
+    unsetenv("FNX_PREFIX_CACHE");
+    std::printf("  [PASS] KV on a full card: lent experts make room, else the prompt is refused and the engine goes on\n");
+}
+
 int main(int argc, char** argv) {
     bool do_bench = false;
     bool mtp_only = false;
@@ -3748,6 +3806,10 @@ int main(int argc, char** argv) {
         }
         if (std::string(argv[i]) == "--lend-only" || std::string(argv[i]) == "--lend-bench") {
             test_kv_lending(std::string(argv[i]) == "--lend-bench");
+            return 0;
+        }
+        if (std::string(argv[i]) == "--full-card-only") {
+            test_kv_on_a_full_card();
             return 0;
         }
         if (std::string(argv[i]) == "--checkpoint-only") {
@@ -3778,6 +3840,7 @@ int main(int argc, char** argv) {
         test_cards_agree_after_prefill();
         test_cache_save_and_cpu_stall();
         test_kv_lending(false);
+        test_kv_on_a_full_card();
     }
     std::printf("All split_nemochonk_gpu_test kernel parity checks passed!\n");
     return 0;

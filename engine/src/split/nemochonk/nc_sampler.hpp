@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <optional>
 #include <random>
 #include <utility>
 #include <vector>
@@ -20,7 +21,7 @@ struct SampleParams {
     float presence_penalty  = 0.0f;
     float frequency_penalty = 0.0f;
     int   repeat_last_n     = 64;
-    uint64_t seed           = 0;
+    std::optional<uint64_t> seed;       // none: a different reply each time
 
     bool has_penalty() const { return repeat_penalty != 1.0f || presence_penalty != 0.0f || frequency_penalty != 0.0f; }
 };

@@ -46,6 +46,11 @@ std::vector<float> test_streams(NcEngine& e, int c, int B);   // the three strea
 
 class NcPrefixCache;
 
+// A card has no memory left for the KV of a longer context. Thrown before a pass starts: reset() makes the engine usable again.
+struct KvMemoryError : std::runtime_error {
+    using std::runtime_error::runtime_error;
+};
+
 class NcEngine {
 public:
     NcEngine(NcModel& model, int max_ctx);

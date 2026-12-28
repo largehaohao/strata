@@ -23,6 +23,7 @@
 #include "nc_model.hpp"
 #include "nc_spec_policy.hpp"
 #include "lookup_v3.hpp"
+#include "strata/core/serve_stop_bound.hpp"
 
 namespace {
 
@@ -252,6 +253,7 @@ struct GenReq {
     bool prefill_only = false;
     fnx::nc::SampleParams sp;
     std::vector<int> ids;
+    strata::core::SlotHold hold;   // hold=N:ID ends the reply after N tokens, unless token ID came first (the server's thinking budget)
     std::vector<int> pred;   // the text the client expects the reply to contain (predict=), a draft source only
 };
 
@@ -306,7 +308,12 @@ GenReq parse_gen(const std::string& line) {
             else if (k == "seed") r.sp.seed = std::stoull(v);
             else if (k == "prefill") r.prefill_only = (v != "0" && v != "false");
             else if (k == "predict") parse_id_token(v, r.pred);
-            // Ignore unknown optional keys (e.g., keep=, ckpt=, hold=) gracefully
+            else if (k == "hold") {
+                const size_t colon = v.find(':');
+                if (colon == std::string::npos) throw std::runtime_error("GEN: hold needs N:ID");
+                r.hold = strata::core::slot_hold_from(std::stoll(v.substr(0, colon)), std::stoll(v.substr(colon + 1)), true);
+            }
+            // Ignore unknown optional keys (e.g., keep=, ckpt=) gracefully
         } else {
             parse_id_token(tok, r.ids);
         }
@@ -381,8 +388,10 @@ int main(int argc, char** argv) {
             " arch=nemochonk cards=" + std::to_string(fnx::nc::NCARD) +
             " max_context=" + std::to_string(args.max_ctx) +
             " vocab=" + std::to_string(model.vocab_size()) +
-            " eos=" + std::to_string(model.eos_id()));
-        say("READY " + std::to_string(args.max_ctx) + " stop");
+            " eos=" + std::to_string(model.eos_id()) +
+            " expert_slots=" + std::to_string(model.card(0).ecache.n_vram_slots) +
+            " experts=" + std::to_string(model.card(0).ecache.total_experts));
+        say("READY " + std::to_string(args.max_ctx) + " stop hold");
 
         // Session-persistent lookup drafters avoid rebuilding the SAM index from scratch on prefix-reused turns;
         // session_drafter_hist records the exact token sequence committed into session_v3/session_bigram.
@@ -512,6 +521,7 @@ int main(int argc, char** argv) {
                     int processed = 0;
                     int generated = 0;
                     double prompt_ms = 0.0;
+                    std::chrono::steady_clock::time_point td0;
                     try {
                         if (!req.pred.empty()) pred = req.pred;
                         if (req.ids.empty()) {
@@ -549,7 +559,7 @@ int main(int argc, char** argv) {
                             return;
                         }
 
-                        std::mt19937_64 rng(req.sp.seed ? req.sp.seed : (uint64_t) std::chrono::high_resolution_clock::now().time_since_epoch().count());
+                        std::mt19937_64 rng(req.sp.seed.value_or((uint64_t) std::chrono::high_resolution_clock::now().time_since_epoch().count()));
                         int drafts_accepted = 0;
                         int drafts_offered  = 0;
                         double prof_draft_ms = 0, prof_verify_ms = 0, prof_sync_ms = 0; int prof_rounds = 0;
@@ -595,7 +605,9 @@ int main(int argc, char** argv) {
                         auto* v3 = (allow_spec && session_v3) ? &(*session_v3) : nullptr;
                         auto* bigram = (look && session_bigram) ? &(*session_bigram) : nullptr;
                         auto* sfx = (look && args.spec_policy) ? &session_sfx : nullptr;
+                        strata::core::SlotHold hold = req.hold;
                         auto commit_drafter_tok = [&](int tok, bool register_mtp = true) {
+                            strata::core::slot_hold_emitted(hold, tok);
                             if (register_mtp && engine.has_mtp() && args.mtp_draft_vocab > 0) engine.register_draft_tokens(&tok, 1);
                             if (pred_cursor.active()) pred_cursor.note_token(tok);
                             if (look) {
@@ -608,7 +620,7 @@ int main(int argc, char** argv) {
                                 session_drafter_hist.push_back(tok);
                             }
                         };
-                        const auto td0 = std::chrono::steady_clock::now();
+                        td0 = std::chrono::steady_clock::now();
 
                         // First token sampled directly from prompt logits
                         int x = finite_token(engine.sample(req.sp, engine.history(), rng));
@@ -630,7 +642,12 @@ int main(int argc, char** argv) {
                                 last_ckpt_pos = pos;
                                 engine.save_decode_checkpoint();
                             };
-                            while (generated < req.max_new && engine.pos() < engine.max_ctx()) {
+                            while (engine.pos() < engine.max_ctx()) {
+                                const int max_new = (int) strata::core::slot_cap(req.max_new, hold);
+                                if (generated >= max_new) {
+                                    if (strata::core::slot_hold_reached(hold, generated, req.max_new)) finish = "hold";
+                                    break;
+                                }
                                 if (cancel.load(std::memory_order_acquire)) {
                                     finish = "cancel";
                                     break;
@@ -642,7 +659,7 @@ int main(int argc, char** argv) {
                                 int max_k = std::min({
                                     cfg_max_k,
                                     fnx::nc::MAX_VERIFY_B - 1,
-                                    req.max_new - generated - 1,
+                                    max_new - generated - 1,
                                     engine.max_ctx() - engine.pos() - 1
                                 });
                                 if (engine.has_prefix_cache() && max_k >= 1) {
@@ -896,6 +913,18 @@ int main(int argc, char** argv) {
                             say(format_done(generated, processed, prompt_ms, 0.0, "nonfinite", 0));
                         } catch (const std::exception& ex) {
                             engine_fault(ex.what());
+                        }
+                    } catch (const fnx::nc::KvMemoryError& ex) {   // the reply ends here, the engine goes on
+                        const double decode_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - td0).count();
+                        session_drafter_hist.clear();
+                        std::fprintf(stderr, "nemochonk: %s\n", ex.what());
+                        try {
+                            engine.reset();
+                            engine_faults = 0;
+                            say(generated > 0 ? format_done(generated, processed, prompt_ms, decode_ms, "length", 0)
+                                              : std::string("ERR context_memory ") + ex.what());
+                        } catch (const std::exception& ex2) {
+                            engine_fault(ex2.what());
                         }
                     } catch (const std::exception& ex) {
                         engine_fault(ex.what());
