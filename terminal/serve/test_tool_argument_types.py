@@ -5,7 +5,7 @@
 import json
 import unittest
 
-from serve.frontend import OutputParser, parse_tool_call
+from serve.frontend import OutputParser, coerce_value, parse_tool_call
 
 
 class ToolArgumentTypes(unittest.TestCase):
@@ -125,6 +125,12 @@ class ToolArgumentTypes(unittest.TestCase):
             for call in calls:
                 streamed = "".join(e.text for e in events if e.kind == "tool_args" and e.call.id == call.id)
                 self.assertEqual(json.loads(streamed), expected)
+
+    def test_a_number_json_does_not_have_stays_text(self):
+        for text in ("NaN", "Infinity", "-Infinity", "1e999"):
+            for declared in ("number", None):
+                self.assertEqual(coerce_value(text, declared), text)
+        self.assertEqual(coerce_value("1.5", "number"), 1.5)
 
 
 if __name__ == "__main__":

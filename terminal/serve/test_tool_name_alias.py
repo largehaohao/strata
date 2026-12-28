@@ -307,5 +307,72 @@ class McpPrefixDrift(unittest.TestCase):
                 self.assertEqual(parser.unread_names, [written])
 
 
+class InvisibleToolNameNormalization(unittest.TestCase):
+    """#10785: model-emitted tool names containing Unicode format (Cf) characters resolve unambiguously."""
+
+    def _run(self, tools, raw_name, *, content_val="hi\u200bthere", stream=True, chunk_size=None):
+        from serve.frontend import CALL_END, CALL_START, OutputParser
+        raw = (
+            f"{CALL_START}\n<function={raw_name}>\n"
+            f"<parameter=path>\n/tmp/x\n</parameter>\n"
+            f"<parameter=content>\n{content_val}\n</parameter>\n"
+            f"</function>\n{CALL_END}"
+        )
+        p = OutputParser(thinking=False, tools=tools, stream_tools=stream, declared_only=True)
+        evs = []
+        if chunk_size is None:
+            evs += p.feed(raw)
+        else:
+            for i in range(0, len(raw), chunk_size):
+                evs += p.feed(raw[i:i + chunk_size])
+        evs += p.finish("stop")
+        calls = [e.call for e in evs if e.kind == "tool_call"]
+        text = "".join(e.text for e in evs if e.kind == "content")
+        return calls, p.unread, text, raw
+
+    def test_invisible_chars_in_alias_and_declared_name_resolve(self):
+        tool = {"name": "write", "parameters": {"type": "object",
+                "properties": {"path": {"type": "string"}, "content": {"type": "string"}},
+                "required": ["path", "content"]}}
+        for name in ("write", "tools.write", "tools\u200bwrite", "tools.\u200bwrite",
+                     "wri\u200bte", "\ufeffwrite", "tools\u2060write"):
+            for size in (None, 3):
+                with self.subTest(name=repr(name), size=size):
+                    calls, unread, text, _ = self._run([tool], name, chunk_size=size)
+                    self.assertEqual([c.name for c in calls], ["write"])
+                    self.assertEqual(unread, 0)
+                    self.assertEqual(text, "")
+                    # Invisible characters inside parameter values are never altered.
+                    self.assertEqual(calls[0].arguments["content"], "hi\u200bthere")
+
+    def test_ambiguous_invisible_separator_collisions_are_rejected(self):
+        t1 = {"name": "foo.bar", "parameters": {"type": "object", "properties": {"path": {"type": "string"}, "content": {"type": "string"}}}}
+        t2 = {"name": "foo_bar", "parameters": {"type": "object", "properties": {"path": {"type": "string"}, "content": {"type": "string"}}}}
+        calls, unread, text, raw = self._run([t1, t2], "foo\u200bbar")
+        self.assertEqual(calls, [])
+        self.assertEqual(unread, 1)
+        self.assertEqual(text, raw)
+
+        t3 = {"name": "foobar", "parameters": {"type": "object", "properties": {"path": {"type": "string"}, "content": {"type": "string"}}}}
+        calls, unread, text, raw = self._run([t1, t3], "foo\u200bbar")
+        self.assertEqual(calls, [])
+        self.assertEqual(unread, 1)
+        self.assertEqual(text, raw)
+
+    def test_exact_declared_name_beats_alias_when_invisible_char_stripped(self):
+        t_exact = {"name": "tools.write", "parameters": {"type": "object", "properties": {"path": {"type": "string"}, "content": {"type": "string"}}}}
+        t_bare = {"name": "write", "parameters": {"type": "object", "properties": {"path": {"type": "string"}, "content": {"type": "string"}}}}
+        calls, unread, _, _ = self._run([t_exact, t_bare], "tools.\u200bwrite")
+        self.assertEqual([c.name for c in calls], ["tools.write"])
+        self.assertEqual(unread, 0)
+
+    def test_plain_content_invisible_chars_unchanged(self):
+        from serve.frontend import OutputParser
+        tool = {"name": "write", "parameters": {"type": "object", "properties": {"x": {"type": "string"}}}}
+        p = OutputParser(thinking=False, tools=[tool], stream_tools=True, declared_only=True)
+        evs = p.feed("hello\u200bworld") + p.finish("stop")
+        self.assertEqual("".join(e.text for e in evs if e.kind == "content"), "hello\u200bworld")
+
+
 if __name__ == "__main__":
     unittest.main()

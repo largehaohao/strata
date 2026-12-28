@@ -74,14 +74,14 @@ def _scan_balanced(s: str, open_ch: str) -> tuple[int, int]:
         return -1, 0
     if s[i] != open_ch:
         return -2, 0
-    opened, in_str, esc, wrong = [], False, False, -1
+    opened, in_str, esc, wrong, last_esc = [], False, False, -1, len(s)
     for k in range(i, len(s)):
         c = s[k]
         if in_str:
             if esc:
                 esc = False
             elif c == "\\":
-                esc = True
+                esc, last_esc = True, k
             elif c == '"':
                 in_str = False
         elif c == '"':
@@ -97,7 +97,9 @@ def _scan_balanced(s: str, open_ch: str) -> tuple[int, int]:
                 return k + 1, k + 1 if wrong < 0 else wrong
     if wrong >= 0:
         return -1, wrong
-    half = -1 if in_str else _partial_at(s, _BLOCK_TAGS)
+    if in_str:                                       # a client may parse what it has: no piece ends inside an escape (`\u00e`)
+        return -1, last_esc if esc or (s.startswith("\\u", last_esc) and len(s) - last_esc < 6) else len(s)
+    half = _partial_at(s, _BLOCK_TAGS)
     return -1, len(s) if half < 0 else half
 
 

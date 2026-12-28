@@ -1,7 +1,10 @@
 """CPU-only regression for opt-in reasoning recovery: python -m unittest serve.test_reasoning_loop_recovery."""
+import contextlib
+import io
 import threading
 import unittest
-from serve.server import (Service, ByteTokenizer, MockEngine, HIGH_EFFORT,
+from serve import frontend
+from serve.server import (HOLD_KEY, Service, ByteTokenizer, MockEngine, HIGH_EFFORT,
                           reasoning_repeat_coverage, focused_recovery_prompt)
 
 
@@ -219,6 +222,88 @@ class ReasoningLoopRecovery(unittest.TestCase):
         self.assertEqual(retained, self.tok.encode(self.loop)[:len(retained)])
         self.assertEqual(engine.calls[1][1], 40000 - len(retained))
         self.assertNotIn('</think>', self.tok.decode(engine.calls[1][0]))
+
+
+class NemochonkTokenizer(Tokenizer):
+    SPECIALS = ['</s>', '[THINK]', '[/THINK]', '[TOOL_CALLS]', '[ARGS]']
+
+
+class HoldEngine(RecordingEngine):
+    """Ends a reply at GEN hold=N:ID as the engine does, and says so in `last`."""
+    can_hold = nemochonk_engine = split_engine = True
+
+    def generate(self, ids, max_new, sampling, cancel, **kwargs):
+        left, end = (sampling or {}).get(HOLD_KEY) or (None, None)
+        self.last = {'finish': 'stop'}
+        for t in super().generate(ids, max_new, sampling, cancel, **kwargs):
+            yield t
+            left = None if left is None or t == end else left - 1
+            if left == 0:
+                self.last = {'finish': 'hold'}
+                return
+
+
+class NemochonkReasoning(unittest.TestCase):
+    """The parser reports NemoChonk's thinking as `reasoning_now`; its `state` stays "content"."""
+
+    def setUp(self):
+        self.tok = NemochonkTokenizer()
+        self.ids = self.tok.encode('Solve this task', parse_special=False)
+        self.loop = '[THINK]' + 'Need maybe Agent support agent seven b. ' * 700
+        self.addCleanup(frontend.use_family, frontend._FAMILY)
+
+    def run_reply(self, scripts, max_new=40000, sampling=None, engine=RecordingEngine, force=None, **settings):
+        engine = engine(self.tok, scripts)
+        service = Service(engine, self.tok, None)
+        service.set_family('nemochonk')
+        service.parser_cls = frontend.NemochonkOutputParser
+        service.stop_ids = {256}
+        service.answer_room = False
+        for k, v in settings.items():
+            setattr(service, k, v)
+        events = list(service.run(self.ids, True, [], max_new, sampling or {}, threading.Event(), force=force))
+        content = ''.join(e.text or '' for kind, e in events if kind == 'event' and e.kind == 'content')
+        return engine, [self.tok.decode(c[0]) for c in engine.calls], events[-1][1], content
+
+    def test_stop_mode_ends_a_loop(self):
+        _, prompts, done, _ = self.run_reply([self.loop], reasoning_loop_recovery='stop')
+        self.assertEqual((len(prompts), done['finish']), (1, 'length'))
+        self.assertLess(done['completion_tokens'], 20000)
+
+    def test_a_spent_budget_wins_over_the_loop_check(self):
+        # both are due at token 2560: the budget gets an answer, the loop check would end the reply without one
+        _, prompts, done, content = self.run_reply([self.loop, 'Final answer.</s>'], reasoning_loop_recovery='stop', reasoning_budget_tokens=2560)
+        self.assertEqual((len(prompts), done['finish'], content), (2, 'stop', 'Final answer.'))
+        self.assertTrue(prompts[1].endswith('[/THINK]'))
+
+    def test_a_reply_that_ends_in_its_thinking_is_closed_in_the_models_spelling(self):
+        _, prompts, done, content = self.run_reply(['[THINK]Partial thought</s>', 'Direct answer.</s>'], reasoning_close_retry=True)
+        self.assertEqual((len(prompts), done['finish'], content), (2, 'stop', 'Direct answer.'))
+        self.assertTrue(prompts[1].endswith('Partial thought\n[/THINK]'), prompts[1])
+
+    def test_the_log_says_that_max_tokens_ended_the_thinking(self):
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            self.run_reply(['[THINK]' + 'still thinking ' * 30], max_new=64)
+        self.assertIn('reached max tokens while still thinking', out.getvalue())
+
+    def test_a_forced_call_is_opened_when_only_the_short_wrap_up_fits(self):
+        _, prompts, _, _ = self.run_reply(['[THINK]' + 'hm ' * 200, '{}</s>'], max_new=100, sampling={'reasoning_budget_tokens': 60}, force='[TOOL_CALLS]f[ARGS]')
+        self.assertEqual(len(prompts), 2)
+        self.assertTrue(prompts[1].endswith('[/THINK][TOOL_CALLS]f[ARGS]'), prompts[1][-60:])
+        self.assertNotIn('long enough', prompts[1])
+
+    def test_a_forced_call_follows_the_thinking_without_a_blank_line(self):
+        _, prompts, _, _ = self.run_reply(['[THINK]hm[/THINK]Text</s>', '{}</s>'], force='[TOOL_CALLS]f[ARGS]')
+        self.assertTrue(prompts[1].endswith('[/THINK][TOOL_CALLS]f[ARGS]'), prompts[1][-60:])
+
+    def test_the_engine_holds_at_the_budget(self):
+        engine, prompts, done, content = self.run_reply(['[THINK]' + 'a' * 300, 'Answer.</s>'], sampling={'reasoning_budget_tokens': 100}, engine=HoldEngine)
+        self.assertEqual(engine.sampling_calls[0][HOLD_KEY], (100, self.tok.encode('[/THINK]', parse_special=True)[0]))
+        self.assertNotIn(HOLD_KEY, engine.sampling_calls[1])
+        self.assertEqual((len(prompts), done['finish'], content), (2, 'stop', 'Answer.'))
+        # the second prompt goes on from exactly what the engine wrote
+        self.assertTrue(prompts[1].startswith('Solve this task[THINK]' + 'a' * 99 + '\n\nI have thought'), prompts[1][:140])
 
 
 if __name__ == '__main__':

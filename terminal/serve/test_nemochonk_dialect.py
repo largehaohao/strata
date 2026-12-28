@@ -1,6 +1,7 @@
 """Tests for NemoChonk-Nano-95B-A7B dialect, output parser, template kwargs, sampling, and serve wiring."""
 from __future__ import annotations
 
+import re
 import sys
 import unittest
 from pathlib import Path
@@ -256,6 +257,18 @@ class NemoChonkDialectTests(unittest.TestCase):
             p = cls(tools=[{"name": "todo", "parameters": {"type": "object"}}])
             events = p.feed('[TOOL_CALLS]todo[ARGS]{"list": ["a", "b"}') + p.finish(reason)
             self.assertEqual(sum(e.kind == "tool_call" for e in events), n, reason)
+
+    def test_no_streamed_piece_ends_inside_an_escape(self):
+        args = r'{"t": "caf\u00e9 \\u00 \"q\" \n \\"}'
+        for size in range(1, 9):
+            d, reply = nemochonk_dialect.NemochonkDialect(stream_tools=True), "[TOOL_CALLS]w[ARGS]" + args
+            sent = ""
+            for i in range(0, len(reply), size):
+                for kind, t in d.feed_channels(reply[i:i + size]):
+                    if kind == "tool_args":
+                        sent += t
+                        self.assertNotIn("\\", re.sub(r"\\(u[0-9a-f]{4}|[^u])", "", sent), (size, sent))
+            self.assertEqual(sent, args)
 
 
 if __name__ == "__main__":

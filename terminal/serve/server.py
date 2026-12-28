@@ -1386,7 +1386,7 @@ class StrataEngine:
             else:
                 keys += " penalty_last_n=64"
         seed = sampling.get("seed")
-        if isinstance(seed, int) and seed > 0:
+        if isinstance(seed, int) and not isinstance(seed, bool) and (seed > 0 or (nemochonk and seed == 0)):   # 0 means "no seed" to the other engines
             keys += f" seed={seed}"
         if hy4 or inkling:
             # Hy4-Flash & Inkling-2-Mini: strip Flash-Next-only keys; pass image=<path> keys cleanly
@@ -2772,7 +2772,7 @@ class StrataEngine:
                     if line.startswith(EngineFault.PREFIX):
                         raise EngineFault(line[len(EngineFault.PREFIX):].strip())
                     self._swallow_trailing_done(lines_q)  # an engine that ended the request on ERR may still print its DONE
-                    raise ValueError(line[4:].strip())
+                    raise ValueError(self._err_message(line[4:].strip()))
         finally:
             if not done:                                  # the consumer stopped early: stop the engine, drain to DONE
                 # the engine can be ended or restarted on another thread meanwhile: Engine.close() closes stdin (a
@@ -2810,6 +2810,15 @@ class StrataEngine:
                         break
                     if not self.can_stop:
                         heard = time.monotonic()
+
+    @staticmethod
+    def _err_message(text: str) -> str:
+        """The engine's `ERR context_memory <detail>` as a sentence for the client; any other text as it is."""
+        code, _, detail = text.partition(" ")
+        if code != "context_memory":
+            return text
+        return ("not enough GPU memory for a context this long: start a shorter conversation, close other programs that use the GPU, "
+                "or lower the context length" + (f" ({detail})" if detail else ""))
 
     @staticmethod
     def _swallow_trailing_done(lines_q, wait: float = 0.3) -> None:
@@ -6223,9 +6232,9 @@ class Service:
                     hold_end = None
                     if (budget and getattr(self.engine, "can_hold", False) is True
                             and (not getattr(self.engine, "batch", 0) or getattr(self.engine, "can_hold_batch", False) is True)
-                            and getattr(self.engine, "split_engine", False) is not True
-                            and getattr(self.engine, "hy4_engine", False) is not True):   # (the split & Hy4 parsers refuse hold=)
-                        te = self.tok.encode(THINK_END, parse_special=True)
+                            and (getattr(self.engine, "split_engine", False) is not True or getattr(self.engine, "nemochonk_engine", False) is True)
+                            and getattr(self.engine, "hy4_engine", False) is not True):   # (the other split engines and Hy4 refuse hold=)
+                        te = self.tok.encode(nemochonk_dialect.THINK_END if self.family == "nemochonk" else THINK_END, parse_special=True)
                         hold_end = te[0] if len(te) == 1 else None
                     for ev in opening:
                         yield "event", ev
@@ -6313,8 +6322,15 @@ class Service:
                                 if stops is not None and stops.hit is not None:
                                     finish = "stop"         # gen.close() below STOPs the engine, as for a stop token
                                     break
-                                if (self.reasoning_loop_recovery and not recovery_count and parser.state == "reasoning"
-                                        and n >= next_loop_check and not parser.buf and not parser.pending
+                                if budget and (parser.state == "reasoning" or getattr(parser, "reasoning_now", False)):
+                                    thought += 1
+                                    # at a clean point: no tag held back, no character split across tokens
+                                    if thought >= budget and parser.clean and not detok.pending():
+                                        wrap = True
+                                        break
+                                if (self.reasoning_loop_recovery and not recovery_count
+                                        and (parser.state == "reasoning" or getattr(parser, "reasoning_now", False))
+                                        and n >= next_loop_check and parser.clean and not parser.pending
                                         and not detok.pending()):
                                     next_loop_check = n + LOOP_CHECK_EVERY
                                     repeat_coverage = reasoning_repeat_coverage(reasoning_text)
@@ -6326,12 +6342,6 @@ class Service:
                                             recover_prompt = focused_recovery_prompt(self.tok, ids, raw_ids)
                                             if recover_prompt is not None:
                                                 break
-                                if budget and (parser.state == "reasoning" or getattr(parser, "reasoning_now", False)):
-                                    thought += 1
-                                    # at a clean point: no tag held back, no character split across tokens
-                                    if thought >= budget and parser.clean and not detok.pending():
-                                        wrap = True
-                                        break
                                 if force:
                                     if any(ev.kind in ("tool_start", "tool_call") for ev in evs):
                                         force = None    # the model is writing a call of its own
@@ -6436,13 +6446,15 @@ class Service:
                                 continue
                         repeat_close = repeated and parser.clean and not detok.pending()
                         if (self.reasoning_close_retry and thinking and (finish == "stop" or repeat_close) and not close_retried
-                                and not answered and not wrap and not opens and parser.state == "reasoning"
+                                and not self.inkling and not answered and not wrap and not opens
+                                and (parser.state == "reasoning" or getattr(parser, "reasoning_now", False))
                                 and parser.buf != THINK_END         # #537: not after a held </think>, the end
                                 and (stops is None or stops.hit is None) and not cancel.is_set()):
                             # #1053: stopping inside thinking, including the single-token repeat guard, leaves
                             # no answer. Close the thinking once, within the same output cap, and let it answer.
                             close_retried = True
-                            extra = self.tok.encode(REASONING_CLOSE + (force or ""), parse_special=True)
+                            short = getattr(parser, "wrap_up_short", None)
+                            extra = self.tok.encode((f"\n{short}" if short else REASONING_CLOSE) + (force or ""), parse_special=True)
                             if max_new - n - len(extra) >= 1:
                                 force = None
                                 cause = "repeated one token inside its thinking" if repeated else "ended inside its thinking"
@@ -6466,7 +6478,7 @@ class Service:
                                 for t in extra:
                                     n += 1
                                     raw_ids.append(t)
-                                    thinking_n += parser.state in ("reasoning", "rcall")
+                                    thinking_n += (parser.state in ("reasoning", "rcall") or getattr(parser, "reasoning_now", False))
                                     evs = cut(parser.feed(detok.push(t)))
                                     self._note(n, evs, st, rate)
                                     for ev in evs:
@@ -6539,12 +6551,13 @@ class Service:
                             budget = st["thinking_budget"] = None
                             text = (getattr(parser, "wrap_up", None) or REASONING_WRAP_UP) + (force or "")
                         else:
-                            text = "\n" * (2 - (len(tail) - len(tail.rstrip("\n")))) + force
-                        force = None
+                            # NemoChonk writes [TOOL_CALLS] straight after [/THINK]: no blank line
+                            text = ("" if self.family == "nemochonk" else "\n" * (2 - (len(tail) - len(tail.rstrip("\n"))))) + force
                         extra = self.tok.encode(text, parse_special=True)
                         short = getattr(parser, "wrap_up_short", None)
                         if wrap and short and max_new - n - len(extra) < max(8, (max_new - n) // 2):
                             extra = self.tok.encode(short + (force or ""), parse_special=True)   # (Inkling: a bare <|end_message|> when room is short)
+                        force = None
                         if max_new - n - len(extra) < 1:
                             break                       # no room left to answer: "length", as without a budget
                         if wrap:
@@ -6653,7 +6666,7 @@ class Service:
                             rate_txt = f"{rate:.1f} tok/s" if rate is not None else "no speed"
                             print(f"[strata] done: {n} tokens in {el:.0f} s ({rate_txt}) "
                                   f"({finish}, cancel={cancel.is_set()}){hit_msg}", flush=True)
-                            if finish == "length" and parser.state in ("reasoning", "rcall"):   # #530
+                            if finish == "length" and (parser.state in ("reasoning", "rcall") or getattr(parser, "reasoning_now", False)):   # #530
                                 print("[strata] the reply reached max tokens while still thinking, so it has no "
                                       "answer: a thinking budget (reasoning_budget_tokens, in the request or in "
                                       "strata-<model>.json for every request) leaves room to answer", flush=True)
@@ -7171,10 +7184,38 @@ def body_limit() -> int:
     return mib << 20 if mib > 0 else CHUNKED_BODY_MAX
 
 
+class _ChunkedWriter:
+    """The `wfile` of a streamed answer: each write is one HTTP/1.1 chunk (#8121)."""
+
+    def __init__(self, raw):
+        self.raw, self.failed = raw, False
+
+    def write(self, data: bytes) -> int:
+        if data:
+            self._send(f"{len(data):x}\r\n".encode("ascii") + data + b"\r\n")
+        return len(data)
+
+    def flush(self) -> None:
+        if not self.failed:
+            self.raw.flush()
+
+    def finish(self) -> None:
+        if not self.failed:                             # a stream that broke off must not look complete
+            self._send(b"0\r\n\r\n")
+            self.raw.flush()
+
+    def _send(self, data: bytes) -> None:
+        try:
+            self.raw.write(data)
+        except OSError:
+            self.failed = True
+            raise
+
+
 def make_handler(svc: Service):
     class Handler(BaseHTTPRequestHandler):
         timeout = PEER_STALL_S
-        protocol_version = "HTTP/1.0"                       # SSE ends by closing the connection
+        protocol_version = "HTTP/1.0"                       # _sse() answers an HTTP/1.1 client in chunks
 
         record = None                                       # #332: this request's monitor record, if kept
         watch_done = None                                   # #430 #431: stops this request's disconnect watcher
@@ -7187,7 +7228,14 @@ def make_handler(svc: Service):
 
         def handle_one_request(self):
             self.answer_started = False
-            super().handle_one_request()
+            plain = self.wfile
+            try:
+                super().handle_one_request()
+                if self.wfile is not plain:             # not after an exception: that stream is not whole
+                    with contextlib.suppress(OSError):
+                        self.wfile.finish()
+            finally:
+                self.wfile = plain
             self._drain_body()
 
         def send_response(self, code, message=None):
@@ -7428,7 +7476,7 @@ def make_handler(svc: Service):
                             self.record[key] = obj[key]
             body = json.dumps(obj, ensure_ascii=False).encode()
             self.send_response(code)
-            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Type", "application/json; charset=utf-8")
             for k, v in (headers or {}).items():
                 self.send_header(k, str(v))
             if retry_after is not None:
@@ -8286,12 +8334,23 @@ def make_handler(svc: Service):
 
         def _sse(self):
             self._note(http_status=200)
+            # A client that sees the last chunk knows that the stream is whole; one that only sees the connection close does not.
+            # HTTP/1.0 has no chunks: such a client still reads until the connection closes.
+            chunked = self.request_version == "HTTP/1.1"
+            if chunked:
+                self.protocol_version = "HTTP/1.1"
+                self.close_connection = True
             self.send_response(200)
-            self.send_header("Content-Type", "text/event-stream")
+            self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+            if chunked:
+                self.send_header("Transfer-Encoding", "chunked")
+                self.send_header("Connection", "close")
             self.send_header("Cache-Control", "no-cache")
             self.send_header("X-Accel-Buffering", "no")   # nginx and similar proxies pass each event at once
             self._cors()
             self.end_headers()
+            if chunked:
+                self.wfile = _ChunkedWriter(self.wfile)
             # (#4271) a stuck write ends as OSError: disconnected.  The connection's own PEER_STALL_S deadline stays the
             # bound when it is the shorter one: one stall rule for every socket operation.
             limits = [x for x in (STREAM_WRITE_TIMEOUT_S, self.timeout) if x]     # self.timeout: PEER_STALL_S when the class was made
@@ -9857,6 +9916,9 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
     if recovery is not False and recovery not in ("stop", "recover"):
         raise SystemExit("[strata] config \"reasoning_loop_recovery\" must be false, \"stop\" or \"recover\", "
                          f"not {recovery!r}")
+    if recovery == "recover" and svc.family == "nemochonk":
+        print("[strata] reasoning_loop_recovery \"recover\" writes Qwen's prompt form; nemochonk uses \"stop\" instead", flush=True)
+        recovery = "stop"
     svc.reasoning_loop_recovery = recovery
     svc.gpu_index = monitored_gpu(gpu_list(cfg), env if a.engine == "strata" else None, cfg.get("backend"))   # the card the engine runs on (#51, #4640)
     svc.gpu_indices = gpu_list(cfg)                     # ... or every card of a layer split (issue #112)
