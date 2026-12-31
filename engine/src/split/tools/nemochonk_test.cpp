@@ -23,6 +23,7 @@
 #include "nc_config.hpp"
 #include "nc_cpu_mxfp4.hpp"
 #include "nc_engine.hpp"
+#include "nc_images.hpp"
 #include "nc_prefix_cache.hpp"
 #include "nc_routing_prior.hpp"
 #include "nc_sampler.hpp"
@@ -1183,6 +1184,47 @@ void test_draft_depth_bounds_and_prefill_clamping() {
     std::printf("  [PASS] NcDraftDepth bounds & paired prefill B2 clamping invariants\n");
 }
 
+void test_place_pictures() {
+    auto chk = [](bool c, const char* msg) {
+        if (!c) {
+            std::fprintf(stderr, "  [FAIL] %s\n", msg);
+            std::exit(1);
+        }
+    };
+    const Picture a{0x1234, 2, 3}, b{0x5678, 1, 2}, other{0x9999, 2, 3};
+    const int I = IMG_ID;
+    const std::vector<int> ids{1, 500, I, I, I, 12, I, I, I, 13, 501, I, I, 13, 4};
+    std::vector<int32_t> row_of;
+    const std::vector<int> out = place_pictures(ids, {a, b}, row_of);
+    chk(row_of == std::vector<int32_t>{-1, -1, 0, 1, 2, -1, 3, 4, 5, -1, -1, 6, 7, -1, -1}, "rows of two pictures");
+    for (size_t i = 0; i < ids.size(); ++i) chk(ids[i] == I ? out[i] >= VOCAB : out[i] == ids[i], "only the cells change, to ids past the vocabulary");
+
+    std::vector<int32_t> r2;
+    chk(place_pictures(ids, {a, b}, r2) == out, "the same pictures have the same ids");
+    const std::vector<int> swapped = place_pictures(ids, {other, b}, r2);
+    chk(swapped[2] != out[2] && swapped[8] != out[8] && swapped[11] == out[11], "another picture of the same size has other ids");
+
+    // Two conversations that differ only in the picture share no more than the pages in front of it
+    std::vector<int> chat(300, 7);
+    for (int i = 100; i < 200; ++i) chat[(size_t) i] = I;
+    const std::vector<int> c1 = place_pictures(chat, {{1, 10, 10}}, r2), c2 = place_pictures(chat, {{2, 10, 10}}, r2);
+    NcPrefixCache cache(1 << 20);
+    const auto h = NcPrefixCache::compute_page_hashes(c1.data(), 256);
+    for (int i = 0; i < 4; ++i) {
+        cache.put_page(h[(size_t) i], std::vector<uint8_t>(64, (uint8_t) i));
+        cache.put_checkpoint(h[(size_t) i], 64 * (i + 1), std::vector<uint8_t>(64, 1));
+    }
+    chk(cache.lookup(c1.data(), 300).matched_tokens == 256, "the same picture is found again");
+    chk(cache.lookup(c2.data(), 300).matched_tokens == 64, "another picture is not");
+
+    for (const auto& bad : {std::vector<int>{1, I, I, 4}, std::vector<int>{1, 4}, std::vector<int>{1, I, I, I, I, I, I}}) {
+        bool threw = false;
+        try { (void) place_pictures(bad, {a}, r2); } catch (const std::runtime_error&) { threw = true; }
+        chk(threw, "a wrong count, or a prompt that ends in a picture, is refused");
+    }
+    std::printf("  [PASS] pictures in a prompt\n");
+}
+
 }  // namespace
 
 int main() {
@@ -1209,6 +1251,7 @@ int main() {
     test_draft_depth();
     test_draft_depth_bounds_and_prefill_clamping();
     test_experts_by_prior();
+    test_place_pictures();
     std::printf("All split_nemochonk_test checks passed!\n");
     return 0;
 }

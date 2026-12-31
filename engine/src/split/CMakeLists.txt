@@ -278,7 +278,10 @@ if(STRATA_BUILD_SPLIT_NEMOCHONK)
       ${_sp}/src/gguf.cpp
       ${_sp}/nemochonk/nc_model.cpp
       ${_sp}/nemochonk/nc_engine.cu
+      ${_sp}/nemochonk/nc_vision.cu
+      ${_sp}/nemochonk/nc_picture_file.cpp
       ${_sp}/nemochonk/nc_main.cpp)
+  set_source_files_properties(${_sp}/nemochonk/nc_picture_file.cpp PROPERTIES INCLUDE_DIRECTORIES ${PROJECT_SOURCE_DIR}/third_party/stb)
   if(_fnx_hip)
     add_library(strata_nc_wmma OBJECT EXCLUDE_FROM_ALL
                 ${PROJECT_SOURCE_DIR}/src/prefill/wmma_gemm.cu
@@ -294,7 +297,7 @@ if(STRATA_BUILD_SPLIT_NEMOCHONK)
     list(APPEND _nc_src $<TARGET_OBJECTS:strata_nc_wmma>)
   endif()
   if(_fnx_hip)
-    set_source_files_properties(${_sp}/nemochonk/nc_model.cpp ${_sp}/nemochonk/nc_engine.cu ${_sp}/nemochonk/nc_main.cpp PROPERTIES LANGUAGE HIP)
+    set_source_files_properties(${_sp}/nemochonk/nc_model.cpp ${_sp}/nemochonk/nc_engine.cu ${_sp}/nemochonk/nc_vision.cu ${_sp}/nemochonk/nc_main.cpp PROPERTIES LANGUAGE HIP)
   else()
     set_source_files_properties(${_sp}/nemochonk/nc_model.cpp ${_sp}/nemochonk/nc_main.cpp PROPERTIES LANGUAGE CUDA)
   endif()

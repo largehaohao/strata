@@ -321,16 +321,28 @@ struct NcEngine::CardState : LaneScratch {
         return p;
     }
 
+    // With a block (NcEngine's card0_pass_bytes), the large buffers of the passes start inside it, as many as fit.
+    uint8_t* pass_block = nullptr;
+    size_t   pass_block_bytes = 0, pass_block_used = 0;
+    template <typename T>
+    T* alloc_pass(size_t count) {
+        const size_t bytes = (count * sizeof(T) + 4095) & ~size_t(4095);
+        if (bytes > pass_block_bytes - pass_block_used) return alloc<T>(count);
+        T* p = reinterpret_cast<T*>(pass_block + pass_block_used);
+        pass_block_used += bytes;
+        return p;
+    }
+
     // Everything one pass needs for itself. The caller has made the card current.
     void alloc_lane(LaneScratch& ln, int max_ctx, bool has_mtp, bool peer) {
         ck(cudaStreamCreateWithFlags(&ln.stream, cudaStreamNonBlocking), "cudaStreamCreate");
         ln.d_tokens   = alloc<int32_t>(PREFILL_MAX_B);
         ck(cudaHostAlloc((void**) &ln.h_tokens, (size_t) PREFILL_MAX_B * sizeof(int32_t), cudaHostAllocPortable), "cudaHostAlloc(h_tokens)");
 
-        ln.streams    = alloc<float>((size_t) PREFILL_MAX_B * HC * N);
-        ln.cur        = alloc<float>((size_t) PREFILL_MAX_B * N);
-        ln.shortcut   = alloc<float>((size_t) PREFILL_MAX_B * N);
-        ln.upd        = alloc<float>((size_t) AR_MAX);
+        ln.streams    = alloc_pass<float>((size_t) PREFILL_MAX_B * HC * N);
+        ln.cur        = alloc_pass<float>((size_t) PREFILL_MAX_B * N);
+        ln.shortcut   = alloc_pass<float>((size_t) PREFILL_MAX_B * N);
+        ln.upd        = alloc_pass<float>((size_t) AR_MAX);
         ln.act_xq      = alloc<int8_t>((size_t) PREFILL_MAX_B * N);
         ln.act_xd      = alloc<float>((size_t) PREFILL_MAX_B * (N / 32));
         ln.w_f16       = nullptr;  // lazy-allocated only if Q8 WMMA fallback runs
@@ -366,7 +378,7 @@ struct NcEngine::CardState : LaneScratch {
             (layout_a_need + (((size_t) 1 << 20) - 1)) & ~(((size_t) 1 << 20) - 1));
         constexpr size_t XF16_BYTES = (size_t) PREFILL_MAX_B * FF_DENSE_CARD * sizeof(__half);
         const size_t arena_bytes    = arena_branch_bytes + XF16_BYTES;
-        ln.branch_arena = alloc<uint8_t>(arena_bytes);
+        ln.branch_arena = alloc_pass<uint8_t>(arena_bytes);
         ln.x_f16        = reinterpret_cast<__half*>(ln.branch_arena + arena_branch_bytes);
 
         auto arena_take = [&](size_t& cur_off, size_t count, size_t elem_sz) -> void* {
@@ -577,7 +589,7 @@ struct NcEngine::CardState : LaneScratch {
     }
 };
 
-NcEngine::NcEngine(NcModel& model, int max_ctx) : model_(model), max_ctx_(max_ctx) {
+NcEngine::NcEngine(NcModel& model, int max_ctx, size_t card0_pass_bytes) : model_(model), max_ctx_(max_ctx) {
     if (max_ctx_ <= 0) {
         throw std::runtime_error("nemochonk: max_ctx must be positive");
     }
@@ -643,6 +655,10 @@ NcEngine::NcEngine(NcModel& model, int max_ctx) : model_(model), max_ctx_(max_ct
         ck(cudaSetDevice(st.dev), "cudaSetDevice");
         ck(cudaStreamCreateWithFlags(&st.swap_stream, cudaStreamNonBlocking), "cudaStreamCreate(swap)");
         ck(cudaEventCreateWithFlags(&st.swap_done_ev, cudaEventDisableTiming), "cudaEventCreate(swap_done)");
+        if (c == 0 && card0_pass_bytes > 0) {
+            st.pass_block = st.alloc<uint8_t>(card0_pass_bytes);
+            st.pass_block_bytes = card0_pass_bytes;
+        }
         st.alloc_lane(st, max_ctx_, model_.has_mtp(), peer_on_);
         if (pair_prefill_) {
             st.alloc_lane(st.lane1, max_ctx_, model_.has_mtp(), peer_on_);
@@ -880,6 +896,13 @@ NcEngine::NcEngine(NcModel& model, int max_ctx) : model_(model), max_ctx_(max_ct
         throw;
     }
     refresh_vram_cache();
+}
+
+void* NcEngine::idle_pass_memory() {
+    CardState& st = *cs_[0];
+    ck(cudaSetDevice(st.dev), "idle pass memory dev");
+    ck(cudaDeviceSynchronize(), "idle pass memory sync");   // the last step of a reply may still run
+    return st.pass_block;
 }
 
 void NcEngine::stop_workers() {
@@ -1318,8 +1341,8 @@ void NcEngine::run_forward_decode_body(int c, bool long_ctx, bool need_logits) {
     if (peer_on_) {
         k_inc_u64<<<1, 1, 0, s>>>(st.d_ar_seq);
     }
-    k_embd_init_streams_batch<<<dim3((unsigned) grid_256(N), 1), 256, 0, s>>>(
-        model_.embd_dev_ptr(c), st.d_dec_args, st.streams);
+    k_embd_init_streams_batch<false><<<dim3((unsigned) grid_256(N), 1), 256, 0, s>>>(
+        model_.embd_dev_ptr(c), nullptr, st.d_dec_args, st.streams);
 
     bool cur_ready  = false;
     bool pair_ready = false;
@@ -1661,8 +1684,8 @@ void NcEngine::run_forward_verify_body(int c, bool long_ctx, VerifyOut out_kind)
     bool pair_ready = false;
     bool head_ready = false;
     prof_mark(0);
-    k_embd_init_streams_batch<<<dim3((unsigned) grid_256(N), (unsigned) B_VAL), 256, 0, s>>>(
-        model_.embd_dev_ptr(c), st.d_verify_args, st.streams);
+    k_embd_init_streams_batch<false><<<dim3((unsigned) grid_256(N), (unsigned) B_VAL), 256, 0, s>>>(
+        model_.embd_dev_ptr(c), nullptr, st.d_verify_args, st.streams);
     constexpr int MOE_UPD_STRIDE = N + MOE_LATENT;
     for (int l = 0; l < NL; ++l) {
         const NcLayerMeta& lm = arch.layers[l];
@@ -2099,9 +2122,22 @@ void NcEngine::enqueue_pass_card(int c, const int32_t* tokens, int B, int pos0, 
 
     // 1. Stage token IDs & embedding -> 3 HC streams [B, 3, N]
     std::memcpy(st.h_tokens, tokens, (size_t) B * sizeof(int32_t));
+    bool pictures = false;
+    if (cur_images_) {
+        const int32_t* rows = cur_image_rows_ + (tokens - cur_tokens_);
+        for (int i = 0; i < B; ++i) {
+            if (rows[i] < 0) continue;
+            st.h_tokens[i] = ~rows[i];
+            pictures = true;
+        }
+    }
     ck(cudaMemcpyAsync(st.d_tokens, st.h_tokens, (size_t) B * sizeof(int32_t), cudaMemcpyHostToDevice, s), "tokens H2D");
-    k_embd_init_streams_batch<<<dim3((unsigned) grid_256(N), (unsigned) B), 256, 0, s>>>(
-        model_.embd_dev_ptr(c), st.d_tokens, st.streams);
+    const dim3 embd_grid((unsigned) grid_256(N), (unsigned) B);
+    if (pictures) {
+        k_embd_init_streams_batch<true><<<embd_grid, 256, 0, s>>>(model_.embd_dev_ptr(c), cur_images_->bf16, st.d_tokens, st.streams);
+    } else {
+        k_embd_init_streams_batch<false><<<embd_grid, 256, 0, s>>>(model_.embd_dev_ptr(c), nullptr, st.d_tokens, st.streams);
+    }
 
     // Prefill: a branch's stream write waits for the next stream read, and both go over the streams together.
 #if defined(__HIP_PLATFORM_AMD__) || defined(FNX_HIP)
@@ -2985,10 +3021,12 @@ const float* NcEngine::forward_batch(const int* token_ids, int B1, bool compute_
     }
     ensure_kv_mapped(pos_ + B);
     for (int i = 0; i < B; ++i) {
-        if (token_ids[i] < 0 || token_ids[i] >= VOCAB) {
+        const int row = cur_images_ ? cur_images_->row_of[(size_t) (pos_ + i)] : -1;
+        if (row < 0 && (token_ids[i] < 0 || token_ids[i] >= VOCAB)) {
             throw std::runtime_error("nemochonk: token id out of range: " + std::to_string(token_ids[i]));
         }
-        cur_tokens_[i] = token_ids[i];
+        cur_tokens_[i] = row < 0 ? token_ids[i] : IMG_ID;   // the drafter has no picture rows: it reads the plain [IMG]
+        cur_image_rows_[i] = row;
     }
     {
         std::lock_guard<std::mutex> lk(worker_err_mu_);
@@ -3025,7 +3063,7 @@ const float* NcEngine::forward_batch(const int* token_ids, int B1, bool compute_
             mtp_pos_ += (cur_pos_ == 0) ? (B - 1) : B;
         } else {
             // B == 1: cur_pos_ == 0 copies st.mtp_h_save -> st.mtp_h_cur (mtp_pos stays 0); cur_pos_ > 0 advances MTP KV by 1
-            mtp_anchor_tok_ = token_ids[0];
+            mtp_anchor_tok_ = cur_tokens_[0];
             mtp_sync_matched_ = (cur_pos_ == 0) ? -1 : 0;
             bar_.reset_abort();
             dispatch_cmd(Cmd::MtpSyncOne);
@@ -3173,7 +3211,8 @@ void NcEngine::rollback_verify(int n_keep) {
 int NcEngine::eval_prompt(const std::vector<int>& tokens,
                           const std::atomic<bool>& cancel_flag,
                           const std::function<void(int, int)>& on_progress,
-                          int* out_processed) {
+                          int* out_processed,
+                          const PromptImages* images) {
     if ((int) tokens.size() > max_ctx_) {
         throw std::runtime_error("nemochonk: prompt length " + std::to_string(tokens.size()) +
                                  " exceeds max_context=" + std::to_string(max_ctx_));
@@ -3184,6 +3223,11 @@ int NcEngine::eval_prompt(const std::vector<int>& tokens,
         ~KeepKv() { t = 0; }
     } keep_kv{reset_keep_tokens_};
     reset_keep_tokens_ = (int) tokens.size();
+    struct Images {   // for the forwards of this prompt only
+        const PromptImages*& p;
+        ~Images() { p = nullptr; }
+    } images_guard{cur_images_};
+    cur_images_ = images;
     int reused = 0;
     if (!dirty_state_ && !history_.empty() && history_.size() < tokens.size()) {
         bool match = true;

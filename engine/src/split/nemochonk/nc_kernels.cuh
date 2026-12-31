@@ -320,15 +320,28 @@ static __device__ __forceinline__ float nc_dot_mxfp4_split_blk(const uint8_t* qp
 // -----------------------------------------------------------------------------
 // 1. Token embedding lookup (Q8_0 row -> broadcast to 3 HC streams [B, 3, N])
 //    Grid: (grid_256(N), B), Block: 256
+//    PICTURES: an id below 0 stands for row ~id of `picture_rows` (bf16)
 // -----------------------------------------------------------------------------
+template <bool PICTURES>
 static __global__ void k_embd_init_streams_batch(
     const uint8_t* __restrict__ embd_q8,
+    const uint16_t* __restrict__ picture_rows,
     const int32_t* __restrict__ token_ids,
     float* __restrict__ streams) {
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     const int t = blockIdx.y;
     if (i >= N) return;
     const int token_id = token_ids[t];
+    if constexpr (PICTURES) {
+        if (token_id < 0) {
+            const float v = __uint_as_float((uint32_t) picture_rows[(size_t) (~token_id) * N + i] << 16);
+            float* dst = streams + (size_t) t * (HC * N);
+            dst[0 * N + i] = v;
+            dst[1 * N + i] = v;
+            dst[2 * N + i] = v;
+            return;
+        }
+    }
     const size_t row_bytes = (size_t) (N / 32) * 34;
     const uint8_t* row = embd_q8 + (size_t) token_id * row_bytes;
     const int blk = i >> 5;

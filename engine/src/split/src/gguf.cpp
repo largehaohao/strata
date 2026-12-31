@@ -153,6 +153,8 @@ Gguf::Gguf(const std::string& first, bool packed_q2_down) {
 // again as Q8_0 (F32 for the small ones), once, here; the routed experts are left as they are. A file without such experts
 // (UD-Q4_K_XL, Q8_0) is not touched at all: the check below is the only difference for it.
 void Gguf::convert_small_tensors(bool packed_q2_down) {
+    // A vision projector's tensors share suffixes with the language model's (v.blk.0.attn_q.weight), but its encoder reads them as they are.
+    if (strs_.count("general.architecture") && strs_.at("general.architecture") == "clip") return;
     bool mixed = false;
     for (const auto& kv : tensors_)
         mixed |= kv.second.type == T_IQ2_XXS || kv.second.type == T_IQ2_S || kv.second.type == T_IQ3_XXS || kv.second.type == T_IQ3_S || kv.second.type == T_Q2_0;

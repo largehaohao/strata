@@ -3863,6 +3863,83 @@ void test_kv_on_a_full_card() {
     std::printf("  [PASS] KV on a full card: lent experts make room, else the prompt is refused and the engine goes on\n");
 }
 
+// A picture whose rows are the embeddings of some tokens is read like those tokens: in single and paired passes, at the end of the
+// short-context attention, in a pass of one token, and after a restored prefix.
+void test_picture_rows() {
+    int ndev = 0;
+    CK(cudaGetDeviceCount(&ndev));
+    if (ndev < 2) {
+        std::printf("  [SKIP] picture rows require 2 GPUs\n");
+        return;
+    }
+    constexpr int MAX_CTX = 8192;
+    size_t free_b = 0, total_b = 0;
+    CK(cudaSetDevice(0));
+    CK(cudaMemGetInfo(&free_b, &total_b));
+    const size_t avail_for_pool = (free_b > ((size_t) 5 << 30)) ? (free_b - ((size_t) 5 << 30)) : (free_b / 2);
+    SyntheticFixture fx(std::max(1024, std::min(11500, (int) (avail_for_pool / EXP_SLOT_BYTES))), 0, MAX_CTX);
+    fx.model->init_test_mtp();
+    for (int c = 0; c < NCARD; ++c) fx.model->card(c).ecache.promote_on = false;
+    constexpr size_t ROW_B = (size_t) (N / 32) * 34;
+    const auto rel = [](const std::vector<float>& a, const std::vector<float>& b) {
+        double err = 0, sq = 0;
+        for (size_t i = 0; i < a.size(); ++i) {
+            err += ((double) a[i] - b[i]) * ((double) a[i] - b[i]);
+            sq += (double) a[i] * a[i];
+        }
+        return std::sqrt(err / sq);
+    };
+    const std::atomic<bool> cancel{false};
+    constexpr size_t LENT = (size_t) 450 << 20;
+    NcEngine eng(*fx.model, MAX_CTX, LENT);
+    for (const auto& [total, first, cells] : {std::array<int, 3>{300, 40, 200}, {2049 + 20, 2040, 9}, {6000, 1500, 3025}}) {
+        const std::vector<int> text = varied_prompt(total);
+        std::vector<int> marked = text;
+        uint16_t* rows = nullptr;
+        CK(cudaHostAlloc((void**) &rows, (size_t) cells * N * 2, cudaHostAllocPortable | cudaHostAllocMapped));
+        CK(cudaSetDevice(0));
+        std::vector<uint8_t> q((size_t) ROW_B);
+        for (int i = 0; i < cells; ++i) {
+            CK(cudaMemcpy(q.data(), fx.model->embd_dev_ptr(0) + (size_t) text[(size_t) (first + i)] * ROW_B, ROW_B, cudaMemcpyDeviceToHost));
+            for (int j = 0; j < N; ++j) {
+                uint16_t d16;
+                std::memcpy(&d16, q.data() + (size_t) (j / 32) * 34, 2);
+                const float v = fp16_to_fp32_host(d16) * (float) (int8_t) q[(size_t) (j / 32) * 34 + 2 + (size_t) (j % 32)];
+                uint32_t u;
+                std::memcpy(&u, &v, 4);
+                rows[(size_t) i * N + (size_t) j] = (uint16_t) ((u + 0x7FFFu + ((u >> 16) & 1u)) >> 16);
+            }
+            marked[(size_t) (first + i)] = IMG_ID;
+        }
+        PromptImages images;
+        images.bf16 = rows;
+        const std::vector<int> placed = place_pictures(marked, {{77, 1, cells}}, images.row_of);
+
+        const auto run = [&](const std::vector<int>& p, const PromptImages* im, bool restored) {
+            if (!restored) {
+                eng.reset();
+                eng.clear_prefix_cache();
+            }
+            if (im) {   // the vision encoder works here before such a prompt: nothing may depend on what was in it
+                void* lent = eng.idle_pass_memory();
+                CK(cudaMemset(lent, 0xFF, LENT));   // NaN
+                CK(cudaDeviceSynchronize());
+            }
+            const int reused = eng.eval_prompt(p, cancel, nullptr, nullptr, im);
+            assert((reused > 0) == (restored && eng.has_prefix_cache()));
+            const float* lg = eng.forward_one(99, true);
+            return std::vector<float>(lg, lg + VOCAB);
+        };
+        const std::vector<float> want = run(text, nullptr, false), same = run(text, nullptr, false), plain = run(marked, nullptr, false);
+        const std::vector<float> got = run(placed, &images, false), again = run(placed, &images, true);
+        std::printf("  picture of %d rows at %d of %d: %.2e from the same text, %.2e after a restore; the text again %.2e, without the rows %.2e\n",
+                    cells, first, total, rel(want, got), rel(want, again), rel(want, same), rel(want, plain));
+        assert(rel(want, got) < 0.05 && rel(want, again) < 0.05 && rel(want, plain) > 0.2);   // the same text twice: up to 0.01
+        CK(cudaFreeHost(rows));
+    }
+    std::printf("  [PASS] picture rows\n");
+}
+
 int main(int argc, char** argv) {
     bool do_bench = false;
     bool mtp_only = false;
@@ -3897,6 +3974,10 @@ int main(int argc, char** argv) {
             test_unnamed_control_ids_are_never_chosen();
             return 0;
         }
+        if (std::string(argv[i]) == "--pictures-only") {
+            test_picture_rows();
+            return 0;
+        }
         if (std::string(argv[i]) == "--checkpoint-only") {
             test_checkpoint_inside_a_pass();
             return 0;
@@ -3921,6 +4002,7 @@ int main(int argc, char** argv) {
         test_phase3_elastic_kv_and_cpu_experts();
         test_phase4_prefix_cache_parity();
         test_checkpoint_inside_a_pass();
+        test_picture_rows();
         test_recovery_after_a_one_card_error(1);
         test_cards_agree_after_prefill();
         test_cache_save_and_cpu_stall();

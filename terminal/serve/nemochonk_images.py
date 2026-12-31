@@ -22,8 +22,11 @@ MAX_PIXELS = 64 * 1000 * 1000  # the engine refuses a file above 64 MP before de
 
 
 def expands_in_serve(info) -> bool:
-    """True for the ncx (CUDA/HIP) and ncsy (Intel SYCL) engines of our .strata packs: they want every grid cell's [IMG] in the prompt."""
-    return str((info or {}).get("engine") or "").startswith(("ncx", "ncsy"))
+    """True for the ncx (CUDA/HIP) and ncsy (Intel SYCL) engines of our .strata packs and for the two-card split engine (sfnx with --mmproj): they want every grid
+    cell's [IMG] in the prompt."""
+    info = info or {}
+    engine = str(info.get("engine") or "")
+    return engine.startswith(("ncx", "ncsy")) or (engine == "sfnx" and info.get("arch") == "nemochonk")
 
 
 def image_size(data: bytes) -> tuple[int, int]:
@@ -111,6 +114,30 @@ def tokens(gh: int, gw: int) -> list[int]:
     return out
 
 
+def _check_size(w: int, h: int) -> None:
+    """A ValueError for a size the engine would refuse."""
+    if w <= 0 or h <= 0:
+        raise ValueError("the picture has no pixels")
+    if w * h > MAX_PIXELS:
+        raise ValueError(f"the picture is {w} x {h} px ({w * h / 1e6:.0f} MP); NemoChonk reads pictures of at most {MAX_PIXELS // 1000000} MP: send a smaller one")
+
+
+def checked(data: bytes) -> bytes:
+    """`data`, a picture the engine can read.  A ValueError for any other: too large, or (with Pillow) broken."""
+    _check_size(*image_size(data))
+    try:
+        from PIL import Image
+    except ImportError:
+        return data
+    import io
+    try:
+        with Image.open(io.BytesIO(data)) as im:
+            im.load()
+    except Exception as e:  # noqa: BLE001 - any failure is a picture that cannot be read
+        raise ValueError(f"the picture could not be read ({e})") from None
+    return data
+
+
 def file_grid(path) -> tuple[int, int]:
     """grid() of a picture file serve wrote for the engine.  A ValueError for a file the engine would refuse (unreadable size, over 64 MP)."""
     with open(path, "rb") as f:
@@ -120,10 +147,7 @@ def file_grid(path) -> tuple[int, int]:
     except ValueError:
         with open(path, "rb") as f:          # a JPEG with a long EXIF / ICC block before its frame header
             w, h = image_size(f.read())
-    if w <= 0 or h <= 0:
-        raise ValueError("the picture has no pixels")
-    if w * h > MAX_PIXELS:
-        raise ValueError(f"the picture is {w} x {h} px ({w * h / 1e6:.0f} MP); NemoChonk reads pictures of at most {MAX_PIXELS // 1000000} MP: send a smaller one")
+    _check_size(w, h)
     return grid(w, h)
 
 

@@ -1,12 +1,14 @@
 // strata-split-nemochonk-N: dual-GPU split engine entrypoint speaking Strata's --serve stdin/stdout line protocol.
 #include <algorithm>
 #include <atomic>
+#include <cctype>
 #include <chrono>
 #include <csignal>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <iostream>
+#include <memory>
 #include <mutex>
 #include <optional>
 #include <random>
@@ -20,8 +22,10 @@
 
 #include "nc_config.hpp"
 #include "nc_engine.hpp"
+#include "nc_images.hpp"
 #include "nc_model.hpp"
 #include "nc_spec_policy.hpp"
+#include "nc_vision.hpp"
 #include "lookup_v3.hpp"
 #include "strata/core/serve_stop_bound.hpp"
 
@@ -38,6 +42,7 @@ void say(const std::string& line) {
 struct CliArgs {
     std::string gguf;
     std::string mtp_gguf;
+    std::string mmproj;
     int max_ctx = 32768;
     int batch   = 1;
     int lookup_k = -1;
@@ -197,6 +202,8 @@ CliArgs parse_cli(int argc, char** argv) {
             }
         } else if (k == "--mtp") {
             a.mtp_gguf = val();
+        } else if (k == "--mmproj") {
+            a.mmproj = val();
         } else if (k == "--mtp-k") {
             a.mtp_k = std::stoi(val());
         } else if (k == "--draft-vocab" || k == "--draft" || k == "--draft-model" ||
@@ -206,7 +213,7 @@ CliArgs parse_cli(int argc, char** argv) {
         } else if (k == "--vision") {
             continue;
         } else if (k == "--help" || k == "-h") {
-            std::fprintf(stderr, "Usage: strata-split-nemochonk-%d --serve --native MODEL.gguf [--mtp MTP.gguf] [--mtp-k 3] [--max-context N] [--lookup K] [--eos-ids 2]\n", fnx::nc::NCARD);
+            std::fprintf(stderr, "Usage: strata-split-nemochonk-%d --serve --native MODEL.gguf [--mtp MTP.gguf] [--mtp-k 3] [--mmproj MMPROJ.gguf] [--max-context N] [--lookup K] [--eos-ids 2]\n", fnx::nc::NCARD);
             std::exit(0);
         }
     }
@@ -254,6 +261,7 @@ struct GenReq {
     fnx::nc::SampleParams sp;
     std::vector<int> ids;
     strata::core::SlotHold hold;   // hold=N:ID ends the reply after N tokens, unless token ID came first (the server's thinking budget)
+    std::vector<std::string> images;   // picture files, in prompt order
     std::vector<int> pred;   // the text the client expects the reply to contain (predict=), a draft source only
 };
 
@@ -274,6 +282,20 @@ void parse_id_token(const std::string& tok, std::vector<int>& out) {
         if (comma == std::string::npos) break;
         start = comma + 1;
     }
+}
+
+// server.py writes spaces, % and control characters of a path as %XX.
+std::string decode_path(const std::string& text) {
+    std::string out;
+    for (size_t i = 0; i < text.size(); ++i) {
+        if (text[i] == '%' && i + 2 < text.size() && std::isxdigit((unsigned char) text[i + 1]) && std::isxdigit((unsigned char) text[i + 2])) {
+            out += (char) std::stoi(text.substr(i + 1, 2), nullptr, 16);
+            i += 2;
+        } else {
+            out += text[i];
+        }
+    }
+    return out;
 }
 
 // The logits of a row had no finite value: the state is lost, and with it every token after this one.
@@ -308,6 +330,7 @@ GenReq parse_gen(const std::string& line) {
             else if (k == "seed") r.sp.seed = std::stoull(v);
             else if (k == "prefill") r.prefill_only = (v != "0" && v != "false");
             else if (k == "predict") parse_id_token(v, r.pred);
+            else if (k == "image") r.images.push_back(decode_path(v));
             else if (k == "hold") {
                 const size_t colon = v.find(':');
                 if (colon == std::string::npos) throw std::runtime_error("GEN: hold needs N:ID");
@@ -367,8 +390,11 @@ int main(int argc, char** argv) {
         int devs[fnx::nc::NCARD];
         for (int c = 0; c < fnx::nc::NCARD; ++c) devs[c] = c;
 
-        fnx::nc::NcModel model(args.gguf, devs, args.max_ctx, args.mtp_gguf);
-        fnx::nc::NcEngine engine(model, args.max_ctx);
+        std::unique_ptr<fnx::nc::NcVision> vision;
+        if (!args.mmproj.empty()) vision = std::make_unique<fnx::nc::NcVision>(args.mmproj, devs[0]);
+        const size_t vision_bytes = vision ? vision->memory_bytes() : 0;
+        fnx::nc::NcModel model(args.gguf, devs, args.max_ctx, args.mtp_gguf, vision_bytes);
+        fnx::nc::NcEngine engine(model, args.max_ctx, vision_bytes);
         if (engine.has_mtp()) {
             engine.set_mtp_draft_vocab(args.mtp_draft_vocab);
             engine.set_mtp_stop_margin(args.mtp_stop_margin);
@@ -385,6 +411,7 @@ int main(int argc, char** argv) {
         const bool spec_on = (args.lookup_k > 0 || engine.has_mtp());
         say("INFO engine=sfnx version=0.2 spec=" + std::to_string(spec_on ? 1 : 0) +
             " mtp=" + std::to_string(engine.has_mtp() ? 1 : 0) +
+            (vision ? " images=1" : "") +
             " arch=nemochonk cards=" + std::to_string(fnx::nc::NCARD) +
             " max_context=" + std::to_string(args.max_ctx) +
             " vocab=" + std::to_string(model.vocab_size()) +
@@ -496,7 +523,7 @@ int main(int argc, char** argv) {
             } else if (line.rfind("BGEN ", 0) == 0 || line.rfind("BGENI ", 0) == 0) {
                 say("ERR BGEN: strata-split-nemochonk runs without --batch");
             } else if (line.rfind("GENI ", 0) == 0) {
-                say("ERR GENI: strata-split-nemochonk runs without --vision");
+                say("ERR GENI: strata-split-nemochonk takes pictures as image= keys of GEN, with --mmproj");
             } else if (line.rfind("GEN ", 0) == 0) {
                 cancel.store(true, std::memory_order_release);
                 join_gen();
@@ -534,12 +561,32 @@ int main(int argc, char** argv) {
                             return;
                         }
                         const auto t0 = std::chrono::steady_clock::now();
+                        std::vector<int> placed;   // req.ids with the pictures' own ids; the drafters keep the [IMG] tokens
+                        fnx::nc::PromptImages images;
+                        if (!req.images.empty()) {
+                            if (!vision) {
+                                say("ERR this engine was started without --mmproj, so it cannot read images");
+                                return;
+                            }
+                            try {
+                                std::vector<fnx::nc::Picture> pictures;
+                                if (!vision->open(req.images, cancel, engine.idle_pass_memory(), pictures)) {
+                                    say(format_done(0, 0, 0.0, 0.0, "cancel", 0));
+                                    return;
+                                }
+                                placed = fnx::nc::place_pictures(req.ids, pictures, images.row_of);
+                                images.bf16 = vision->rows();
+                            } catch (const std::exception& ex) {   // the engine's state stays as it is
+                                say(std::string("ERR ") + ex.what());
+                                return;
+                            }
+                        }
                         const int reused = engine.eval_prompt(
-                            req.ids, cancel,
+                            req.images.empty() ? req.ids : placed, cancel,
                             [](int done, int total) {
                                 say("PP " + std::to_string(done) + " " + std::to_string(total));
                             },
-                            &processed);
+                            &processed, req.images.empty() ? nullptr : &images);
                         if (reused > 0) {
                             say("RESUME " + std::to_string(reused));
                         }

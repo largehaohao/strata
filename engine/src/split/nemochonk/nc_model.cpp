@@ -518,7 +518,7 @@ void NcModel::block_unnamed_control_ids(const NcCardW& card0) {
     }
 }
 
-void NcModel::load_card(int c, fnx::Stager& g, int max_ctx, fnx::Stager* mtp_g) {
+void NcModel::load_card(int c, fnx::Stager& g, int max_ctx, fnx::Stager* mtp_g, size_t min_pass_bytes) {
     NcCardW& cw = cards_[c];
     ck(cudaSetDevice(cw.dev), "cudaSetDevice");
 
@@ -641,8 +641,12 @@ void NcModel::load_card(int c, fnx::Stager& g, int max_ctx, fnx::Stager* mtp_g) 
     // Per-lane fixed allocations: streams(72) + cur(24) + shortcut(24) + upd(30) + act_xq/xd(7) + x_f16(24) + p2p(15) + misc/blas(18)
     const size_t lane_est_bytes = arena_branch_est + ((size_t) 214 << 20);
     const size_t idx_env_est = (size_t) arch_.n_attn_layers * 2 * idx_pages * IDX_DIM * sizeof(uint16_t);
-    size_t scratch_est_bytes = lane_est_bytes + idx_env_est + ((size_t) 10 << 20);
-    if (env_long("FNX_PREFILL_PAIR", nc_fast_paths() ? 1 : 0) != 0) scratch_est_bytes += lane_est_bytes;
+    const size_t lanes_est_bytes = (env_long("FNX_PREFILL_PAIR", nc_fast_paths() ? 1 : 0) != 0 ? 2 : 1) * lane_est_bytes;
+    size_t scratch_est_bytes = lanes_est_bytes + idx_env_est + ((size_t) 10 << 20);
+    if (min_pass_bytes > 0) {   // with one lane its buffers may not fill the block they start with
+        const size_t with_block = min_pass_bytes + lane_est_bytes / 2;
+        if (with_block > lanes_est_bytes) scratch_est_bytes += with_block - lanes_est_bytes;
+    }
     const size_t reserve_mib  = (size_t) std::max<long>(128, env_long("FNX_EXPERT_RESERVE_MIB", 256));
     const size_t base_reserve_b = kv_est_bytes + gdp_est_bytes + scratch_est_bytes + (reserve_mib << 20);
     size_t mtp_reserve_b = 0;
@@ -898,7 +902,7 @@ void NcModel::cleanup_resources() noexcept {
 }
 
 NcModel::NcModel(const std::string& gguf_path, const int devs[NCARD], int max_ctx,
-                 const std::string& mtp_gguf_path) {
+                 const std::string& mtp_gguf_path, size_t card0_pass_bytes) {
     if (max_ctx <= 0) {
         throw std::runtime_error("nemochonk: max_ctx must be positive");
     }
@@ -943,7 +947,7 @@ NcModel::NcModel(const std::string& gguf_path, const int devs[NCARD], int max_ct
         for (int c = 0; c < NCARD; ++c) {
             ths.emplace_back([&, c]() {
                 try {
-                    load_card(c, stage, max_ctx, mtp_stage.get());
+                    load_card(c, stage, max_ctx, mtp_stage.get(), c == 0 ? card0_pass_bytes : 0);
                 } catch (...) {
                     {
                         std::lock_guard<std::mutex> lk(err_mu);

@@ -182,7 +182,7 @@ struct NcCardW {
 class NcModel {
 public:
     NcModel(const std::string& gguf_path, const int devs[NCARD], int max_ctx,
-            const std::string& mtp_gguf_path = "");
+            const std::string& mtp_gguf_path = "", size_t card0_pass_bytes = 0);   // see NcEngine
     // Construct an empty NcModel shell for unit/GPU testing (without opening a 53 GB GGUF)
     struct TestTag {};
     NcModel(TestTag, const NcArch& arch, const int devs[NCARD]);
@@ -238,7 +238,7 @@ private:
 
     void cleanup_resources() noexcept;
     void parse_arch(const fnx::Gguf& g);
-    void load_card(int c, fnx::Stager& g, int max_ctx, fnx::Stager* mtp_g);
+    void load_card(int c, fnx::Stager& g, int max_ctx, fnx::Stager* mtp_g, size_t min_pass_bytes);
     void load_mtp_card(int c, fnx::Stager& mg, int mtp_vram_slots);
 };
 

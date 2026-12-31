@@ -1188,6 +1188,34 @@ ones are converted to PNG first). Chat apps with image upload work the same way.
 where the prompt has `<|image_pad|>` tokens and gives each its 2-D position (row and column; interleaved M-RoPE). Answers
 match llama.cpp's multimodal implementation token for token on our test images.
 
+### NemoChonk on two cards
+
+The NemoChonk-Nano-95B-A7B engine for two cards (`strata-split-nemochonk-2`) reads pictures itself. This is off until you add
+the model's mmproj file to `"args"` in the run config:
+
+```json
+"args": ["--native", "NemoChonk-….gguf", "--mmproj", "mmproj-NemoChonk-Nano-95B-A7B-Preview-BF16.gguf"]
+```
+
+A picture becomes one token per 28x28 pixels. A picture with a side over 1,540 pixels is made smaller first, so the most is
+3,025 tokens. The engine keeps the last 16 pictures it read, so a picture that is sent again is not read again.
+
+The reader takes no graphics memory of its own. It works in the buffers that prompt reading uses, and streams its 3.4 GB of
+weights from the file for every new picture. Measured on 2x RX 7900 XTX with a Ryzen 7 7700:
+
+| Picture | Tokens | Time to read it |
+| --- | --- | --- |
+| 924x616 | 726 | 0.35 s (0.62 s for the first picture after a start) |
+| 1540x924 | 1,815 | 0.7 s |
+| 1540x1540 | 3,025 | 1.3 s |
+
+With `--mmproj` and no picture sent, text runs at the same speed as without it (two runs each: 5,796 and 5,800 tokens/s for
+prompts of about 10,000 tokens, 281 and 282 tokens/s for answers). Right after pictures, prompt reading was about 1% slower
+than after other text.
+
+The fast path needs an AMD RX 7000 card (gfx11). The slower path for other cards gives the same rows to within rounding. It was
+only run on the RX 7900 XTX, and the CUDA build of this reader has not been tested.
+
 ---
 
 ## Speed settings

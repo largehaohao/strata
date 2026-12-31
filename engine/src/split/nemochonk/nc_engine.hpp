@@ -16,6 +16,7 @@
 #include <vector>
 
 #include "nc_config.hpp"
+#include "nc_images.hpp"
 #include "nc_model.hpp"
 #include "nc_sampler.hpp"
 
@@ -53,11 +54,16 @@ struct KvMemoryError : std::runtime_error {
 
 class NcEngine {
 public:
-    NcEngine(NcModel& model, int max_ctx);
+    // card0_pass_bytes: idle_pass_memory() has this much. The model must have been loaded with the same number.
+    NcEngine(NcModel& model, int max_ctx, size_t card0_pass_bytes = 0);
     ~NcEngine();
 
     NcEngine(const NcEngine&) = delete;
     NcEngine& operator=(const NcEngine&) = delete;
+
+    // Memory on card 0 that holds nothing between two passes. The caller may use it until it calls the engine again, and must have
+    // no work running in it then.
+    void* idle_pass_memory();
 
     // Reset KV + GDP recurrent state (new conversation)
     void reset();
@@ -75,10 +81,12 @@ public:
     // Evaluate a prompt (with prefix reuse if matching previous history, using batched prefill).
     // Returns number of reused tokens; calls on_progress(done, total) periodically.
     // Stops early if cancel_flag becomes true.
+    // `images`: the rows of the pictures in the prompt, whose ids are those of place_pictures(). The prompt does not end in one.
     int eval_prompt(const std::vector<int>& tokens,
                     const std::atomic<bool>& cancel_flag,
                     const std::function<void(int, int)>& on_progress,
-                    int* out_processed = nullptr);
+                    int* out_processed = nullptr,
+                    const PromptImages* images = nullptr);
     // The work a prompt leaves that its first token does not need: moves the experts it used often into VRAM and adds its tokens
     // to the draft vocabulary. Call it once the first token is out.
     void finish_prompt();
@@ -211,6 +219,8 @@ private:
     std::mutex done_mu_;
     std::condition_variable done_cv_;
     int32_t cur_tokens_[2 * PREFILL_MAX_B] = {};
+    const PromptImages* cur_images_ = nullptr;
+    int32_t cur_image_rows_[2 * PREFILL_MAX_B] = {};   // with cur_images_: the picture row of each of cur_tokens_, or -1
     int     cur_batch_              = 0;
     int     cur_batch2_             = 0;       // tokens of the second pass of a paired prefill
     int     cur_pos_                = 0;

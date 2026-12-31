@@ -54,7 +54,7 @@ REFUSED = {"logprobs": "logprobs: not supported by the NemoChonk-Nano-95B-A7B en
 READY_WINDOW_S = 1800.0
 STAT_KEYS = ("prefetch_hit", "h2d_mb_per_tok", "ssd_mb_per_tok", "decode_tps", "prefill_tps", "spec_accept", "tok_per_verify", "spec_k", "expert_hit_rate")
 NO_IMAGES_REPLY = ("this NemoChonk-Nano-95B-A7B engine does not read pictures over its serve line protocol yet; send the text of the picture, or update Strata "
-                   "(an engine that reads images says images=1 at its start)")
+                   "(an engine that reads images says images=1 at its start; the two-card split engine does with --mmproj FILE)")
 
 
 def _base(exe) -> str:

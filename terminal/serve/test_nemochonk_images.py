@@ -240,9 +240,53 @@ class ServeWithTheNcxEngine(unittest.TestCase):
     def test_expands_in_serve_covers_ncx_and_ncsy(self):
         self.assertTrue(NI.expands_in_serve({"engine": "ncx-serve-0"}))
         self.assertTrue(NI.expands_in_serve({"engine": "ncsy-serve-0"}))
+        self.assertTrue(NI.expands_in_serve({"engine": "sfnx", "arch": "nemochonk"}))
+        self.assertFalse(NI.expands_in_serve({"engine": "sfnx", "arch": "qwen4"}))
         self.assertFalse(NI.expands_in_serve({"engine": "strata-nemochonk-serve-0"}))
         self.assertFalse(NI.expands_in_serve({"engine": "strata-nemochonk-metal"}))
         self.assertFalse(NI.expands_in_serve(None))
+
+    def test_responses_function_call_output_images_emit_img_placeholders(self):
+        """#10650: Codex CLI view_image sends input_image inside function_call_output on /v1/responses; must emit matching [IMG] placeholders."""
+        from serve.test_nemochonk_serve_e2e import post_json
+        small, mid = data_url(png(64, 64)), data_url(png(448, 448))
+        body = {
+            "model": "nemochonk",
+            "temperature": 0,
+            "tools": [{"type": "function", "name": "view_image", "parameters": {"type": "object", "properties": {"path": {"type": "string"}}}}],
+            "input": [
+                {"type": "message", "role": "user", "content": "Inspect the screenshot."},
+                {"type": "function_call", "call_id": "call_1", "name": "view_image", "arguments": '{"path": "frame1.png"}'},
+                {"type": "function_call_output", "call_id": "call_1", "output": [
+                    {"type": "input_text", "text": "frame1:"},
+                    {"type": "input_image", "image_url": small},
+                    {"type": "input_text", "text": "frame2:"},
+                    {"type": "input_image", "image_url": mid},
+                ]},
+            ],
+        }
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as td, self.harness(td, ["Two grey frames.</s>"]) as h:
+            r = post_json(f"{h.base}/v1/responses", body)
+            self.assertEqual(r["status"], "completed")
+            head, text, ids = h.gens()[-1]
+            self.assertEqual(self.blocks(ids), [(3, 3), (16, 16)])
+            self.assertEqual(sum(1 for w in head if w.startswith("image=")), 2)
+            self.assertIn("[TOOL_RESULTS]frame1:[IMG]", text)
+            self.assertIn("[IMG_END]frame2:[IMG]", text)
+
+    def test_a_broken_picture_is_a_note_from_a_tool_and_a_400_from_the_user(self):
+        from serve.test_nemochonk_serve_e2e import post_error, post_json
+        broken = data_url(png(64, 64)[:-60])
+        call = {"id": "call_1", "type": "function", "function": {"name": "read", "arguments": "{}"}}
+        conv = [{"role": "user", "content": "look"}, {"role": "assistant", "content": None, "tool_calls": [call]},
+                {"role": "tool", "tool_call_id": "call_1", "content": [{"type": "text", "text": "a.png"}, {"type": "image_url", "image_url": {"url": broken}}]}]
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as td, self.harness(td, ["No picture.</s>"]) as h:
+            post_json(f"{h.base}/v1/chat/completions", {"messages": conv, "temperature": 0})
+            head, text, ids = h.gens()[-1]
+            self.assertEqual((ids.count(IMG), sum(1 for w in head if w.startswith("image="))), (0, 0))
+            self.assertIn("[image omitted: ", text)
+            code, _ = post_error(f"{h.base}/v1/chat/completions", {"messages": [{"role": "user", "content": [{"type": "image_url", "image_url": {"url": broken}}]}]})
+            self.assertEqual((code, len(h.gens())), (400, 1))
 
 
 if __name__ == "__main__":
