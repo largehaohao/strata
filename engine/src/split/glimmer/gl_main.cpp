@@ -4,6 +4,11 @@
 // --dflash-n-draft <1..15>, and --dflash-stats telemetry.
 #include <cuda_runtime.h>
 
+#if defined(__linux__)
+#include <fcntl.h>
+#include <unistd.h>
+#endif
+
 #include <algorithm>
 #include <atomic>
 #include <cctype>
@@ -35,6 +40,21 @@ void say(const std::string& line) {
     std::fwrite(line.data(), 1, line.size(), stdout);
     std::fputc('\n', stdout);
     std::fflush(stdout);
+}
+
+// Asks for the whole file in the page cache and returns at once. The kernel takes at most its readahead size (128 KiB) from one call.
+void read_ahead(const std::string& path) {
+#if defined(__linux__)
+    std::thread([path] {
+        const int fd = ::open(path.c_str(), O_RDONLY);
+        if (fd < 0) return;
+        const off_t size = ::lseek(fd, 0, SEEK_END), step = 128 << 10;
+        for (off_t at = 0; at < size; at += step) (void) ::posix_fadvise(fd, at, step, POSIX_FADV_WILLNEED);
+        ::close(fd);
+    }).detach();
+#else
+    (void) path;
+#endif
 }
 
 struct CliArgs {
@@ -264,6 +284,7 @@ int main(int argc, char** argv) {
         for (int c = 0; c < fnx::gl::NCARD; ++c) devs[c] = c;
 
         fnx::gl::GlModel model(args.gguf, devs, args.dflash_gguf);
+        if (!args.mmproj.empty()) read_ahead(args.mmproj);   // the disk is free while the engine sets the cards up
         fnx::gl::GlEngine engine(model, args.max_ctx, args.kv_mode);
         engine.set_conversation_cache((size_t) args.conversation_cache_mib << 20, args.conversation_cache_min_tokens);
         std::unique_ptr<fnx::gl::ImageEncoder> pictures;

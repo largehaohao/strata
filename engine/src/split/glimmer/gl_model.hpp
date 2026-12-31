@@ -124,7 +124,7 @@ private:
 
     void parse_target_arch(const fnx::Gguf& g);
     void parse_dflash_arch(const fnx::Gguf& g);
-    void load_card(int c, const fnx::Gguf& g, const fnx::Gguf* df_g);
+    void load_card(int c, const fnx::Gguf& g, fnx::Stager& stage, const fnx::Gguf* df_g, fnx::Stager* df_stage);
 };
 
 }  // namespace fnx::gl

@@ -61,17 +61,6 @@ std::vector<float> tensor_to_f32(const fnx::Tensor& t, int expected_len) {
     return out;
 }
 
-// Extract a row slice [row0, row0 + n_rows) of a 2D GGUF tensor [n_in, n_out_total]
-void copy_row_slice(const fnx::Tensor& t, int row0, int n_rows, std::vector<uint8_t>& dst) {
-    const size_t rb = t.row_bytes();
-    const size_t bytes = (size_t) n_rows * rb;
-    if ((size_t) (row0 + n_rows) > (size_t) t.nrows()) {
-        throw std::runtime_error("gl_model: row slice out of bounds for " + t.name);
-    }
-    dst.resize(bytes);
-    std::memcpy(dst.data(), t.data + (size_t) row0 * rb, bytes);
-}
-
 // Extract a column slice [col0, col0 + n_cols) of a 2D GGUF tensor [n_in_total, n_out]
 // Requires col0 and n_cols to be multiples of the quantization block size.
 void copy_col_slice(const fnx::Tensor& t, int col0, int n_cols, std::vector<uint8_t>& dst) {
@@ -91,6 +80,19 @@ void copy_col_slice(const fnx::Tensor& t, int col0, int n_cols, std::vector<uint
                     t.data + (size_t) r * src_rb + col_off_b,
                     dst_rb);
     }
+}
+
+// The file's tensors in the order load_card uploads them: group l every tensor of layer l, group n_layers the rest.
+// The token embedding is not a card's: it is read only where it is the output matrix too.
+std::vector<fnx::Stager::Group> stage_groups(const fnx::Gguf& g, int n_layers) {
+    std::vector<fnx::Stager::Group> groups((size_t) n_layers + 1);
+    const bool tied = !g.find("output.weight");
+    for (const auto& kv : g.tensors()) {
+        int l = -1, n = 0;
+        if (std::sscanf(kv.first.c_str(), "blk.%d.%n", &l, &n) == 1 && n > 0 && l >= 0 && l < n_layers) groups[(size_t) l].names.push_back(kv.first);
+        else if (tied || kv.first != "token_embd.weight") groups[(size_t) n_layers].names.push_back(kv.first);
+    }
+    return groups;
 }
 
 struct PoolPlanner {
@@ -251,7 +253,7 @@ void GlModel::parse_dflash_arch(const fnx::Gguf& g) {
     }
 }
 
-void GlModel::load_card(int c, const fnx::Gguf& g, const fnx::Gguf* df_g) {
+void GlModel::load_card(int c, const fnx::Gguf& g, fnx::Stager& stage, const fnx::Gguf* df_g, fnx::Stager* df_stage) {
     GlCardW& cw = cards_[c];
     gl_ck(cudaSetDevice(cw.dev), "cudaSetDevice");
 
@@ -259,6 +261,14 @@ void GlModel::load_card(int c, const fnx::Gguf& g, const fnx::Gguf* df_g) {
     PoolPlanner plan;
 
     struct VecJob {
+        float** dst_ptr;
+        size_t  off;
+        const fnx::Tensor* src;
+        int len;
+        fnx::Stager* stage;   // who reads src, and in which group
+        int group;
+    };
+    struct RawJob {
         float** dst_ptr;
         size_t  off;
         std::vector<float> host_data;
@@ -277,21 +287,25 @@ void GlModel::load_card(int c, const fnx::Gguf& g, const fnx::Gguf* df_g) {
         int count;
         int n_in;
         int n_out;
+        fnx::Stager* stage;
+        int group;
     };
+    fnx::Stager* job_stage = &stage;
+    int job_group = 0;
     std::vector<VecJob> vjobs;
+    std::vector<RawJob> rjobs;
     std::vector<I32Job> ijobs;
     std::vector<MatJob> mjobs;
     vjobs.reserve(NL * 6 + 64);
     mjobs.reserve(NL * 8 + 64);
 
     auto add_vec = [&](float*& ptr, const fnx::Tensor& t, int len) {
-        auto v = tensor_to_f32(t, len);
-        const size_t off = plan.reserve(v.size() * sizeof(float));
-        vjobs.push_back(VecJob{&ptr, off, std::move(v)});
+        const size_t off = plan.reserve((size_t) len * sizeof(float));
+        vjobs.push_back(VecJob{&ptr, off, &t, len, job_stage, job_group});
     };
     auto add_vec_raw = [&](float*& ptr, std::vector<float> v) {
         const size_t off = plan.reserve(v.size() * sizeof(float));
-        vjobs.push_back(VecJob{&ptr, off, std::move(v)});
+        rjobs.push_back(RawJob{&ptr, off, std::move(v)});
     };
     auto add_i32_vec = [&](int32_t*& ptr, std::vector<int32_t> v) {
         const size_t off = plan.reserve(v.size() * sizeof(int32_t));
@@ -310,7 +324,7 @@ void GlModel::load_card(int c, const fnx::Gguf& g, const fnx::Gguf* df_g) {
         const size_t bytes = (size_t) n_out * row_bytes_for(t.type, n_in);
         const size_t off = plan.reserve(bytes);
         dst.ggml_type = t.type; dst.n_in = n_in; dst.n_out = n_out; dst.bytes = bytes;
-        mjobs.push_back(MatJob{&dst, off, &t, 0, 0, n_out, n_in, n_out});
+        mjobs.push_back(MatJob{&dst, off, &t, 0, 0, n_out, n_in, n_out, job_stage, job_group});
     };
     auto add_mat_rows = [&](GlMatrix& dst, const fnx::Tensor& t, int row0, int n_rows, int n_in) {
         validate_mat(t);
@@ -320,7 +334,7 @@ void GlModel::load_card(int c, const fnx::Gguf& g, const fnx::Gguf* df_g) {
         const size_t bytes = (size_t) n_rows * row_bytes_for(t.type, n_in);
         const size_t off = plan.reserve(bytes);
         dst.ggml_type = t.type; dst.n_in = n_in; dst.n_out = n_rows; dst.bytes = bytes;
-        mjobs.push_back(MatJob{&dst, off, &t, 1, row0, n_rows, n_in, n_rows});
+        mjobs.push_back(MatJob{&dst, off, &t, 1, row0, n_rows, n_in, n_rows, job_stage, job_group});
     };
     auto add_mat_cols = [&](GlMatrix& dst, const fnx::Tensor& t, int col0, int n_cols, int n_out) {
         validate_mat(t);
@@ -330,7 +344,7 @@ void GlModel::load_card(int c, const fnx::Gguf& g, const fnx::Gguf* df_g) {
         const size_t bytes = (size_t) n_out * row_bytes_for(t.type, n_cols);
         const size_t off = plan.reserve(bytes);
         dst.ggml_type = t.type; dst.n_in = n_cols; dst.n_out = n_out; dst.bytes = bytes;
-        mjobs.push_back(MatJob{&dst, off, &t, 2, col0, n_cols, n_cols, n_out});
+        mjobs.push_back(MatJob{&dst, off, &t, 2, col0, n_cols, n_cols, n_out, job_stage, job_group});
     };
 
     // Target 52 layers
@@ -338,6 +352,7 @@ void GlModel::load_card(int c, const fnx::Gguf& g, const fnx::Gguf* df_g) {
     for (int l = 0; l < NL; ++l) {
         const std::string p = "blk." + std::to_string(l) + ".";
         GlLayerW& lw = cw.layers[l];
+        job_group = l;
         add_vec(lw.attn_norm,      g.t(p + "attn_norm.weight"),           N);
         add_vec(lw.post_attn_norm, g.t(p + "post_attention_norm.weight"), N);
         add_vec(lw.ffn_norm,       g.t(p + "ffn_norm.weight"),            N);
@@ -355,6 +370,7 @@ void GlModel::load_card(int c, const fnx::Gguf& g, const fnx::Gguf* df_g) {
         add_mat_cols(lw.wffn_down, g.t(p + "ffn_down.weight"),    c * FF_CARD,    FF_CARD,    N);
     }
 
+    job_group = NL;
     add_vec(cw.output_norm, g.t("output_norm.weight"), N);
     const auto& t_out_w = g.find("output.weight") ? g.t("output.weight") : g.t("token_embd.weight");
     add_mat_rows(cw.output_weight, t_out_w, c * VOCAB_CARD, VOCAB_CARD, N);
@@ -364,6 +380,8 @@ void GlModel::load_card(int c, const fnx::Gguf& g, const fnx::Gguf* df_g) {
     const fnx::Tensor* t_sel_pred = nullptr;
     const fnx::Tensor* t_sel_succ = nullptr;
     if (df_g && df_arch_.enabled) {
+        job_stage = df_stage;
+        job_group = DF_NL;
         add_mat_cols(cw.df_fc, df_g->t("fc.weight"), c * DF_TAP_CARD, DF_TAP_CARD, DF_N);
         add_vec(cw.df_enc_norm,    df_g->t("enc.output_norm.weight"), DF_N);
         add_vec(cw.df_output_norm, df_g->t("output_norm.weight"),     DF_N);
@@ -383,12 +401,14 @@ void GlModel::load_card(int c, const fnx::Gguf& g, const fnx::Gguf* df_g) {
 
         // Pre-dequantize target mask_id embedding
         std::vector<float> mask_emb(DF_N);
-        lookup_embeddings(&df_arch_.mask_id, 1, mask_emb.data(), /*normalized=*/false);
+        const fnx::Tensor& t_emb = g.t("token_embd.weight");   // tok_embd_raw_ is still being filled
+        dequant_row_generic(t_emb.type, t_emb.data + (size_t) df_arch_.mask_id * t_emb.row_bytes(), mask_emb.data(), DF_N);
         add_vec_raw(cw.df_mask_emb, std::move(mask_emb));
 
         for (int l = 0; l < DF_NL; ++l) {
             const std::string p = "blk." + std::to_string(l) + ".";
             DfLayerW& dl = cw.df_layers[l];
+            job_group = l;
             add_vec(dl.attn_norm,      df_g->t(p + "attn_norm.weight"),   DF_N);
             add_vec(dl.ffn_norm,       df_g->t(p + "ffn_norm.weight"),    DF_N);
             add_vec(dl.q_norm,         df_g->t(p + "attn_q_norm.weight"), DF_HD);
@@ -408,6 +428,7 @@ void GlModel::load_card(int c, const fnx::Gguf& g, const fnx::Gguf* df_g) {
             add_mat_cols(dl.wffn_down, df_g->t(p + "ffn_down.weight"),    c * DF_FF_CARD,     DF_FF_CARD,     DF_N);
         }
 
+        job_group = DF_NL;
         if (c == 0) {
             add_mat_full(cw.df_sel_hidden, df_g->t("selector_hidden.weight"), DF_N, DF_SEL_RANK);
             t_sel_pred = &df_g->t("selector_predecessor.weight");
@@ -432,11 +453,11 @@ void GlModel::load_card(int c, const fnx::Gguf& g, const fnx::Gguf* df_g) {
     gl_ck(cudaMalloc(&cw.vram_pool, cw.vram_pool_bytes), "cudaMalloc(vram_pool)");
     char* base = static_cast<char*>(cw.vram_pool);
 
-    for (const auto& vj : vjobs) {
-        float* dptr = reinterpret_cast<float*>(base + vj.off);
-        *vj.dst_ptr = dptr;
-        gl_ck(cudaMemcpy(dptr, vj.host_data.data(), vj.host_data.size() * sizeof(float),
-                         cudaMemcpyHostToDevice), "cudaMemcpy(vec)");
+    for (const auto& rj : rjobs) {
+        float* dptr = reinterpret_cast<float*>(base + rj.off);
+        *rj.dst_ptr = dptr;
+        gl_ck(cudaMemcpy(dptr, rj.host_data.data(), rj.host_data.size() * sizeof(float),
+                         cudaMemcpyHostToDevice), "cudaMemcpy(raw)");
     }
     for (const auto& ij : ijobs) {
         int32_t* dptr = reinterpret_cast<int32_t*>(base + ij.off);
@@ -445,39 +466,56 @@ void GlModel::load_card(int c, const fnx::Gguf& g, const fnx::Gguf* df_g) {
                          cudaMemcpyHostToDevice), "cudaMemcpy(i32)");
     }
 
-    std::vector<uint8_t> scratch;
     for (const auto& mj : mjobs) {
-        void* dptr = base + mj.off;
-        mj.dst->d_ptr = dptr;
+        mj.dst->d_ptr = base + mj.off;
         matrices_[c].push_back(mj.dst);
-        if (mj.mode == 0) {
-            gl_ck(cudaMemcpy(dptr, mj.src->data, mj.dst->bytes, cudaMemcpyHostToDevice),
-                  "cudaMemcpy(mat_full)");
-        } else if (mj.mode == 1) {
-            copy_row_slice(*mj.src, mj.start, mj.count, scratch);
-            gl_ck(cudaMemcpy(dptr, scratch.data(), scratch.size(), cudaMemcpyHostToDevice),
-                  "cudaMemcpy(mat_rows)");
-        } else {
-            copy_col_slice(*mj.src, mj.start, mj.count, scratch);
-            gl_ck(cudaMemcpy(dptr, scratch.data(), scratch.size(), cudaMemcpyHostToDevice),
-                  "cudaMemcpy(mat_cols)");
-        }
     }
-
-    if (c == 0 && t_sel_pred && t_sel_succ) {
-        const size_t sel_bytes = (size_t) VOCAB * DF_SEL_RANK * sizeof(uint16_t);
-        cw.df_sel_pred = reinterpret_cast<uint16_t*>(base + sel_pred_off);
-        cw.df_sel_succ = reinterpret_cast<uint16_t*>(base + sel_succ_off);
-        // The selector kernel reads BF16; a fully quantized drafter (Q4_0) stores these tables quantized.
-        std::vector<uint16_t> host((size_t) VOCAB * DF_SEL_RANK);
-        auto upload = [&](uint16_t* dst, const fnx::Tensor& t, const char* what) {
-            const size_t rb = t.row_bytes();
-            for (int r = 0; r < VOCAB; ++r)
-                dequant_row_bf16(t.type, t.data + (size_t) r * rb, host.data() + (size_t) r * DF_SEL_RANK, DF_SEL_RANK);
-            gl_ck(cudaMemcpy(dst, host.data(), sel_bytes, cudaMemcpyHostToDevice), what);
-        };
-        upload(cw.df_sel_pred, *t_sel_pred, "cudaMemcpy(df_sel_pred)");
-        upload(cw.df_sel_succ, *t_sel_succ, "cudaMemcpy(df_sel_succ)");
+    std::vector<uint8_t> scratch;
+    auto upload_group = [&](fnx::Stager& st, int group) {
+        for (const auto& vj : vjobs) {
+            if (vj.stage != &st || vj.group != group) continue;
+            const std::vector<float> v = tensor_to_f32(st.t(group, vj.src->name), vj.len);
+            *vj.dst_ptr = reinterpret_cast<float*>(base + vj.off);
+            gl_ck(cudaMemcpy(*vj.dst_ptr, v.data(), v.size() * sizeof(float), cudaMemcpyHostToDevice), "cudaMemcpy(vec)");
+        }
+        for (const auto& mj : mjobs) {
+            if (mj.stage != &st || mj.group != group) continue;
+            const fnx::Tensor& src = st.t(group, mj.src->name);
+            const uint8_t* from = src.data;   // whole rows go up straight from the read buffer
+            if (mj.mode == 1) {
+                from += (size_t) mj.start * src.row_bytes();
+            } else if (mj.mode == 2) {
+                copy_col_slice(src, mj.start, mj.count, scratch);
+                from = scratch.data();
+            }
+            gl_ck(cudaMemcpy(mj.dst->d_ptr, from, mj.dst->bytes, cudaMemcpyHostToDevice), "cudaMemcpy(mat)");
+        }
+    };
+    for (int group = 0; group <= NL; ++group) {
+        upload_group(stage, group);
+        stage.done(group);
+    }
+    if (df_stage) {
+        for (int group = 0; group < DF_NL; ++group) {
+            upload_group(*df_stage, group);
+            df_stage->done(group);
+        }
+        upload_group(*df_stage, DF_NL);
+        if (c == 0) {
+            cw.df_sel_pred = reinterpret_cast<uint16_t*>(base + sel_pred_off);
+            cw.df_sel_succ = reinterpret_cast<uint16_t*>(base + sel_succ_off);
+            // The selector kernel reads BF16; a fully quantized drafter (Q4_0) stores these tables quantized.
+            std::vector<uint16_t> host((size_t) VOCAB * DF_SEL_RANK);
+            auto upload = [&](uint16_t* dst, const fnx::Tensor& t, const char* what) {
+                const size_t rb = t.row_bytes();
+                for (int r = 0; r < VOCAB; ++r)
+                    dequant_row_bf16(t.type, t.data + (size_t) r * rb, host.data() + (size_t) r * DF_SEL_RANK, DF_SEL_RANK);
+                gl_ck(cudaMemcpy(dst, host.data(), host.size() * sizeof(uint16_t), cudaMemcpyHostToDevice), what);
+            };
+            upload(cw.df_sel_pred, df_stage->t(DF_NL, t_sel_pred->name), "cudaMemcpy(df_sel_pred)");
+            upload(cw.df_sel_succ, df_stage->t(DF_NL, t_sel_succ->name), "cudaMemcpy(df_sel_succ)");
+        }
+        df_stage->done(DF_NL);
     }
 
     std::fprintf(stderr, "[glimmer] card %d (dev %d): loaded %.2f GiB static weights%s\n",
@@ -490,15 +528,12 @@ GlModel::GlModel(const std::string& gguf_path, const int devs[NCARD],
     fnx::Gguf g(gguf_path, false, /*keep_types=*/true);
     parse_target_arch(g);
 
-    // Copy token_embd.weight to host RAM (~755 MiB for Q4_K) for fast CPU lookup
     const auto& t_emb = g.t("token_embd.weight");
     tok_embd_type_      = t_emb.type;
     if (!is_supported_dequant_type(tok_embd_type_)) {
         throw std::runtime_error("gl_model: unsupported token_embd.weight ggml_type=" + std::to_string(tok_embd_type_));
     }
     tok_embd_row_bytes_ = t_emb.row_bytes();
-    tok_embd_raw_.resize(t_emb.nbytes);
-    std::memcpy(tok_embd_raw_.data(), t_emb.data, t_emb.nbytes);
 
     std::unique_ptr<fnx::Gguf> df_g;
     if (!dflash_gguf_path.empty()) {
@@ -508,20 +543,35 @@ GlModel::GlModel(const std::string& gguf_path, const int devs[NCARD],
 
     for (int c = 0; c < NCARD; ++c) cards_[c].dev = devs[c];
 
-    // Load both GPUs concurrently
+    // Both cards at once, and the token embedding's copy in host RAM (~755 MiB for Q4_K) for fast CPU lookup.
+    // Everything is read past the page cache in large pieces: through the mapping a cold model came at 1.4 GB/s from an SSD that gives 7.
+    fnx::Stager stage(g, stage_groups(g, NL), NCARD);
+    std::unique_ptr<fnx::Stager> df_stage;
+    if (df_g) df_stage = std::make_unique<fnx::Stager>(*df_g, stage_groups(*df_g, DF_NL), NCARD);
+    fnx::Stager emb_stage(g, {{{t_emb.name}}}, 1);
+
     std::vector<std::thread> threads;
     std::exception_ptr eptr;
     std::mutex emtx;
-    for (int c = 0; c < NCARD; ++c) {
-        threads.emplace_back([&, c]() {
+    auto start = [&](auto work) {
+        threads.emplace_back([&, work]() {
             try {
-                load_card(c, g, df_g.get());
-            } catch (...) {
-                std::lock_guard<std::mutex> lk(emtx);
-                if (!eptr) eptr = std::current_exception();
+                work();
+            } catch (const std::exception& e) {
+                {
+                    std::lock_guard<std::mutex> lk(emtx);
+                    if (!eptr) eptr = std::current_exception();
+                }
+                for (fnx::Stager* st : {&stage, df_stage.get(), &emb_stage})
+                    if (st) st->abort(e.what());   // the others wait on groups no one gives back
             }
         });
-    }
+    };
+    for (int c = 0; c < NCARD; ++c) start([&, c] { load_card(c, g, stage, df_g.get(), df_stage.get()); });
+    start([&] {
+        const uint8_t* rows = emb_stage.t(0, t_emb.name).data;
+        tok_embd_raw_.assign(rows, rows + t_emb.nbytes);
+    });
     for (auto& th : threads) th.join();
     if (eptr) {
         for (int c = 0; c < NCARD; ++c) {
