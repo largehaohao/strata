@@ -18,6 +18,7 @@ from __future__ import annotations
 import html
 import json
 import re
+import unicodedata
 
 EOS_IDS = (200001, 200008)              # <|end_of_text|>, <|eot|>
 BOS_STR = "<|begin_of_text|>"
@@ -116,14 +117,57 @@ def _call_end(buf: str, final: bool) -> tuple[int, int, bool]:
     return len(buf), 0, False
 
 
+def _complete_json(text: str) -> bool:
+    text = text.strip()
+    if text[:1] not in ("{", "["):
+        return False
+    try:
+        json.loads(text)
+    except (ValueError, RecursionError):
+        return False
+    return True
+
+
+def _visible_spellings(name: str) -> list[str]:
+    """What a name with invisible format characters (U+200B and the like) may stand for: without them, or with a separator
+    where each run of them is."""
+    marked = "".join("\0" if unicodedata.category(c) == "Cf" else c for c in name)
+    return [re.sub("\0+", sep, marked) for sep in ("", ".", "_")] if "\0" in marked else []
+
+
+def tool_resolver(declared, aliases: dict):
+    """-> `resolve` for GlimmerDialect. A name nobody declared stands for a declared tool when it is one of `aliases`, that tool's
+    name with invisible characters in it, or its leading words (`exec` for `exec_command`), and for exactly one tool. Else it
+    stays as written."""
+    short: dict[str, set[str]] = {}
+    for name in declared:
+        words = name.split("_") if isinstance(name, str) and "." not in name and not name.startswith("mcp__") else []
+        for n in range(1, len(words)):
+            short.setdefault("_".join(words[:n]), set()).add(name)
+
+    def known(name: str) -> set[str]:
+        if name in declared:
+            return {name}
+        if name in aliases:
+            return {aliases[name]}
+        return short.get(name, set()) if len(name) >= 3 else set()
+
+    def resolve(name: str) -> str:
+        found = known(name) or set().union(*map(known, _visible_spellings(name)))
+        return next(iter(found)) if len(found) == 1 else name
+
+    return resolve
+
+
 class GlimmerDialect:
     """Streaming translator: ("reasoning", text) and ("content", text) pieces, a call as content in the form OutputParser reads,
     `<tool_call>\\n<function=NAME>\\n<arguments>{...}</arguments>\\n</function>\\n</tool_call>`.
     `convert(tool, parameter, text)` -> the JSON text of a complete value, None to leave the parameter out, or "stream" for a
-    string that can go out as it arrives."""
+    string that can go out as it arrives. `resolve(name)` -> the declared tool a written name stands for."""
 
-    def __init__(self, convert=None):
+    def __init__(self, convert=None, resolve=None):
         self.convert = convert or (lambda tool, name, text: "stream")
+        self.resolve = resolve or (lambda name: name)
         self.state = "header"           # header | text | tool | value
         self.to = "user"
         self.buf = ""
@@ -211,7 +255,7 @@ class GlimmerDialect:
             self.buf = self.buf[m.end():]
             if m.group(1) is not None:
                 self._close(out)
-                self.tool, self.first, self.called = html.unescape(m.group(1)), True, True
+                self.tool, self.first, self.called = self.resolve(html.unescape(m.group(1))), True, True
                 out.append(("content", f"<tool_call>\n<function={self.tool}>\n<arguments>{{"))
             elif m.group(3):
                 self._close(out)
@@ -244,6 +288,12 @@ class GlimmerDialect:
 
     def _value(self, out, final) -> bool:
         i, skip = self.buf.find(_VALUE_END), len(_VALUE_END)
+        tags = (_VALUE_END,)
+        if not self.streams:            # the message may end right behind a complete list or object, with every closing tag left out
+            tags += _ENDS
+            end = min((k for k in map(self.buf.find, _ENDS) if k >= 0), default=-1)
+            if end >= 0 and (i < 0 or end < i) and _complete_json(self.value + self.buf[:end]):
+                i, skip = end, 0
         if i >= 0:
             cut = i
         else:
@@ -251,7 +301,7 @@ class GlimmerDialect:
             if ended:
                 i = cut
             elif not final:
-                cut = min(cut, len(self.buf) - _held(self.buf, (_VALUE_END,)))
+                cut = min(cut, len(self.buf) - _held(self.buf, tags))
         piece, self.buf = self.buf[:cut], self.buf[cut + (skip if i >= 0 else 0):]
         if self.streams:                # \u003c: a tag quoted in a value must not end the call for the parser behind this
             out.append(("content", json.dumps(piece, ensure_ascii=False)[1:-1].replace("<", "\\u003c")))

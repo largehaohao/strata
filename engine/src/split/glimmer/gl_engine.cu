@@ -9,6 +9,8 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <future>
+#include <new>
 #include <numeric>
 #include <stdexcept>
 
@@ -236,7 +238,7 @@ GlEngine::GlEngine(GlModel& model, int max_ctx, KvMode kv_mode)
 
     const auto& arch = model_.arch();
     const bool has_df = model_.has_dflash();
-    const int swa_cap  = swa_kv_rows(arch.sliding_window, max_ctx_, has_df ? model_.df_arch().sliding_window : 0);
+    const int swa_cap  = swa_kv_rows(arch.sliding_window, max_ctx_);
     const int full_cap = kv_rows(max_ctx_);
     swa_kv_.rows = swa_cap;
     swa_kv_.base = 0;
@@ -506,6 +508,7 @@ void GlEngine::reset() {
     swa_kv_.base = 0;
     df_kv_.base = 0;
     history_.clear();
+    store_.cut(0);
     job_branched_ = job_move_ = job_pen_gpu_ = verify_pen_gpu_ = false;      // a job that failed has left them set
 }
 
@@ -599,7 +602,158 @@ void GlEngine::require_finite(int rows) {
         if (s->df_kv_pool) gl_ck(cudaMemsetAsync(s->df_kv_pool, 0, s->df_kv_pool_b, s->stream), "clear drafter KV");
     }
     reset();
+    store_.clear();      // the NaN may have come from there
     throw NonFiniteError("strata-split-glimmer: the logits are not finite");
+}
+
+// Calls f(array, bytes per position) for the KV arrays of `part` on card c.
+template <class F> void GlEngine::each_kv_array(int c, KvPart part, F&& f) const {
+    const auto& s = *cs_[c];
+    const auto each = [&](auto* a, size_t row_elems) { f(reinterpret_cast<char*>(a), row_elems * sizeof(*a)); };
+    if (part == KvPart::Draft) {
+        for (int l = 0; l < DF_NL; ++l)
+            for (__half* a : {s.df_cache_k[l], s.df_cache_v[l]}) each(a, (size_t) DF_N_KV_CARD * DF_HD);
+        return;
+    }
+    for (int l = 0; l < NL; ++l) {
+        if ((model_.arch().sw_pattern[l] != 0) != (part == KvPart::Swa)) continue;
+        if (s.cache_k_q8[l]) {
+            for (int8_t* a : {s.cache_k_q8[l], s.cache_v_q8[l]}) each(a, (size_t) N_KV_CARD * HD);
+            for (__half* a : {s.cache_k_s[l], s.cache_v_s[l]})   each(a, (size_t) N_KV_CARD * 4);
+        } else {
+            for (__half* a : {s.cache_k[l], s.cache_v[l]}) each(a, (size_t) N_KV_CARD * HD);
+        }
+    }
+}
+
+size_t GlEngine::kv_bytes(KvPart part, int rows) const {
+    size_t n = 0;
+    for (int c = 0; c < NCARD; ++c) each_kv_array(c, part, [&](char*, size_t row) { n += row * (size_t) rows; });
+    return n;
+}
+
+// Copies the first `rows` positions of `host` from or to the caches' rows from `row` on, both multiples of 16 (K and V keep 16 rows
+// together). No job is running. Returns when the copy is done.
+void GlEngine::copy_kv(KvPart part, int row, int rows, const KvSpan& host, bool to_host) {
+    if (rows <= 0) return;
+    const auto card = [&](int c) {
+        gl_ck(cudaSetDevice(cs_[c]->dev), "cudaSetDevice");
+        char* h = host.card[c].data();
+        each_kv_array(c, part, [&](char* a, size_t bytes) {
+            char* d = a + (size_t) row * bytes;
+            const size_t n = (size_t) rows * bytes;
+            if (to_host) gl_ck(cudaMemcpyAsync(h, d, n, cudaMemcpyDeviceToHost, cs_[c]->stream), "save KV");
+            else         gl_ck(cudaMemcpyAsync(d, h, n, cudaMemcpyHostToDevice, cs_[c]->stream), "load KV");
+            h += (size_t) (host.end - host.first) * bytes;
+        });
+        gl_ck(cudaStreamSynchronize(cs_[c]->stream), "KV copy");
+    };
+    static_assert(NCARD == 2);
+    auto other = std::async(std::launch::async, card, 1);
+    card(0);
+    other.get();
+}
+
+KvSpan GlEngine::save_kv(KvPart part, int first, int end) {
+    KvSpan s;
+    s.first = first;
+    s.end   = end;
+    for (int c = 0; c < NCARD; ++c) {
+        size_t row = 0;
+        each_kv_array(c, part, [&](char*, size_t bytes) { row += bytes; });
+        s.card[c] = HostBytes(row * (size_t) (end - first));
+    }
+    const int base = part == KvPart::Swa ? swa_kv_.base : part == KvPart::Draft ? df_kv_.base : 0;
+    copy_kv(part, first - base, end - first, s, true);
+    return s;
+}
+
+// The SWA rows in front of `new_base` are about to go: saves the checkpoints that need them.
+void GlEngine::save_checkpoints(int new_base) {
+    if (!store_.on()) return;
+    const int window = (model_.arch().sliding_window + 15) & ~15;
+    for (int at = (swa_kv_.base + window + CHECKPOINT_EVERY - 1) / CHECKPOINT_EVERY * CHECKPOINT_EVERY; at - window < new_base && at <= pos_; at += CHECKPOINT_EVERY) {
+        if (store_.has_checkpoint(at)) continue;
+        try {
+            store_.add_checkpoint(std::make_shared<const KvSpan>(save_kv(KvPart::Swa, at - window, at)));
+        } catch (const std::bad_alloc&) {
+            std::fprintf(stderr, "[glimmer] no memory for a KV checkpoint at %d\n", at);
+            return;
+        }
+    }
+}
+
+// Copies the conversation on the cards to host memory. It stays on the cards.
+void GlEngine::park_live() {
+    const auto t0 = std::chrono::steady_clock::now();
+    const int end        = (pos_ + 15) & ~15;
+    const int swa_from   = std::max(swa_kv_.base, swa_first(pos_, model_.arch().sliding_window + PARK_SWA_SPARE));
+    const int draft_from = model_.has_dflash() ? std::max(df_kv_.base, swa_first(pos_, model_.df_arch().sliding_window)) : end;
+    store_.drop_older(history_, park_min_);
+    Parked p;
+    p.tokens = history_;
+    p.swa    = store_.checkpoints();
+    const size_t bytes = p.bytes() + kv_bytes(KvPart::Full, end) + kv_bytes(KvPart::Swa, end - swa_from) + kv_bytes(KvPart::Draft, end - draft_from);
+    if (!store_.make_room(bytes)) {
+        std::fprintf(stderr, "strata serve: conversation cache: skip parking (%d tokens need %zu MiB, which exceeds available budget)\n", pos_, bytes >> 20);
+        return;
+    }
+    try {
+        p.full = save_kv(KvPart::Full, 0, end);
+        p.swa.push_back(std::make_shared<const KvSpan>(save_kv(KvPart::Swa, swa_from, end)));
+        if (model_.has_dflash()) p.draft = save_kv(KvPart::Draft, draft_from, end);
+    } catch (const std::bad_alloc&) {
+        std::fprintf(stderr, "strata serve: conversation cache: allocation failed; skip parking\n");
+        return;
+    }
+    store_.park(std::move(p));
+    std::fprintf(stderr, "strata serve: conversation cache: parked %d tokens in %.0f ms; parked=%zu bytes=%zu evictions=%d\n", pos_,
+                 std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count(), store_.parked(), store_.parked_bytes(), store_.evictions());
+}
+
+// Finds the place among the first `limit` tokens where the prompt can go on, and brings the caches there. Returns it.
+int GlEngine::resume_prompt(const std::vector<int>& tokens, int limit) {
+    const int window = model_.arch().sliding_window;
+    const int shared = shared_prefix(history_, tokens, limit);
+    Resume live;
+    if (swa_kv_.holds(shared, window)) live.at = shared;
+    else live = resume_from(store_.checkpoints(), shared, window);
+
+    KvStore::Hit hit = store_.take(tokens, limit, window, live.at + SWITCH_MIN);
+    const bool other = !hit.conversation.tokens.empty();
+    if (store_.on() && worth_keeping(pos_, other ? 0 : live.at, park_min_)) park_live();
+
+    int at = other ? hit.resume.at : live.at;
+    const Resume& from = other ? hit.resume : live;
+    const int rows = (at + 15) & ~15;
+    history_.clear();      // until the caches are whole again
+    if (other) {
+        const auto t0 = std::chrono::steady_clock::now();
+        const Parked& p = hit.conversation;
+        copy_kv(KvPart::Full, 0, rows, p.full, false);
+        if (model_.has_dflash()) {
+            const bool have = p.draft.first < at;
+            df_kv_.base = have ? p.draft.first : at & ~15;
+            if (have) copy_kv(KvPart::Draft, 0, rows - p.draft.first, p.draft, false);
+        }
+        store_.set_checkpoints(p.swa);
+        std::fprintf(stderr, "strata serve: conversation cache: restored %d tokens in %.0f ms; ", at,
+                     std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count());
+    }
+    if (from.swa) {
+        swa_kv_.base = from.swa->first;
+        copy_kv(KvPart::Swa, 0, std::min(rows, from.swa->end) - from.swa->first, *from.swa, false);
+    }
+    if (other) {
+        // The rest of a conversation that only begins like this one is still wanted; else the cards have all of it now.
+        if (worth_keeping((int) hit.conversation.tokens.size(), at, park_min_)) store_.park(std::move(hit.conversation));
+        std::fprintf(stderr, "parked=%zu bytes=%zu\n", store_.parked(), store_.parked_bytes());
+    }
+    if (model_.has_dflash()) at = df_kv_.resume(at);
+    if (at == 0) swa_kv_.base = df_kv_.base = 0;
+    store_.cut(at);
+    history_.assign(tokens.begin(), tokens.begin() + at);
+    return pos_ = df_pos_ = at;
 }
 
 // Makes the target's 39 SWA KV caches take `rows` more rows behind pos_. No job is running. K and V both keep 16 rows together,
@@ -607,6 +761,7 @@ void GlEngine::require_finite(int rows) {
 void GlEngine::make_swa_room(int rows) {
     const int shift = swa_kv_.shift_for(pos_, rows);
     if (shift == 0) return;
+    save_checkpoints(swa_kv_.base + shift);
     constexpr size_t ROW = (size_t) N_KV_CARD * HD;
     const int used = (pos_ - swa_kv_.base + 15) & ~15;
     const auto& arch = model_.arch();
@@ -1717,17 +1872,27 @@ void GlEngine::run_draft_propose(int c) {
     }
 }
 
-// The next target job's input rows, into host_emb_.
-void GlEngine::load_embeddings(const int32_t* tokens, int rows) {
-    job_raw_emb_ = model_.gather_q8_embeddings(tokens, rows, reinterpret_cast<uint8_t*>(host_emb_));
+// The next target job's input rows, into host_emb_. Their first position is pos_, which places them among the pictures.
+void GlEngine::load_embeddings(const int32_t* tokens, int rows, const std::vector<ImageRows>& images) {
+    const auto shown = [&](const ImageRows& im) { return im.at < pos_ + rows && im.at + im.n > pos_; };
+    const bool text = std::none_of(images.begin(), images.end(), shown);
+    job_raw_emb_ = text && model_.gather_q8_embeddings(tokens, rows, reinterpret_cast<uint8_t*>(host_emb_));
     if (!job_raw_emb_) model_.lookup_embeddings(tokens, rows, host_emb_);
+    for (const ImageRows& im : images) {
+        if (!shown(im)) continue;
+        const int from = std::max(im.at, pos_), to = std::min(im.at + im.n, pos_ + rows);
+        const float* rows_of = im.rows();
+        std::copy(rows_of + (size_t) (from - im.at) * N, rows_of + (size_t) (to - im.at) * N, host_emb_ + (size_t) (from - pos_) * N);
+        for (int p = from; p < to; ++p) apply_rms_norm_unit(host_emb_ + (size_t) (p - pos_) * N, N, model_.arch().rms_eps);
+    }
 }
 
 int GlEngine::eval_prompt(const std::vector<int>& tokens,
                           const std::atomic<bool>& cancel_flag,
                           const std::function<void(int, int)>& on_progress,
                           int* out_processed,
-                          bool compute_logits) {
+                          const PromptOptions& options) {
+    const bool compute_logits = options.logits;
     const int total = (int) tokens.size();
     if (total == 0) {
         if (out_processed) *out_processed = 0;
@@ -1737,15 +1902,7 @@ int GlEngine::eval_prompt(const std::vector<int>& tokens,
         throw std::runtime_error("eval_prompt: prompt exceeds max_ctx");
     }
 
-    int reused = 0;
-    const int max_common = std::min((int) history_.size(), compute_logits ? total - 1 : total);
-    while (reused < max_common && history_[reused] == tokens[reused]) ++reused;
-    reused = go_back(model_.has_dflash() ? &df_kv_ : nullptr, model_.has_dflash() ? model_.df_arch().sliding_window : 0,
-                     swa_kv_, model_.arch().sliding_window, reused);
-
-    pos_    = reused;
-    df_pos_ = reused;
-    history_.resize(reused);
+    const int reused = resume_prompt(tokens, !options.reuse ? 0 : compute_logits ? total - 1 : total);
 
     int done = reused;
     if (on_progress) on_progress(done, total);
@@ -1756,7 +1913,7 @@ int GlEngine::eval_prompt(const std::vector<int>& tokens,
         const bool is_last = (done + chunk == total);
 
         make_swa_room(chunk);
-        load_embeddings(tokens.data() + done, chunk);
+        load_embeddings(tokens.data() + done, chunk, options.images);
         job_B_          = chunk;
         job_pos0_       = pos_;
         job_logits_     = is_last && compute_logits;

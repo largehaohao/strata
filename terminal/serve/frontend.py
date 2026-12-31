@@ -1732,6 +1732,8 @@ def coerce_value(value: str, declared, notes: list | None = None):
         if notes is not None:
             notes.append("a damaged JSON " + ("array" if isinstance(v, list) else "object") + " argument was read as written")
         return v
+    if isinstance(v, float) and not math.isfinite(v):      # NaN, 1e999: JSON has no such number, so the arguments would not parse
+        return value
     if isinstance(v, str) and (_declares(declared, "array") or _declares(declared, "object")) and v.lstrip().startswith(("[", "{")):
         try:
             return json.loads(v)
@@ -3223,22 +3225,24 @@ class GlimmerOutputParser(JsonOutputParser):
         super().__init__(thinking=False, tools=tools, stream_tools=stream_tools, recover=True,
                          declared_only=declared_only, deferred=deferred)
         # The template teaches `namespace.function`, and the model fills the namespace of a tool that has none with the tool's
-        # own name (`bash.bash`).  Any other undeclared name is still not guessed; an exactly declared name wins.
+        # own name (`bash.bash`).  glimmer_dialect.tool_resolver has the other spellings; an exactly declared name wins.
         for name in self.schemas:
             if f"{name}.{name}" not in self.schemas:
                 self.aliases.setdefault(f"{name}.{name}", name)
         from serve import glimmer_dialect
-        self._dialect = glimmer_dialect.GlimmerDialect(self._argument)
+        self._dialect = glimmer_dialect.GlimmerDialect(self._argument, glimmer_dialect.tool_resolver(self.schemas, self.aliases))
         self.wrap_up = glimmer_dialect.wrap_up(bool(tools))
 
     def _argument(self, tool: str, name: str, text: str | None):
         """GlimmerDialect's `convert`: the template writes strings and scalars bare, so the tool's schema says which one a value is."""
-        schema = self.schemas.get(tool) or self.schemas.get(self.aliases.get(tool)) or {}
+        schema = self.schemas.get(tool) or {}
         declared = declared_type(((schema.get("parameters") or {}).get("properties") or {}).get(name))
         if declared in ("string", ["string"]):
             return "stream"
         if text is None:
             return None
+        if isinstance(declared, list) and set(declared) == {"string", "null"}:      # text that reads as JSON is still the text
+            return "null" if text.strip() == "null" else json.dumps(text, ensure_ascii=False)
         value = coerce_value(text, declared, self.notes)
         return None if value is _SKIP else json.dumps(value, ensure_ascii=False)
 

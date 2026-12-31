@@ -92,6 +92,78 @@ class GlimmerTests(unittest.TestCase):
                     got = parse(raw, step)[2]
                     self.assertEqual([(n, a["path"], a["text"].rstrip("\n")) for n, a in got], [("write_file", "p", "a </parameter> b </atem:invoke> c")], (bad, step))
 
+    def test_text_for_a_nullable_string_stays_text(self):
+        tools = [{"name": "put", "parameters": {"type": "object", "properties": {
+            "a": {"type": ["string", "null"]}, "b": {"anyOf": [{"type": "string"}, {"type": "null"}]}, "n": {"type": "number"}}}}]
+        for step in (1, 3, 1000):
+            for text in ('{"a": 1}', "true", "12", " x\n"):
+                self.assertEqual(parse(call("put", a=text, b=text) + "<|eot|>", step, tools)[2], [("put", {"a": text, "b": text})])
+            self.assertEqual(parse(call("put", a="null", b="null") + "<|eot|>", step, tools)[2], [("put", {"a": None, "b": None})])
+
+    def test_a_number_json_does_not_have_stays_text(self):
+        tools = [{"name": "put", "parameters": {"type": "object", "properties": {"n": {"type": "number"}}}}]
+        for text, want in (("NaN", "NaN"), ("1e999", "1e999"), ("-Infinity", "-Infinity"), ("1.5", 1.5), ("3", 3)):
+            self.assertEqual(parse(call("put", n=text) + "<|eot|>", tools=tools)[2], [("put", {"n": want})])
+
+    def test_other_spellings_of_a_declared_tool(self):
+        props = {"type": "object", "properties": {"cmd": {"type": "string"}}}
+        tools = [{"name": n, "parameters": props} for n in ("exec_command", "read_file", "web_open", "web_find")]
+        for step in (1, 1000):
+            for written, name in (("exec", "exec_command"), ("read", "read_file"), ("read\u200b_file", "read_file"), ("read\u200bfile", "read_file"),
+                                  ("\u200bexec", "exec_command"), ("exec_command", "exec_command")):
+                self.assertEqual(parse(call(written, cmd="007") + "<|eot|>", step, tools)[2], [(name, {"cmd": "007"})], written)
+            for written in ("web", "we", "ex", "file", "exec_commands"):      # two tools, too short, or no leading word
+                self.assertEqual(parse(call(written, cmd="x") + "<|eot|>", step, tools)[2], [], written)
+        both = [*tools, {"name": "exec", "parameters": props}]
+        self.assertEqual(parse(call("exec", cmd="x") + "<|eot|>", tools=both)[2], [("exec", {"cmd": "x"})])
+
+    def test_a_message_that_ends_right_behind_a_list(self):
+        full = call("write_file", path="p", tags='["x", "<y>"]')
+        cut = full[:full.rindex("</atem:parameter>")]
+        want = ("write_file", {"path": "p", "tags": ["x", "<y>"]})
+        for step in (1, 3, 1000):
+            self.assertEqual(parse(cut + "<|eom|>" + call("ls") + "<|eot|>", step)[2], [want, ("ls", {})])
+            self.assertEqual(parse(cut + "<|eot|>", step)[2], [want])
+            self.assertEqual(parse(cut, step, reason="length")[2], [])
+
+    def test_tool_choice_none_keeps_the_tools_in_the_prompt(self):
+        """Only for this family: its tools stand in front of the conversation, so leaving them out costs the whole cached prompt."""
+        svc = server.Service.__new__(server.Service)
+        for family, want in (("glimmer", TOOLS), ("qwen4", None), (None, None)):
+            svc.family = family
+            self.assertEqual(svc.uncalled_tools(TOOLS), want)
+
+    def test_pictures_reach_the_engine_as_files(self):
+        import base64
+        import io
+        png = (b"\x89PNG\r\n\x1a\n" + b"broken")
+        self.assertEqual(server.StrataEngine.sampling_keys({"strata_glimmer_images": ["/a b/1%.png", "/c.png"]}, glimmer=True),
+                         " image=/a%20b/1%25.png image=/c.png")
+        self.assertEqual(server.StrataEngine.sampling_keys({"strata_glimmer_images": ["/c.png"]}), "")
+        svc = server.Service.__new__(server.Service)
+        svc.vision, svc.hy4, svc.inkling, svc.family = None, False, False, "glimmer"
+        for info, want in (({"images": 1}, True), ({}, False)):
+            svc.engine = mock.Mock(info=info)
+            self.assertEqual(svc.has_vision(), want)
+        try:
+            from PIL import Image
+        except ImportError:
+            self.skipTest("needs Pillow")
+        gif, big = io.BytesIO(), io.BytesIO()
+        Image.new("RGB", (4, 4), "red").save(gif, format="GIF")
+        Image.new("1", (9000, 2)).save(big, format="PNG")
+        self.assertEqual(server.Vision.checked(gif.getvalue())[:4], b"\x89PNG")
+        for bad in (png, big.getvalue()):
+            with self.assertRaises(ValueError):
+                server.Vision.checked(bad)
+        # A tool's picture that cannot be read becomes a note; one that can stays.
+        good = "data:image/png;base64," + base64.b64encode(server.Vision.checked(gif.getvalue())).decode()
+        broken = "data:image/png;base64," + base64.b64encode(png).decode()
+        svc.engine, svc.offline = mock.Mock(info={"images": 1}), False
+        messages = [{"role": "tool", "content": [{"type": "image", "source": good}, {"type": "image", "source": broken}]}]
+        svc._note_unreadable_tool_images(messages)
+        self.assertEqual([p["type"] for p in messages[0]["content"]], ["image", "text"])
+
     def test_streamed_arguments_add_up_to_the_call(self):
         import json
         events = parse(call("write_file", path="p", text="line\n" * 20, mode="1"), 5, stream_tools=True)[3]

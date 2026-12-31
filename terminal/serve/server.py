@@ -1389,6 +1389,9 @@ class StrataEngine:
         seed = sampling.get("seed")
         if isinstance(seed, int) and seed > 0:
             keys += f" seed={seed}"
+        if glimmer:                                     # Muse-Glimmer (--mmproj): the picture files, in prompt order
+            for p in sampling.get("strata_glimmer_images") or []:
+                keys += " image=" + hy4_kind.encode_path(p)
         if hy4 or inkling:
             # Hy4-Flash & Inkling-2-Mini: strip Flash-Next-only keys; pass image=<path> keys cleanly
             for p in sampling.get("strata_hy4_images") or []:
@@ -3464,6 +3467,26 @@ class Vision:
         im.save(out, format="PNG")
         return out.getvalue()
 
+    @staticmethod
+    def checked(data: bytes) -> bytes:
+        """normalize() for the Muse-Glimmer engine, which decodes PNG, JPEG and BMP: a GIF becomes a PNG of its first frame, and
+        with Pillow a broken or huge picture is refused here (ValueError) rather than in the engine."""
+        data = Vision.normalize(data, force=data[:6] in (b"GIF87a", b"GIF89a"))
+        try:
+            import io
+            from PIL import Image
+        except ImportError:
+            return data
+        try:
+            with Image.open(io.BytesIO(data), formats=PICTURE_FORMATS) as im:
+                size = im.size
+                if max(size) <= 8192 and size[0] * size[1] <= 16_000_000:
+                    im.load()
+                    return data
+        except Exception as e:
+            raise ValueError(f"the image could not be read ({e})") from None
+        raise ValueError(f"the image is too large ({size[0]}x{size[1]}): at most 16 megapixels and 8192 pixels a side")
+
     def _trim_cache(self):
         """The caller holds self.lock; keep at most 64 images once no batch still needs their paths."""
         while len(self.cache) > 64:
@@ -4710,10 +4733,10 @@ class Service:
 
     def has_vision(self) -> bool:
         """Whether this server can read images: either a separate vision encoder (Flash-Next)
-        or an in-process Hy4-Flash / Inkling-2-Mini engine that reported `images=1`."""
+        or an in-process Hy4-Flash / Inkling-2-Mini / Muse-Glimmer engine that reported `images=1`."""
         if self.vision is not None:
             return True
-        return bool((self.hy4 or self.inkling) and (getattr(self.engine, "info", None) or {}).get("images") == 1)
+        return bool((self.hy4 or self.inkling or getattr(self, "family", None) == "glimmer") and (getattr(self.engine, "info", None) or {}).get("images") == 1)
 
     def inkling_default_budget(self, effort) -> int:
         """Inkling's default thinking budget at a level: STRATA_INKLING_THINKING_BUDGET (or the config's inkling_thinking_budget) names one number
@@ -5618,8 +5641,8 @@ class Service:
                                 self._vision_up()         # an elastic encoder is not running until a picture needs it
                                 self.vision.encode(src)
                         else:
-                            # Hy4-Flash in-process vision: validate readability without invoking a sidecar encoder
-                            Vision.normalize(src if isinstance(src, bytes) else Vision.load(src))
+                            # in-process vision: validate readability without invoking a sidecar encoder
+                            (Vision.checked if getattr(self, "family", None) == "glimmer" else Vision.normalize)(src if isinstance(src, bytes) else Vision.load(src))
                     except (ValueError, OSError, RuntimeError) as e:    # RuntimeError: the encoder did not start
                         why = str(e)
                 if why is not None:
@@ -5667,6 +5690,16 @@ class Service:
         had_images = bool(images)
         self.embeddings.hy4 = self._drop_hy4_images(getattr(self.embeddings, "hy4", None))
         self.embeddings.inkling = self._drop_hy4_images(getattr(self.embeddings, "inkling", None))      # an earlier pass of this request left its files: gone first
+        self.embeddings.glimmer = self._drop_hy4_images(getattr(self.embeddings, "glimmer", None))
+        if images and glimmer and self.vision is None:                # Muse-Glimmer (--mmproj): its engine reads the picture files as well
+            if not self.has_vision():
+                raise ValueError("this Muse-Glimmer engine was started without --mmproj, so it cannot read images")
+            if self.offline and any(src.startswith(("http://", "https://")) for src in images):
+                raise ValueError("offline mode cannot download an image URL; send a data: image instead")
+            self.embeddings.glimmer = hy4_kind.write_images(
+                images, lambda s: fetched[s] if s in fetched else Vision.load(s), Vision.checked, cancel,
+                folder=Path(tempfile.gettempdir()) / "strata-glimmer-images")
+            images = []
         if images and (self.hy4 or self.inkling):                     # Hy4-Flash / Inkling-2-Mini: in-process engine reads pictures directly (INFO images=1)
             kind_mod = inkling_kind if self.inkling else hy4_kind
             if (getattr(self.engine, "info", None) or {}).get("images") != 1:
@@ -5825,6 +5858,11 @@ class Service:
 
     PREFIX_END = "\u0001strata-prefix-end\u0001"          # marks where a message's shared part ends in the rendered prompt
 
+    def uncalled_tools(self, tools):
+        """The tools a request with tool_choice "none" still shows the model, though none can be called. Muse-Glimmer lists them in
+        front of the conversation, so a prompt without them shares nothing with the turns before and is read from the start."""
+        return tools if getattr(self, "family", None) == "glimmer" else None
+
     def resolve_prefix(self, spec, messages, tools, kwargs, ids, has_images=False) -> dict:
         """R1: `"strata_prefix"` marks the start of the prompt as a shared read-only prefix: a long document that many
         short questions follow.  Three ways to say where it ends: `{"messages": K}` (the first K messages), `{"message":
@@ -5928,6 +5966,7 @@ class Service:
             Path(path).unlink(missing_ok=True)
         self.embeddings.hy4 = self._drop_hy4_images(getattr(self.embeddings, "hy4", None))
         self.embeddings.inkling = self._drop_hy4_images(getattr(self.embeddings, "inkling", None))
+        self.embeddings.glimmer = self._drop_hy4_images(getattr(self.embeddings, "glimmer", None))
 
     @staticmethod
     def _drop_hy4_images(paths):
@@ -6120,12 +6159,15 @@ class Service:
         inkling_images = getattr(self.embeddings, "inkling", None)         # Inkling-2-Mini: the picture files of this request
         if inkling_images:
             sampling = {**(sampling or {}), "strata_inkling_images": list(inkling_images)}
+        glimmer_images = getattr(self.embeddings, "glimmer", None)         # Muse-Glimmer: the same (never a client's own paths)
+        if glimmer_images or "strata_glimmer_images" in (sampling or {}):
+            sampling = {**(sampling or {}), "strata_glimmer_images": list(glimmer_images or [])}
         # Only a DONE line replaces engine.last, so a request that died, errored or was disconnected must not have
         # the PREVIOUS request's decode figures recorded as its own: each pass keeps its own DONE (a segment) if
         # one arrived.  A reasoning-budget continuation is another native generation, not another API request,
         # so the generated reasoning must not become this request's cached input (#615).
         segments = []
-        image_prompt_tokens = 0                         # Inkling pictures: the prompt the engine read, with the pictures' tokens
+        image_prompt_tokens = 0                         # Inkling and Glimmer pictures: the prompt the engine read, with the pictures' tokens
         timed_out = False
         trace = getattr(self.request_trace, "record", None)
         waiting = time.perf_counter()
@@ -6604,8 +6646,8 @@ class Service:
                             pcie_share = round(last["offloaded"] / routed, 3) \
                                 if last.get("offloaded") is not None and routed else None
                             seen = 0 if admission_rejected else prompt_tokens_seen(len(ids), last)   # #471: < len(ids) when cancelled mid-read; #3040
-                            if inkling_images and not admission_rejected and finish != "cancel":
-                                # Inkling's pictures are ONE placeholder id each in `ids`; the engine expands them to the picture's tokens and its DONE line
+                            if (inkling_images or glimmer_images) and not admission_rejected and finish != "cancel":
+                                # These pictures are ONE placeholder id each in `ids`; the engine expands them to the picture's tokens and its DONE line
                                 # counts those (the prompt it really read): that is the prompt_tokens a client is told
                                 image_prompt_tokens = int(last.get("prompt_tokens") or 0)
                             self.history.append({
@@ -8350,8 +8392,9 @@ def make_handler(svc: Service):
             messages, tools, kw = openai_to_messages(req)
             require_messages(messages)                # an empty conversation is a 400, as OpenAI answers it, not a reply to nothing
             self._no_local_images(messages)
+            shown = None
             if tool_choice_of(req.get("tool_choice"))[0] == "none":   # as the Responses route: no tools are offered
-                tools = None
+                shown, tools = svc.uncalled_tools(tools), None
             force = svc.force_text(forced_call(req.get("tool_choice"), tools))      # a bad value is a 400 before anything is sent
             messages, validator = prepare_format(req.get("response_format"), messages, with_tools=bool(tools))
             if validator is not None and req.get("strata_mcp"):
@@ -8389,7 +8432,7 @@ def make_handler(svc: Service):
                 svc.mcp.wait(10)                                  # servers still starting (only right after start)
                 extra = svc.mcp.template_tools(exclude=own)       # the request's own tools win a name clash
                 use_mcp = bool(extra)
-                tools = (tools or []) + extra or None
+                tools, shown = (tools or []) + extra or None, None
             if force and use_mcp:
                 raise ValueError("a forced tool_choice with MCP tools is not supported")
             svc.reasoning_budget(req)                         # a bad value is a 400 before anything is sent
@@ -8397,7 +8440,7 @@ def make_handler(svc: Service):
             check_request_sampling(req)                       # ... and a sampling field of the wrong type
             cancel = threading.Event()
             self._watch_client(cancel)                       # #430 #431 (#1999: before prepare, which can take long)
-            ids, thinking, max_new = svc.prepare(messages, tools, kw, max_new, force=force, req=req, cancel=cancel)
+            ids, thinking, max_new = svc.prepare(messages, shown or tools, kw, max_new, force=force, req=req, cancel=cancel)
             _debug_req("openai", req, messages, tools, max_new, thinking, len(ids))
             run = run_with_mcp(svc, svc.mcp, messages, tools, kw, ids, thinking, max_new, max_req, req, cancel,
                                {t["name"] for t in extra}) if use_mcp else None
@@ -8635,6 +8678,8 @@ def make_handler(svc: Service):
             # #924 (opt-in): a Codex compaction request is rendered with its conversation's tools, so its prompt
             # starts as the cached one did; the parser and the response keep the request's own tools
             shown = responses_api.prompt_tools(req, tools) if svc.codex_compaction_cache else tools
+            if tools is None and tool_choice_of(req.get("tool_choice"))[0] == "none":
+                shown = svc.uncalled_tools(responses_api.request_tools({**req, "tool_choice": "auto"})[0]) or shown
             try:
                 try:
                     ids, thinking, max_new = svc.prepare(messages, shown, kw, int(req.get("max_output_tokens") or 0), force=force,
@@ -8683,7 +8728,8 @@ def make_handler(svc: Service):
             self._no_local_images(messages)
             callable_tools, deferred = anthropic_tools(req)     # #4663: the deferred tools are callable, unlisted
             if tool_choice_of(req.get("tool_choice"))[0] == "none":   # Anthropic's {"type": "none"}: no tools offered
-                tools = callable_tools = None
+                tools, callable_tools = svc.uncalled_tools(tools), None
+                deferred = deferred and not tools
             force = svc.force_text(forced_call(req.get("tool_choice"), tools, callable_tools))   # "any" / {"type": "tool", "name": N}
             max_new = token_limit(req.get("max_tokens"), "max_tokens") or 0   # 0/-1: the rest of the context
             svc.reasoning_budget(req)                         # a bad value is a 400 before anything is sent

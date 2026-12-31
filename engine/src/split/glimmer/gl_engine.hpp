@@ -18,6 +18,7 @@
 
 #include "gl_config.hpp"
 #include "gl_draft.hpp"
+#include "gl_kv_cache.hpp"
 #include "gl_model.hpp"
 
 namespace fnx::gl {
@@ -71,6 +72,19 @@ enum class KvMode {
     Q8Full = 1, // Meta muse-inference hybrid KV: FP16 on 39 SWA layers, Q8 on 13 full-attention layers
 };
 
+// A picture at the prompt's positions [at, at + n). The tokens there are ids past the vocabulary that tell this picture from
+// others: they decide what a later prompt shares with this one. `rows` gives its embeddings, [n, N], and is only called when some of
+// them have to be read.
+struct ImageRows {
+    int at = 0, n = 0;
+    std::function<const float*()> rows;
+};
+struct PromptOptions {
+    bool logits = true;             // of the last token
+    bool reuse  = true;             // false: reads the whole prompt
+    std::vector<ImageRows> images;
+};
+
 class GlEngine {
 public:
     GlEngine(GlModel& model, int max_ctx, KvMode kv_mode = KvMode::Fp16);
@@ -82,14 +96,18 @@ public:
     void reset();
     void sync();
 
-    // Evaluate prompt tokens with prefix reuse. Returns the reused token count, which may be below the shared prefix when the
-    // drafter's or SWA layers' windows do not reach back that far.
+    // Host memory for KV rows (gl_kv_cache.hpp); 0, the default, keeps none. Conversations shorter than `min_tokens` are not parked.
+    void set_conversation_cache(size_t bytes, int min_tokens) { store_.set_budget(bytes); park_min_ = min_tokens; }
+    void clear_conversation_cache() { store_.clear(); }
+
+    // Evaluate prompt tokens with prefix reuse. Returns the reused token count, which may be below the shared prefix when neither the
+    // cards nor the checkpoints hold the SWA layers' window there.
     // on_progress(done, total): first with the reused prefix, then after every chunk.
     int eval_prompt(const std::vector<int>& tokens,
                     const std::atomic<bool>& cancel_flag,
                     const std::function<void(int, int)>& on_progress,
                     int* out_processed = nullptr,
-                    bool compute_logits = true);
+                    const PromptOptions& options = {});
 
     // Forward a single token at current pos_ (advances pos_ and ingests DFlash tap if enabled).
     const float* forward_one(int token_id, bool compute_logits);
@@ -157,6 +175,8 @@ private:
     SwaWindow   swa_kv_;     // the positions the target's 39 SWA KV caches hold
     DraftWindow df_kv_;      // the positions the drafter's KV caches hold
     std::vector<int> history_;
+    KvStore store_;
+    int     park_min_ = 0;
     mutable std::vector<float> sample_buf_;
     mutable std::vector<int32_t> pen_counts_;
 
@@ -242,13 +262,21 @@ private:
     void check_peer_err() const;
     void recover();
     void require_finite(int rows);
+    enum class KvPart { Swa, Full, Draft };
+    template <class F> void each_kv_array(int c, KvPart part, F&& f) const;
+    void copy_kv(KvPart part, int row, int rows, const KvSpan& host, bool to_host);
+    KvSpan save_kv(KvPart part, int first, int end);
+    size_t kv_bytes(KvPart part, int rows) const;
+    void save_checkpoints(int new_base);
+    void park_live();
+    int  resume_prompt(const std::vector<int>& tokens, int limit);
     void make_swa_room(int rows);
     void make_draft_room(int rows);
     void allreduce(int c, float* d_buf, int n_elems);
     void allreduce_on(int c, cudaStream_t stream, float* d_buf, int n_elems, bool half = false);
     void host_allreduce(int c, float* d_buf, int n_elems);
     void finish_job(int c);
-    void load_embeddings(const int32_t* tokens, int rows);
+    void load_embeddings(const int32_t* tokens, int rows, const std::vector<ImageRows>& images = {});
     struct Proj { const GlMatrix* m; float* out; };
     void project(int c, const float* x, int rows, bool same_x, std::initializer_list<Proj> ps);
     void* peer_slot(int c, const GlMatrix& m) const;

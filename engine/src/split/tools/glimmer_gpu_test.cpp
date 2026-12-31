@@ -1,6 +1,6 @@
 // Muse-Glimmer engine against reference logits, on the real cards and the real weights.
 //
-//   split_glimmer_gpu_test <model.gguf> <dflash.gguf|-> <ids.txt> <ref.bin|-> [max_ctx]
+//   split_glimmer_gpu_test <model.gguf> <dflash.gguf|-> <ids.txt> <ref.bin|-> [max_ctx] [fp16|q8]
 //
 // ids.txt: prompt token ids. ref.bin: float32 [K, VOCAB], the reference's logits for the last K prompt positions (llama.cpp's
 // muse-glimmer graph). Checks, each printed with its numbers; the exit code is the number of failed checks:
@@ -9,7 +9,9 @@
 //   single   the last 8 tokens through forward_one after a rewind: the last row
 //   times    ms per decode part at the end of the prompt, median of 15
 //   rewind   300 tokens of other text after the prompt, then the prompt again: the last row, and how much was reused
-//   window   the drafts behind a text whose rows were moved inside the drafter's caches, or were gone and read again
+//   window   the drafts behind a text whose rows were moved inside the drafter's caches, and going back past them
+//   back     going back past the target's sliding window, with a checkpoint in host memory
+//   parked   another conversation in between, and back to the first one from host memory
 #include <algorithm>
 #include <atomic>
 #include <chrono>
@@ -54,7 +56,7 @@ Cmp compare(const float* ref, const float* got) {
 }  // namespace
 
 int main(int argc, char** argv) {
-    if (argc < 5) { std::fprintf(stderr, "usage: %s model dflash|- ids ref|- [max_ctx]\n", argv[0]); return 2; }
+    if (argc < 5) { std::fprintf(stderr, "usage: %s model dflash|- ids ref|- [max_ctx] [fp16|q8]\n", argv[0]); return 2; }
     std::vector<int> ids;
     { std::ifstream f(argv[3]); int t; while (f >> t) ids.push_back(t); }
     std::vector<float> ref;
@@ -69,7 +71,7 @@ int main(int argc, char** argv) {
     int devs[NCARD];
     for (int c = 0; c < NCARD; ++c) devs[c] = c;
     GlModel model(argv[1], devs, std::string(argv[2]) == "-" ? "" : argv[2]);
-    GlEngine eng(model, ctx);
+    GlEngine eng(model, ctx, argc > 6 && std::string(argv[6]) == "q8" ? KvMode::Q8Full : KvMode::Fp16);
     std::atomic<bool> cancel{false};
     int failed = 0;
     auto check = [&](const char* name, bool ok) { std::printf("%-8s %s\n", name, ok ? "ok" : "FAILED"); failed += !ok; };
@@ -165,31 +167,67 @@ int main(int argc, char** argv) {
     }
     const int df_rows = eng.has_dflash() ? df_kv_rows(eng.draft_window(), ctx) : 0;
     if (n >= 600 && df_rows && ctx >= df_rows + 6000) {
-        // A context longer than the drafter's caches. The drafts behind a text are the same whether its rows were moved or not, and
-        // whether the prompt came back to it with its rows still there or gone.
+        // A context longer than the drafter's caches. The drafts behind a text are the same whether its rows were moved or not. Going
+        // back past them costs the target nothing.
         std::vector<int> all;
         for (int i = 0; i < df_rows + 5000; ++i) all.push_back(ids[(size_t) ((i + i / n) % n)]);
         const auto drafts_behind = [&](int len) {
             const int reused = eng.eval_prompt({all.begin(), all.begin() + len}, cancel, nullptr);
             return std::pair{reused, eng.draft_propose(ids[0])};
         };
-        const auto differ = [](const DraftTable& a, const DraftTable& b) {      // candidates of a that b lacks
-            int d = 0;
-            for (int r = 0; r < DF_DRAFT_K; ++r) for (int id : a.id[r]) d += std::find(std::begin(b.id[r]), std::end(b.id[r]), id) == std::end(b.id[r]);
-            return d;
-        };
-        const int near = df_rows - 100, far = 5000;
-        eng.reset();
-        const DraftTable far_plain = drafts_behind(far).second;
+        const int near = df_rows - 100, far = 1000;
         eng.reset();
         const DraftTable near_plain = drafts_behind(near).second;
         eng.reset();
         drafts_behind((int) all.size());
         const auto [near_reused, near_moved] = drafts_behind(near);
-        const auto [far_reused, far_again]   = drafts_behind(far);
-        const int dn = differ(near_plain, near_moved), df = differ(far_plain, far_again);
-        std::printf("window   back to %d: reused %d, %d of %d candidates missing; back to %d: reused %d, %d missing\n", near, near_reused, dn, DF_DRAFT_K * DF_SEL_TOPK, far, far_reused, df);
-        check("window", near_reused == near - 1 && far_reused < far - 1 && far_reused >= far - 1 - eng.draft_window() - 15 && dn <= 8 && df <= 8);
+        const int far_reused = drafts_behind(far).first;
+        int dn = 0;      // candidates of one table that the other lacks
+        for (int r = 0; r < DF_DRAFT_K; ++r)
+            for (int id : near_plain.id[r]) dn += std::find(std::begin(near_moved.id[r]), std::end(near_moved.id[r]), id) == std::end(near_moved.id[r]);
+        std::printf("window   back to %d: reused %d, %d of %d candidates missing; back to %d: reused %d\n", near, near_reused, dn, DF_DRAFT_K * DF_SEL_TOPK, far, far_reused);
+        check("window", near_reused == near - 1 && dn <= 8 && far_reused == ((far - 1) & ~15));
+    }
+    const int swa_rows = swa_kv_rows(model.arch().sliding_window, ctx);
+    if (n >= 600 && ctx >= swa_rows + 20000) {
+        const auto text = [&](int len, int step) {
+            std::vector<int> t;
+            for (int i = 0; i < len; ++i) t.push_back(ids[(size_t) (((long long) i * step + i / n) % n)]);
+            return t;
+        };
+        const std::vector<int> a = text(swa_rows + 19000, 1), b = text(12000, 7);
+        const std::vector<int> early(a.begin(), a.begin() + 20000);      // the cards have dropped its window once they hold a
+        const auto same = [&](const std::vector<float>& want) { const Cmp c = compare(want.data(), eng.last_logits()); std::printf("         kl=%.6f max_abs=%.3f\n", c.kl, c.max_abs); return c.kl < 0.01; };
+        const auto logits = [&] { return std::vector<float>(eng.last_logits(), eng.last_logits() + VOCAB); };
+        eng.reset();
+        prompt(early);
+        const std::vector<float> want_early = logits();
+        eng.reset();
+        prompt(a);
+        const std::vector<float> want_a = logits();
+        check("back", prompt(early) == 0 && same(want_early));                    // without host memory it starts over
+
+        eng.set_conversation_cache((size_t) 16 << 30, 1024);
+        eng.reset();
+        prompt(a);
+        const DraftTable drafts_a = eng.has_dflash() ? eng.draft_propose(ids[0]) : DraftTable{};
+        check("back", prompt(early) == 2 * CHECKPOINT_EVERY && same(want_early));
+        prompt(a);
+        prompt(b);
+        std::vector<int> next = a;
+        check("parked", prompt(next) == (int) a.size() - 1 && same(want_a));
+        if (eng.has_dflash()) {
+            const DraftTable& d = eng.draft_propose(ids[0]);
+            int missing = 0;
+            for (int r = 0; r < DF_DRAFT_K; ++r) for (int id : drafts_a.id[r]) missing += std::find(std::begin(d.id[r]), std::end(d.id[r]), id) == std::end(d.id[r]);
+            std::printf("parked   %d of %d candidates missing\n", missing, DF_DRAFT_K * DF_SEL_TOPK);
+            check("parked", missing <= 8);
+        }
+        check("parked", prompt(b) == (int) b.size() - 1);
+        check("parked", prompt(early) == 2 * CHECKPOINT_EVERY && same(want_early));      // the checkpoints came along
+        eng.reset();
+        eng.clear_conversation_cache();
+        eng.set_conversation_cache(0, 0);
     }
     if (n > 16 && eng.can_verify_alternatives()) {
         // Trees of drafts: a small one with a branch that goes on, and one of MAX_VERIFY_B rows. Every row, and the row behind a committed path

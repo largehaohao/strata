@@ -106,16 +106,17 @@ inline int df_kv_rows(int window, int max_ctx) {
 }
 
 // Rows of the target's 39 sliding-window (SWA) KV caches: the last ones of a longer context, which saves about 4.3 GiB per card at
-// 262K. A prompt can go back SWA_KV_FREE tokens for free. The drafter may then read its own window (`draft_window`) again, and the
-// target the same tokens with it, so that window comes on top.
+// 262K. A prompt can go back SWA_KV_FREE tokens for free.
 constexpr int SWA_KV_FREE  = 20480;
 constexpr int SWA_KV_SHIFT = 2048;      // rows dropped at a time, at least
 constexpr int SWA_KV_SPARE = SWA_KV_FREE + SWA_KV_SHIFT + MAX_VERIFY_B + 16;
 static_assert(SWA_KV_SPARE % 16 == 0 && SWA_KV_SHIFT % 16 == 0 && SWA_KV_SPARE >= PREFILL_CHUNK + MAX_VERIFY_B + 16);
-inline int swa_kv_rows(int window, int max_ctx, int draft_window = 0) {
+inline int swa_kv_rows(int window, int max_ctx) {
     const int all = kv_rows(max_ctx);
-    return window > 0 && window < all ? std::min(((window + draft_window + 15) & ~15) + SWA_KV_SPARE, all) : all;
+    return window > 0 && window < all ? std::min(((window + 15) & ~15) + SWA_KV_SPARE, all) : all;
 }
+// The first position whose SWA rows a prompt needs to go on at `at`, or up to 15 tokens before it (DraftWindow::resume).
+inline int swa_first(int at, int window) { return std::max(0, (at & ~15) - window); }
 
 // The drafter's cache as a window on the positions: row 0 holds position `base`, a multiple of 16.
 struct DraftWindow {
@@ -127,16 +128,14 @@ struct DraftWindow {
         const int over = pos + n - base - rows;
         return over <= 0 ? 0 : std::max(DF_KV_SHIFT, (over + 15) & ~15);
     }
-    // A prompt shares `reused` tokens with the last one. Returns where it has to start, so that the drafter finds its window.
-    int go_back(int reused, int window) {
-        const int first = std::max(0, reused - window);
-        return base <= first ? reused : base = first & ~15;
-    }
+    // The prompt goes on at `at`. Returns where both models start. The drafter makes do with the rows it still has, or starts empty at
+    // a multiple of 16: its drafts are worse until its window has filled again, but reading that window again would take the target too.
+    int resume(int at) { return base <= at ? at : base = at & ~15; }
 };
 
 // The target's SWA caches as a shiftable window: row 0 holds position `base` (multiple of 16).
-// Unlike the drafter (which only attends after prefill), target SWA layers attend during prefill, so resuming at `reused`
-// requires all keys in [max(0, reused - window), reused) to still be resident; otherwise it cleanly restarts from 0.
+// Unlike the drafter (which only attends after prefill), target SWA layers attend during prefill, so a prompt can go on at `at` only
+// while their whole window in front of it is there.
 struct SwaWindow {
     int rows = 0;
     int base = 0;
@@ -145,23 +144,8 @@ struct SwaWindow {
         const int over = pos + n - base - rows;
         return over <= 0 ? 0 : std::max(SWA_KV_SHIFT, (over + 15) & ~15);
     }
-    int go_back(int reused, int window) {
-        const int first = std::max(0, reused - window);
-        if (base == 0 || base <= first) return reused;
-        base = 0;
-        return 0;
-    }
+    bool holds(int at, int window) const { return base <= swa_first(at, window); }
 };
-
-// A prompt shares `reused` tokens with the last one. Returns where both models have to start: where the drafter reads its window
-// again, the target reads the same tokens with it, and without the target's keys both start from 0. The drafter is asked once: it
-// starts at the front of its window, so asking again from there would go back one more window each time. `df` is null without one.
-inline int go_back(DraftWindow* df, int df_window, SwaWindow& swa, int swa_window, int reused) {
-    if (df) reused = df->go_back(reused, df_window);
-    reused = swa.go_back(reused, swa_window);
-    if (df && reused == 0) df->go_back(0, df_window);
-    return reused;
-}
 
 // What the drafter proposes: 16 candidates for each of the 15 positions behind the anchor. score[r][i][j]: the log-probability, up
 // to a constant, of candidate j at position r behind candidate i of the position before (position 0: behind the anchor, i = 0).

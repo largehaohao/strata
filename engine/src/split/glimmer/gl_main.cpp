@@ -6,12 +6,14 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cctype>
 #include <chrono>
 #include <cmath>
 #include <csignal>
 #include <cstdio>
 #include <cstdlib>
 #include <iostream>
+#include <memory>
 #include <mutex>
 #include <sstream>
 #include <stdexcept>
@@ -22,6 +24,7 @@
 #include "gl_config.hpp"
 #include "gl_draft.hpp"
 #include "gl_engine.hpp"
+#include "gl_images.hpp"
 #include "gl_model.hpp"
 
 namespace {
@@ -43,6 +46,9 @@ struct CliArgs {
     bool no_dflash      = false;
     bool dflash_stats   = false;
     fnx::gl::KvMode kv_mode = fnx::gl::KvMode::Fp16;
+    long long conversation_cache_mib = 0;
+    int  conversation_cache_min_tokens = 1024;
+    std::string mmproj;
     std::vector<int> eos_ids;
 };
 
@@ -94,16 +100,24 @@ CliArgs parse_cli(int argc, char** argv) {
             if (a.max_ctx < 256) throw std::runtime_error("--max-context must be >= 256");
         } else if (k == "--eos-ids") {
             parse_eos_list(need("--eos-ids"), a.eos_ids);
+        } else if (k == "--conversation-cache-mib") {
+            a.conversation_cache_mib = std::max(0LL, std::stoll(need(k.c_str())));
+        } else if (k == "--conversation-cache-min-tokens") {
+            a.conversation_cache_min_tokens = std::max(0, std::stoi(need(k.c_str())));
+        } else if (k == "--mmproj") {
+            a.mmproj = need(k.c_str());
         } else if (k == "--batch" || k == "--lookup" || k == "--draft-vocab" ||
                    k == "--draft-tap" || k == "--spec" || k == "--spec-min-p" ||
-                   k == "--conversation-cache-mib" || k == "--spec-long-ctx" || k == "--vision" || k == "--layer-split") {
+                   k == "--spec-long-ctx" || k == "--vision" || k == "--layer-split") {
             if (i + 1 < argc && argv[i + 1][0] != '-') ++i;
         } else if (k == "--help" || k == "-h") {
             std::printf(
                 "strata-split-glimmer-%d (Muse-Glimmer-1.5-30B TP%d + DFlash-2)\n"
                 "Usage: strata-split-glimmer-%d --serve --native <model.gguf> [--dflash <dflash.gguf>]\n"
                 "       [--max-context 131072] [--kv fp16|q8] [--dflash-n-draft 1..15] [--dflash-stats]\n"
-                "       [--eos-ids 200001,200008]\n",
+                "       [--eos-ids 200001,200008]\n"
+                "       [--conversation-cache-mib 0] [--conversation-cache-min-tokens 1024]\n"
+                "       [--mmproj <mmproj.gguf>]\n",
                 fnx::gl::NCARD, fnx::gl::NCARD, fnx::gl::NCARD);
             std::exit(0);
         } else if (!k.empty() && k[0] != '-' && a.gguf.empty()) {
@@ -125,7 +139,22 @@ struct GenReq {
     int  dflash_n_draft = 0; // 0 = use CLI default
     fnx::gl::SampleParams sp;
     std::vector<int> ids;
+    std::vector<std::string> images;   // files, in prompt order
 };
+
+// A path on the GEN line: spaces are %20 and percent signs %25.
+std::string decode_path(const std::string& text) {
+    std::string out;
+    for (size_t i = 0; i < text.size(); ++i) {
+        if (text[i] == '%' && i + 2 < text.size() && std::isxdigit((unsigned char) text[i + 1]) && std::isxdigit((unsigned char) text[i + 2])) {
+            out += (char) std::stoi(text.substr(i + 1, 2), nullptr, 16);
+            i += 2;
+        } else {
+            out += text[i];
+        }
+    }
+    return out;
+}
 
 void parse_id_token(const std::string& tok, std::vector<int>& out) {
     size_t start = 0;
@@ -167,6 +196,7 @@ GenReq parse_gen(const std::string& line, int max_ctx) {
             else if (k == "seed") r.sp.seed = std::stoull(v);
             else if (k == "prefill") r.prefill_only = (v != "0" && v != "false");
             else if (k == "ignore_eos") r.ignore_eos = (v != "0" && v != "false");
+            else if (k == "image") r.images.push_back(decode_path(v));
             else if (k == "cache_prompt") r.cache_prompt = (v != "0" && v != "false");
             else if (k == "dflash_n_draft" || k == "spec_k") {
                 const int d = std::stoi(v);
@@ -235,6 +265,9 @@ int main(int argc, char** argv) {
 
         fnx::gl::GlModel model(args.gguf, devs, args.dflash_gguf);
         fnx::gl::GlEngine engine(model, args.max_ctx, args.kv_mode);
+        engine.set_conversation_cache((size_t) args.conversation_cache_mib << 20, args.conversation_cache_min_tokens);
+        std::unique_ptr<fnx::gl::ImageEncoder> pictures;
+        if (!args.mmproj.empty()) pictures = std::make_unique<fnx::gl::ImageEncoder>(args.mmproj, fnx::gl::N);
         fnx::gl::DraftHints hints;
 
         std::vector<int> eos = args.eos_ids;
@@ -256,6 +289,8 @@ int main(int argc, char** argv) {
             " kv=" + std::string(kv_str) +
             " arch=muse-glimmer cards=" + std::to_string(fnx::gl::NCARD) +
             " max_context=" + std::to_string(args.max_ctx) +
+            (args.conversation_cache_mib > 0 ? " conversation_cache_mib=" + std::to_string(args.conversation_cache_mib) : "") +
+            (pictures ? " images=1" : "") +
             " vocab=" + std::to_string(model.vocab_size()) +
             " eos=" + std::to_string(model.eos_id()));
         say("READY " + std::to_string(args.max_ctx) + " stop");
@@ -285,6 +320,7 @@ int main(int argc, char** argv) {
                 try {
                     engine.sync();
                     engine.reset();
+                    engine.clear_conversation_cache();
                     hints.reset();
                 } catch (const fnx::gl::GpuError& e) {
                     exit_gpu_fatal(e.what());
@@ -328,11 +364,6 @@ int main(int argc, char** argv) {
                             say("ERR empty prompt");
                             return;
                         }
-                        if ((int) req.ids.size() > engine.max_ctx()) {
-                            say("ERR prompt length " + std::to_string(req.ids.size()) +
-                                " exceeds max_context=" + std::to_string(engine.max_ctx()));
-                            return;
-                        }
                         const int vocab = model.vocab_size();
                         for (int id : req.ids) {
                             if (id < 0 || id >= vocab) {
@@ -341,16 +372,37 @@ int main(int argc, char** argv) {
                                 return;
                             }
                         }
+                        if (!req.images.empty() && !pictures) {
+                            say("ERR this engine was started without --mmproj, so it cannot read images");
+                            return;
+                        }
+                        const auto t0 = std::chrono::steady_clock::now();
+                        std::vector<fnx::gl::Picture> shown(req.images.size());
+                        for (size_t i = 0; i < shown.size(); ++i) {
+                            if (pictures->open(req.images[i], cancel, shown[i])) continue;
+                            say(format_done(0, 0, 0.0, 0.0, "cancel", 0));
+                            return;
+                        }
+                        std::vector<int> at;
+                        const std::vector<int> prompt = shown.empty() ? req.ids : fnx::gl::place_pictures(req.ids, shown, vocab, at);
+                        if ((int) prompt.size() > engine.max_ctx()) {
+                            say("ERR prompt length " + std::to_string(prompt.size()) +
+                                " exceeds max_context=" + std::to_string(engine.max_ctx()));
+                            return;
+                        }
                         if (!req.cache_prompt) {
                             engine.sync();
-                            engine.reset();
                             hints.reset();
                         }
+                        fnx::gl::PromptOptions how;
+                        how.logits = !req.prefill_only;
+                        how.reuse  = req.cache_prompt;
+                        for (size_t i = 0; i < shown.size(); ++i)
+                            how.images.push_back({at[i], shown[i].n, [&, i] { return pictures->rows(shown[i]); }});
 
-                        const auto t0 = std::chrono::steady_clock::now();
                         int resumed = -1;
                         const int reused = engine.eval_prompt(
-                            req.ids, cancel,
+                            prompt, cancel,
                             [&](int done, int total) {
                                 if (resumed < 0) {   // the first call names the reused prefix, before any work
                                     resumed = done;
@@ -361,11 +413,11 @@ int main(int argc, char** argv) {
                                     std::chrono::steady_clock::now() - t0).count();
                                 say(format_pp(done, total, ms, done - resumed));
                             },
-                            &processed, !req.prefill_only);
+                            &processed, how);
                         const auto t1 = std::chrono::steady_clock::now();
                         prompt_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
 
-                        if (cancel.load(std::memory_order_acquire) || processed < (int) req.ids.size()) {
+                        if (cancel.load(std::memory_order_acquire) || processed < (int) prompt.size()) {
                             say(format_done(0, processed, prompt_ms, 0.0, "cancel", reused));
                             return;
                         }

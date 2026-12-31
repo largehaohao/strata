@@ -7,11 +7,15 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <memory>
+#include <numeric>
 #include <random>
 #include <vector>
 
 #include "gl_config.hpp"
 #include "gl_draft.hpp"
+#include "gl_images.hpp"
+#include "gl_kv_cache.hpp"
 
 namespace {
 
@@ -178,7 +182,8 @@ void test_fp16_bf16() {
     CHECK_NEAR(bf16_to_f32(0xC000u), -2.0f, 1e-6f);
 }
 
-// The drafter's cache through prompts, replies and rewinds: before every draft the rows of its window hold their positions.
+// The drafter's cache through prompts, replies and rewinds: before every draft the rows it sees hold their positions, a prompt never
+// goes back more than 15 tokens for it, and it has its whole window again after as many tokens.
 void test_draft_window() {
     using namespace fnx::gl;
     std::mt19937 rng(5);
@@ -186,7 +191,7 @@ void test_draft_window() {
         DraftWindow w;
         w.rows = df_kv_rows(window, ctx);
         std::vector<int> row((size_t) w.rows, -1);
-        int pos = 0, shifts = 0, restarts = 0, bad = 0;
+        int pos = 0, shifts = 0, restarts = 0, bad = 0, whole_from = 0;
         const auto room = [&](int n) {
             const int by = w.shift_for(pos, n);
             if (by) { std::copy(row.begin() + by, row.end(), row.begin()); w.base += by; ++shifts; }
@@ -198,15 +203,17 @@ void test_draft_window() {
         };
         for (int turn = 0; turn < 300 && !bad; ++turn) {
             const int shared = turn % 7 == 0 ? 0 : turn % 3 == 0 ? (int) (rng() % (unsigned) (pos + 1)) : std::max(0, pos - (int) (rng() % 3000u));
-            const int start  = w.go_back(shared, window);
-            CHECK(start == shared || (start < shared && shared - start <= window + 15));
-            restarts += start < shared;
+            const int had = w.base, start = w.resume(shared);
+            CHECK(w.base == had ? had <= shared && start == shared : had > shared && start == (shared & ~15) && w.base == start);
+            restarts += w.base != had;
+            whole_from = w.base == 0 ? 0 : w.base + window;
             pos = start;
             const int total = std::min(ctx - 1, shared + 1 + (int) (rng() % 9000u));
             while (pos < total && !bad) store(std::min(PREFILL_CHUNK, total - pos));
             for (int step = 0; step < 200 && pos + DF_BLOCK_SIZE < ctx && !bad; ++step) {
                 room(DF_BLOCK_SIZE);
-                for (int p = std::max(0, pos + 1 - window); p < pos; ++p) bad += row[(size_t) (p - w.base)] != p;
+                bad += pos > whole_from && w.base > std::max(0, pos + 1 - window);
+                for (int p = std::max(w.base, pos + 1 - window); p < pos; ++p) bad += row[(size_t) (p - w.base)] != p;
                 std::fill_n(row.begin() + (pos - w.base), DF_BLOCK_SIZE, -1);      // the draft's own rows
                 store(1 + (int) (rng() % DF_BLOCK_SIZE));
             }
@@ -489,32 +496,117 @@ void test_swa_window() {
         pos += chunk;
     }
     CHECK(swa.base > 0);
-    // Rewind within the retained window stays exact.
-    const int ok_reused = swa.base + win + 128;
-    CHECK(swa.go_back(ok_reused, win) == ok_reused);
-    CHECK(swa.base > 0);
-    // Rewind past the shifted base resets cleanly to 0 rather than attending to dropped keys.
-    const int too_far = swa.base + win - 1;
-    DraftWindow df{df_kv_rows(2048, 262144), swa.base};
-    CHECK(go_back(&df, 2048, swa, win, too_far) == 0 && swa.base == 0 && df.base == 0);
+    // Going back within the rows that are there needs nothing; past them the layers cannot go on.
+    CHECK(swa.holds(swa.base + win + 128, win) && swa.holds(swa.base + win + 15, win) && swa.holds(swa.base + win, win));
+    CHECK(!swa.holds(swa.base + win - 1, win) && !swa.holds(0 + 16, win));
+    CHECK((SwaWindow{swa.rows, 0}.holds(5, win)));
 
-    // With a drafter: going back up to 20K tokens never starts over, wherever the text ends. The drafter reads its own window
-    // again, so the target needs its keys in front of that.
-    const int dwin = 8128, ctx = 262144;
+    // Going back up to 20K tokens never starts over, wherever the text ends.
+    const int ctx = 262144;
     for (int end = 45000; end < 45000 + 6000; end += 371) {
-        for (int back = 0; back <= 20480; back += 512) {
-            SwaWindow s{swa_kv_rows(win, ctx, dwin), 0};
-            DraftWindow d{df_kv_rows(dwin, ctx), 0};
-            for (int at = 0; at < end;) {
-                const int n = std::min(at < 40000 ? PREFILL_CHUNK : MAX_VERIFY_B, end - at);
-                s.base += s.shift_for(at, n);
-                d.base += d.shift_for(at, n);
-                at += n;
-            }
-            const int want = DraftWindow{d}.go_back(end - back, dwin);
-            CHECK(want > 0 && go_back(&d, dwin, s, win, end - back) == want);
+        SwaWindow s{swa_kv_rows(win, ctx), 0};
+        for (int at = 0; at < end;) {
+            const int n = std::min(at < 40000 ? PREFILL_CHUNK : MAX_VERIFY_B, end - at);
+            s.base += s.shift_for(at, n);
+            at += n;
         }
+        for (int back = 0; back <= 20480; back += 512) CHECK(s.holds(end - back, win));
     }
+}
+
+fnx::gl::KvSpan span(int first, int end, size_t card_bytes = 0) {
+    fnx::gl::KvSpan s;
+    s.first = first;
+    s.end   = end;
+    for (auto& c : s.card) c = fnx::gl::HostBytes(card_bytes);
+    return s;
+}
+std::shared_ptr<const fnx::gl::KvSpan> checkpoint(int first, int end, size_t card_bytes = 0) {
+    return std::make_shared<const fnx::gl::KvSpan>(span(first, end, card_bytes));
+}
+
+// Which place a prompt goes on at, and what stays in memory.
+void test_kv_store() {
+    using namespace fnx::gl;
+    const int win = 2048;
+    const std::vector<int> a = [] { std::vector<int> v(40000); std::iota(v.begin(), v.end(), 0); return v; }();
+
+    // Checkpoints: the last one in front of the shared text; the one behind a conversation serves every place its rows reach.
+    const SwaCheckpoints at{checkpoint(6144, 8192), checkpoint(14336, 16384), checkpoint(33856, 40000)};
+    CHECK(resume_from(at, 8191, win).at == 0 && resume_from(at, 8192, win).at == 8192 && resume_from(at, 16383, win).at == 8192);
+    CHECK(resume_from(at, 30000, win).at == 16384 && resume_from(at, 30000, win).swa == at[1]);
+    CHECK(resume_from(at, 33856 + win - 1, win).at == 16384 && resume_from(at, 33856 + win + 5, win).at == 33856 + win + 5);
+    CHECK(resume_from(at, 39999, win).at == 39999 && resume_from({}, 39999, win).at == 0);
+    CHECK(resume_from({checkpoint(0, 3008)}, 100, win).at == 100);      // a short conversation is there from its start
+
+    KvStore store;
+    CHECK(!store.on());
+    store.set_budget(4 * 2 * 1000);      // a quarter of it: 1000 bytes per card
+    for (int end = 8192; end <= 20 * 8192; end += 8192) store.add_checkpoint(checkpoint(end - win, end, 100));
+    CHECK(store.checkpoints().size() == 10);
+    int before = 0, widest = 0;
+    for (const auto& c : store.checkpoints()) { CHECK(c->end > before); widest = std::max(widest, c->end - before); before = c->end; }
+    CHECK(before == 20 * 8192 && widest <= 4 * 8192);
+    CHECK(store.has_checkpoint(before));
+    store.cut(before - 1);
+    CHECK(!store.has_checkpoint(before) && store.checkpoints().size() == 9);
+
+    const auto conversation = [&](std::vector<int> tokens, size_t card_bytes) {
+        Parked p;
+        const int end = ((int) tokens.size() + 15) & ~15;
+        p.tokens = std::move(tokens);
+        p.full   = span(0, end, card_bytes);
+        p.swa    = {checkpoint(std::max(0, end - win - PARK_SWA_SPARE), end)};
+        return p;
+    };
+    std::vector<int> b(a.begin(), a.begin() + 20000), c(a.begin(), a.begin() + 1000);
+    std::fill(b.begin() + 3000, b.end(), -1);
+    std::fill(c.begin() + 10, c.end(), -2);
+    store.clear();
+    store.park(conversation(a, 1500));
+    store.park(conversation(b, 1500));
+    CHECK(store.parked() == 2 && store.parked_bytes() == 6000);
+    CHECK(store.take(c, 999, win, SWITCH_MIN).conversation.tokens.empty() && store.parked() == 2);   // 10 shared tokens are not worth it
+    {
+        std::vector<int> next = b;
+        next.resize(25000, -3);
+        const KvStore::Hit hit = store.take(next, 24999, win, SWITCH_MIN);
+        CHECK(hit.conversation.tokens == b && hit.resume.at == 20000 && store.parked() == 1);
+        CHECK(store.take(next, 24999, win, 3000).conversation.tokens.empty());      // the other one shares 3000, not more
+    }
+    // Room: the one used longest ago goes, and what is larger than the budget is refused.
+    store.park(conversation(b, 1500));
+    store.park(conversation(c, 1500));
+    CHECK(store.parked() == 2 && store.evictions() == 1 && store.take(a, 39999, win, 3000).conversation.tokens.empty());
+    CHECK(!store.make_room(8001) && store.parked() == 2);
+    // An older state of a conversation goes, also when its last reply was dropped since; one that only begins alike stays.
+    std::vector<int> later(b.begin(), b.begin() + 19000);
+    later.resize(30000, -4);
+    store.drop_older(later, 500);
+    CHECK(store.parked() == 1);
+    CHECK(!worth_keeping(100000, 90000, 1024) && worth_keeping(100000, 8000, 1024) && !worth_keeping(900, 0, 1024) && !worth_keeping(0, 0, 0));
+}
+
+// Where pictures stand in the prompt the model reads.
+void test_place_pictures() {
+    using namespace fnx::gl;
+    const auto picture = [](uint64_t hash, int n) { Picture p; p.hash = hash; p.n = n; return p; };
+    std::vector<int> at;
+    const std::vector<int> bare = place_pictures({5, TOK_PATCH, 6, TOK_IMAGE, 7}, {picture(1, 3), picture(2, 4)}, VOCAB, at);
+    CHECK((at == std::vector<int>{2, 8}) && bare.size() == 3 + 2 * 2 + 7);
+    CHECK(bare[1] == TOK_IMAGE_START && bare[5] == TOK_IMAGE_END && bare[6] == 6 && bare[7] == TOK_IMAGE_START && bare[12] == TOK_IMAGE_END && bare[13] == 7);
+    CHECK(std::all_of(bare.begin() + 2, bare.begin() + 5, [](int id) { return id >= VOCAB; }));
+    CHECK(place_pictures({5, TOK_IMAGE_START, TOK_PATCH, TOK_IMAGE_END, 6, TOK_PATCH, 7}, {picture(1, 3), picture(2, 4)}, VOCAB, at) == bare);
+
+    // The same picture again shares its rows; another one shares none.
+    const std::vector<int> other = place_pictures({5, TOK_PATCH, 6, TOK_IMAGE, 7}, {picture(3, 3), picture(2, 4)}, VOCAB, at);
+    CHECK(shared_prefix(bare, other, 100) == 2 && other[8] == bare[8]);
+    CHECK(picture_id(1, 0, VOCAB) != picture_id(1, 1, VOCAB));
+    for (uint64_t h = 1; h < 1000; ++h) CHECK(picture_id(h * 0x123456789ABCDEFULL, (int) h, VOCAB) >= VOCAB);
+
+    bool refused = false;
+    try { place_pictures({5, TOK_PATCH}, {}, VOCAB, at); } catch (const std::runtime_error&) { refused = true; }
+    CHECK(refused);
 }
 
 }  // namespace
@@ -526,6 +618,8 @@ int main() {
     test_fp16_bf16();
     test_draft_window();
     test_swa_window();
+    test_kv_store();
+    test_place_pictures();
     test_weightless_rmsnorm();
     test_dequant_all_types();
     test_dflash_conv_math();
