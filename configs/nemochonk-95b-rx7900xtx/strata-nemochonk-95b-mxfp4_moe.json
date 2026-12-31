@@ -5,6 +5,8 @@
     "/home/john/models/nemochonk-95B-A7B/NemoChonk-Nano-95B-A7B-Preview-MXFP4_MOE.gguf",
     "--mtp",
     "/home/john/models/nemochonk-95B-A7B/mtp.gguf",
+    "--mmproj",
+    "/home/john/models/nemochonk-95B-A7B/mmproj-NemoChonk-Nano-95B-A7B-Preview-BF16.gguf",
     "--max-context",
     "262144",
     "--eos-ids",
