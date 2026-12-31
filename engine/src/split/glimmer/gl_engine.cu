@@ -1877,14 +1877,32 @@ void GlEngine::load_embeddings(const int32_t* tokens, int rows, const std::vecto
     const auto shown = [&](const ImageRows& im) { return im.at < pos_ + rows && im.at + im.n > pos_; };
     const bool text = std::none_of(images.begin(), images.end(), shown);
     job_raw_emb_ = text && model_.gather_q8_embeddings(tokens, rows, reinterpret_cast<uint8_t*>(host_emb_));
-    if (!job_raw_emb_) model_.lookup_embeddings(tokens, rows, host_emb_);
+    if (job_raw_emb_) return;
+    if (text) {
+        model_.lookup_embeddings(tokens, rows, host_emb_);
+        return;
+    }
+    // im.rows() is valid until the next picture's, so each picture's rows are copied before the next one is asked for.
+    std::vector<char> is_picture((size_t) rows, 0);
     for (const ImageRows& im : images) {
         if (!shown(im)) continue;
         const int from = std::max(im.at, pos_), to = std::min(im.at + im.n, pos_ + rows);
         const float* rows_of = im.rows();
         std::copy(rows_of + (size_t) (from - im.at) * N, rows_of + (size_t) (to - im.at) * N, host_emb_ + (size_t) (from - pos_) * N);
-        for (int p = from; p < to; ++p) apply_rms_norm_unit(host_emb_ + (size_t) (p - pos_) * N, N, model_.arch().rms_eps);
+        std::fill(is_picture.begin() + (from - pos_), is_picture.begin() + (to - pos_), char{1});
     }
+    const int workers = std::clamp((int) std::thread::hardware_concurrency() / 2, 1, 8);
+    std::vector<std::thread> pool;
+    const auto fill = [&](int w) {
+        for (int r = (int) ((int64_t) rows * w / workers); r < (int) ((int64_t) rows * (w + 1) / workers); ++r) {
+            float* row = host_emb_ + (size_t) r * N;
+            if (is_picture[(size_t) r]) apply_rms_norm_unit(row, N, model_.arch().rms_eps);
+            else model_.lookup_embeddings(tokens + r, 1, row);
+        }
+    };
+    for (int w = 1; w < workers; ++w) pool.emplace_back(fill, w);
+    fill(0);
+    for (std::thread& t : pool) t.join();
 }
 
 int GlEngine::eval_prompt(const std::vector<int>& tokens,

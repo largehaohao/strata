@@ -29,6 +29,7 @@ struct TowerMatrix {
     const void* key = nullptr;   // the weight's identity in the card cache
     int n_in = 0, n_out = 0;
     const float* bias = nullptr;
+    int type = 0;                // ggml type of the rows at `key`
 };
 
 struct TowerLayer {

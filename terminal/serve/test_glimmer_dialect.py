@@ -156,6 +156,15 @@ class GlimmerTests(unittest.TestCase):
         for bad in (png, big.getvalue()):
             with self.assertRaises(ValueError):
                 server.Vision.checked(bad)
+        # The history's pictures come again every turn: each is decoded once, and a bad one is refused every time.
+        with mock.patch.object(server.Vision, "_readable", set()), mock.patch("PIL.Image.open", wraps=Image.open) as opened:
+            fine = io.BytesIO()
+            Image.new("RGB", (5, 5), "blue").save(fine, format="PNG")
+            self.assertEqual({server.Vision.checked(fine.getvalue()) for _ in range(3)}, {fine.getvalue()})
+            self.assertEqual(opened.call_count, 1)
+            for _ in range(2):
+                with self.assertRaises(ValueError):
+                    server.Vision.checked(png)
         # A tool's picture that cannot be read becomes a note; one that can stays.
         good = "data:image/png;base64," + base64.b64encode(server.Vision.checked(gif.getvalue())).decode()
         broken = "data:image/png;base64," + base64.b64encode(png).decode()

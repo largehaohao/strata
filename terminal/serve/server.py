@@ -3467,6 +3467,8 @@ class Vision:
         im.save(out, format="PNG")
         return out.getvalue()
 
+    _readable: set[bytes] = set()      # hashes of the pictures checked() has decoded without an error
+
     @staticmethod
     def checked(data: bytes) -> bytes:
         """normalize() for the Muse-Glimmer engine, which decodes PNG, JPEG and BMP: a GIF becomes a PNG of its first frame, and
@@ -3477,11 +3479,17 @@ class Vision:
             from PIL import Image
         except ImportError:
             return data
+        seen = hashlib.sha256(data).digest()           # a client sends all pictures of the conversation again every turn
+        if seen in Vision._readable:
+            return data
         try:
             with Image.open(io.BytesIO(data), formats=PICTURE_FORMATS) as im:
                 size = im.size
                 if max(size) <= 8192 and size[0] * size[1] <= 16_000_000:
                     im.load()
+                    if len(Vision._readable) >= 4096:
+                        Vision._readable.clear()
+                    Vision._readable.add(seen)
                     return data
         except Exception as e:
             raise ValueError(f"the image could not be read ({e})") from None

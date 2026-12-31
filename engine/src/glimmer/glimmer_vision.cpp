@@ -1930,7 +1930,7 @@ bool GlimmerVision::encode_image_bytes_traced(const uint8_t* bytes, size_t n_byt
         std::unordered_map<const void*, const RawTensor*> tensors;
         const auto mat = [&](const RawTensor& w, const float* bias) {
             tensors[w.data] = &w;
-            return vision_cuda::TowerMatrix{w.data, w.n_in, w.n_out, bias};
+            return vision_cuda::TowerMatrix{w.data, w.n_in, w.n_out, bias, w.qtype};
         };
         std::vector<vision_cuda::TowerLayer> layers;
         for (const auto& lw : impl_->layers) {

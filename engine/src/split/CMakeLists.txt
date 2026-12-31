@@ -356,8 +356,8 @@ if(STRATA_BUILD_SPLIT_GLIMMER)
     endif()
   endif()
   if(_fnx_hip)
-    target_sources(strata_glimmer_vision PRIVATE ${_glv}/hip/glimmer_vision_hip.cu)
-    set_source_files_properties(${_glv}/hip/glimmer_vision_hip.cu PROPERTIES LANGUAGE HIP)
+    target_sources(strata_glimmer_vision PRIVATE ${_sp}/glimmer/gl_vision_hip.cu)   # includes ${_glv}/hip/glimmer_vision_hip.cu
+    set_source_files_properties(${_sp}/glimmer/gl_vision_hip.cu PROPERTIES LANGUAGE HIP)
     target_compile_definitions(strata_glimmer_vision PRIVATE STRATA_GLIMMER_HIP=1 STRATA_VISION_CUDA=1 STRATA_GLIMMER_HAS_HIPBLASLT=0 $<$<COMPILE_LANGUAGE:HIP>:STRATA_USE_HIP=1>)
     target_compile_options(strata_glimmer_vision PRIVATE $<$<COMPILE_LANGUAGE:HIP>:-Wno-unused-value>)
     target_link_libraries(strata_glimmer_vision PRIVATE hip::host)   # not strata_hip_runtime: its CUDA names clash with hip_bf16.h
