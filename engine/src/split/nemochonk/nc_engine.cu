@@ -2882,7 +2882,9 @@ void NcEngine::ensure_kv_mapped(int min_tokens) {
                     if (!st.kv_elastic[(size_t) a * 6 + k].ensure(bytes[(size_t) k])) return false;
                 }
             }
-            return true;
+            std::vector<ElasticBuf*> bufs;
+            for (auto& eb : st.kv_elastic) bufs.push_back(&eb);
+            return ElasticBuf::flush_remapped(bufs);
         };
         const size_t kv_need = kv_bytes_for(min_tokens);
         if (st.lent_buf.mapped_bytes() > 0) shrink_lent(c, kv_bytes_for(max_ctx_) - kv_need);
@@ -2945,6 +2947,10 @@ void NcEngine::grow_lent(int c) {
     const size_t target = std::min({kv_full - kv_need, mapped + room, host_experts}) / cs * cs;
     if (target <= mapped) return;
     (void) st.lent_buf.ensure(target);   // less than asked is fine
+    if (!ElasticBuf::flush_remapped({&st.lent_buf})) {
+        st.lent_buf.trim(mapped);
+        return;
+    }
     model_.resize_lent(c, (int) (st.lent_buf.mapped_bytes() / EXP_SLOT_BYTES));
     if (cudaMemGetInfo(&free_b, &total_b) == cudaSuccess) {
         cached_vram_free_[c].store(free_b, std::memory_order_relaxed);

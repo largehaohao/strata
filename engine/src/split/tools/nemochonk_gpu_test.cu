@@ -3724,6 +3724,87 @@ void test_kv_lending(bool bench) {
     unsetenv("FNX_PREFIX_CACHE");
 }
 
+// An unnamed control token that beats every other token is chosen on every path; once blocked, on none.
+void test_unnamed_control_ids_are_never_chosen() {
+    constexpr int MAX_CTX = 4096, BAD = 100;
+    int ndev = 0;
+    CK(cudaGetDeviceCount(&ndev));
+    if (ndev < 2) {
+        std::printf("  [SKIP] control tokens need 2 GPUs\n");
+        return;
+    }
+    static_assert(is_unnamed_control_id(BAD) && !is_unnamed_control_id(EOS_ID) && !is_unnamed_control_id(THINK_END_ID), "");
+    static_assert(is_unnamed_control_id(20) && is_unnamed_control_id(38) && is_unnamed_control_id(999) && !is_unnamed_control_id(1000), "");
+    SyntheticFixture fx(3000, 0, MAX_CTX);
+    NcEngine eng(*fx.model, MAX_CTX);
+    std::atomic<bool> cancel{false};
+    const std::vector<int> prompt = varied_prompt(80);
+    int32_t vtok[4] = {5, 6, 7, 8};
+    SampleParams cold, warm;
+    warm.temperature = 0.01f;
+    std::vector<float> row;
+    std::mt19937_64 rng(1);
+    auto start = [&] {
+        eng.reset();
+        eng.eval_prompt(prompt, cancel, nullptr, nullptr);
+    };
+    auto chosen = [&] {
+        std::vector<int> ids;
+        start();
+        const float* l = eng.forward_one(5, true);
+        row.assign(l, l + VOCAB);
+        ids.push_back(eng.sample(cold, eng.history(), rng));
+        ids.push_back(eng.sample(warm, eng.history(), rng));
+        start();
+        eng.verify_batch(vtok, 4, false);
+        ids.push_back(eng.verify_argmax(0));
+        eng.rollback_verify(1);
+        start();
+        eng.verify_batch(vtok, 4, true, &warm);
+        bool acc = false;
+        ids.push_back(eng.verify_sample_step(0, -1, warm, eng.pos(), rng, acc));
+        eng.rollback_verify(1);
+        start();
+        eng.verify_batch(vtok, 4, true);
+        const float* v = eng.verify_logits(0);
+        ids.push_back((int) (std::max_element(v, v + VOCAB, [](float a, float b) { return !(a >= b) && std::isfinite(b); }) - v));
+        eng.rollback_verify(1);
+        return ids;
+    };
+    (void) chosen();
+    const int best = (int) (std::max_element(row.begin(), row.end()) - row.begin());
+    assert(row[(size_t) best] > 0.0f);
+    const NcCardW& from = fx.model->card(best / VOCAB_CARD);
+    const NcCardW& card0 = fx.model->card(0);
+    std::vector<int8_t> q((size_t) N);
+    std::vector<uint16_t> d((size_t) (N / 32));
+    CK(cudaSetDevice(from.dev));
+    CK(cudaMemcpy(q.data(), from.output_w.q + (size_t) (best % VOCAB_CARD) * q.size(), q.size(), cudaMemcpyDeviceToHost));
+    CK(cudaMemcpy(d.data(), from.output_w.d + (size_t) (best % VOCAB_CARD) * d.size(), d.size() * 2, cudaMemcpyDeviceToHost));
+    for (auto& x : d) x = fp32_to_fp16_host(4.0f * fp16_to_fp32_host(x));   // the best token's row, four times as strong
+    CK(cudaSetDevice(card0.dev));
+    CK(cudaMemcpy(const_cast<int8_t*>(card0.output_w.q) + (size_t) BAD * q.size(), q.data(), q.size(), cudaMemcpyHostToDevice));
+    CK(cudaMemcpy(const_cast<uint16_t*>(card0.output_w.d) + (size_t) BAD * d.size(), d.data(), d.size() * 2, cudaMemcpyHostToDevice));
+    auto expect = [&](const char* what, bool bad) {
+        const std::vector<int> ids = chosen();
+        for (size_t i = 0; i < ids.size(); ++i) {
+            if (ids[i] >= 0 && ids[i] < VOCAB && (bad ? ids[i] == BAD : !is_unnamed_control_id(ids[i]))) continue;
+            std::fprintf(stderr, "  [FAIL] %s: path %zu chose token %d\n", what, i, ids[i]);
+            std::exit(1);
+        }
+    };
+    expect("before blocking", true);
+    NcModel::block_unnamed_control_ids(card0);
+    expect("after blocking", false);
+    for (int i = 0; i < VOCAB; ++i) {
+        if (std::isfinite(row[(size_t) i]) == is_unnamed_control_id(i)) {
+            std::fprintf(stderr, "  [FAIL] logit of token %d is %g\n", i, row[(size_t) i]);
+            std::exit(1);
+        }
+    }
+    std::printf("  [PASS] unnamed control tokens are never chosen (greedy, sampled, verify)\n");
+}
+
 // Another program fills card 0 while the engine runs. Lent experts make room and the reserve stays free. With nothing
 // lent, a long prompt ends with KvMemoryError and the engine goes on.
 void test_kv_on_a_full_card() {
@@ -3812,6 +3893,10 @@ int main(int argc, char** argv) {
             test_kv_on_a_full_card();
             return 0;
         }
+        if (std::string(argv[i]) == "--control-ids-only") {
+            test_unnamed_control_ids_are_never_chosen();
+            return 0;
+        }
         if (std::string(argv[i]) == "--checkpoint-only") {
             test_checkpoint_inside_a_pass();
             return 0;
@@ -3839,6 +3924,7 @@ int main(int argc, char** argv) {
         test_recovery_after_a_one_card_error(1);
         test_cards_agree_after_prefill();
         test_cache_save_and_cpu_stall();
+        test_unnamed_control_ids_are_never_chosen();
         test_kv_lending(false);
         test_kv_on_a_full_card();
     }

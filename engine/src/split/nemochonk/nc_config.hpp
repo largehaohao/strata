@@ -56,6 +56,13 @@ constexpr int EOS_ID      = 2;       // </s>
 constexpr int THINK_ID     = 34;     // [THINK]
 constexpr int THINK_END_ID = 35;     // [/THINK]
 
+// Tekken keeps the ids below 1000 for control tokens. The ones without a name (<SPECIAL_n>) are never part of a reply, and a reply
+// that has one drifts into more of them.
+constexpr int N_CONTROL_IDS = 1000;
+constexpr bool is_unnamed_control_id(int id) {
+    return id >= 0 && id < N_CONTROL_IDS && !(id <= 19 || id == 24 || id == 25 || (id >= 32 && id <= 37));
+}
+
 // MQA + Lightning Indexer (DSA) layers: 8 layers (3, 7, 12, 17, 22, 27, 32, 36)
 constexpr int N_HEAD      = 16;
 constexpr int N_KV        = 1;

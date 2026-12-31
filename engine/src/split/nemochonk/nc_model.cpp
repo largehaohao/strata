@@ -507,6 +507,17 @@ void NcModel::parse_arch(const fnx::Gguf& g) {
                  NL, arch_.n_attn_layers, arch_.n_gdp_layers, arch_.n_moe_layers, bos_id_, eos_id_);
 }
 
+void NcModel::block_unnamed_control_ids(const NcCardW& card0) {
+    static_assert(N_CONTROL_IDS <= VOCAB_CARD, "card 0 must hold all control tokens");
+    const std::vector<uint16_t> nan_row((size_t) (N / 32), (uint16_t) 0x7E00);   // fp16 NaN as the scale of each block
+    ck(cudaSetDevice(card0.dev), "cudaSetDevice(control ids)");
+    for (int id = 0; id < N_CONTROL_IDS; ++id) {
+        if (!is_unnamed_control_id(id)) continue;
+        ck(cudaMemcpy(const_cast<uint16_t*>(card0.output_w.d) + (size_t) id * nan_row.size(), nan_row.data(),
+                      nan_row.size() * sizeof(uint16_t), cudaMemcpyHostToDevice), "control ids");
+    }
+}
+
 void NcModel::load_card(int c, fnx::Stager& g, int max_ctx, fnx::Stager* mtp_g) {
     NcCardW& cw = cards_[c];
     ck(cudaSetDevice(cw.dev), "cudaSetDevice");
@@ -517,6 +528,7 @@ void NcModel::load_card(int c, fnx::Stager& g, int max_ctx, fnx::Stager* mtp_g) 
     std::memcpy(embd_host_ + embd_0, embd.data + embd_0, embd_1 - embd_0);
     cw.output_norm  = upload_f32(cw, g.t(HEAD_GROUP, "output_norm.weight"));
     cw.output_w     = upload_q8_rows(cw, g.t(HEAD_GROUP, "output.weight"), c * VOCAB_CARD, VOCAB_CARD);
+    if (c == 0) block_unnamed_control_ids(cw);
     cw.hc_head_read = read_hc_vec3(g.t(HEAD_GROUP, "hc_head_read.weight"));
     g.done(HEAD_GROUP);
 

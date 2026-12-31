@@ -223,6 +223,10 @@ public:
     int bos_id() const { return bos_id_; }
     int eos_id() const { return eos_id_; }
 
+    // Makes the logits of the unnamed control tokens NaN on card 0, which holds their rows. Every argmax and sampler skips those,
+    // the drafter's too, as it uses the same matrix.
+    static void block_unnamed_control_ids(const NcCardW& card0);
+
 private:
     NcArch arch_;
     NcCardW cards_[NCARD];
