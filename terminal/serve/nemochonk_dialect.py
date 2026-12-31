@@ -63,10 +63,19 @@ def _earliest(buf: str, tags):
     return best, which
 
 
-def _scan_balanced(s: str, open_ch: str) -> tuple[int, int]:
+_STRAY_BRACE = re.compile(r"\}\s*,\s*\{")
+
+
+def _is_stray_brace(s: str, k: int) -> bool:
+    """`s[k]`, a `}` where a `]` was due, may be one brace too many between two objects of a list: `[{"a": 1}}, {"b": 2}]`."""
+    return s[:k].rstrip().endswith("}") and _STRAY_BRACE.match(s, k) is not None
+
+
+def _scan_balanced(s: str, open_ch: str, skip: int = -1) -> tuple[int, int]:
     """`s` starts (after whitespace) with `open_ch`: (where the call ends, how much of `s` is certain).
     The end is -1 while the call is still open and -2 when `s` does not start with `open_ch`.  A call ends just past the closer that leaves no bracket open (strings and escapes respected), or
-    where the next call or thinking block starts.  Certain is the text before the first closer of the wrong kind, which _read_args may have to repair, and before half of a tag."""
+    where the next call or thinking block starts.  Certain is the text before the first closer of the wrong kind, which _read_args may have to repair, and before half of a tag.
+    The character at `skip` is passed over."""
     i = 0
     while i < len(s) and s[i].isspace():
         i += 1
@@ -77,6 +86,8 @@ def _scan_balanced(s: str, open_ch: str) -> tuple[int, int]:
     opened, in_str, esc, wrong, last_esc = [], False, False, -1, len(s)
     for k in range(i, len(s)):
         c = s[k]
+        if k == skip:
+            continue
         if in_str:
             if esc:
                 esc = False
@@ -281,6 +292,16 @@ class NemochonkDialect:
 
     def _step_args(self, out: list, final: bool) -> bool:
         end, certain = _scan_balanced(self.buf, "{")
+        fixed = None
+        if 0 <= certain < end and _is_stray_brace(self.buf, certain) and _read_args(self.buf[:end], self._cut) is None:
+            whole, _ = _scan_balanced(self.buf, "{", skip=certain)
+            if whole == -1 and not final:
+                end = -1                                             # without the stray brace the call goes on: wait for its end
+            elif whole >= 0 and not self._cut:
+                fixed = _read_args(self.buf[:certain] + self.buf[certain + 1:whole], True)   # True: no second repair
+                if fixed is not None:
+                    LOGGER.warning("NemoChonk: removed an extra brace between two objects of a list in the arguments of a tool call")
+                    end = whole
         if end == -2:                                                # not a JSON object
             stripped = self.buf.lstrip()
             nxt, tag = _earliest(stripped, (CALLS, THINK, THINK_END))
@@ -314,7 +335,7 @@ class NemochonkDialect:
                 return False
             end = len(self.buf)                                      # the reply ended inside the arguments
         raw, self.buf = self.buf[:end], self.buf[end:]
-        args = _read_args(raw, self._cut)
+        args = fixed if fixed is not None else _read_args(raw, self._cut)
         if args is None:
             self._call_text += raw
             self._abort(out)

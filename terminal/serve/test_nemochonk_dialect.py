@@ -235,11 +235,28 @@ class NemoChonkDialectTests(unittest.TestCase):
             for calls, text in self.each_way(todo + after):
                 self.assertEqual((calls, text.strip()), ([fixed, *more], ""), after)
 
+    def test_one_extra_brace_between_objects_of_a_list_is_removed(self):
+        whole = nemochonk_dialect.call_text
+        read = '[TOOL_CALLS]read[ARGS]{"path": "x"}'
+        for raw, args in (('{"tasks":[{"note":"}},{ \\u263a"}} \n , {"subject":"b"}]}', '{"tasks":[{"note":"}},{ \\u263a"} \n , {"subject":"b"}]}'),
+                          ('{"p":[{"i":[{"x":1}},{"x":2}]}]}', '{"p":[{"i":[{"x":1},{"x":2}]}]}')):
+            for after, more, rest in (("", [], ""), (" done [1]", [], " done [1]"), (read, [whole("read", '{"path": "x"}')], "")):
+                for calls, text in self.each_way("[TOOL_CALLS]todo[ARGS]" + raw + after):
+                    self.assertEqual((calls, text), ([whole("todo", args), *more], rest), raw + after)
+
+    def test_a_missing_inner_list_end_is_not_an_extra_brace(self):
+        fixed = nemochonk_dialect.call_text("todo", '{"phases":[{"items":[{"x":1}]},{"items":[]}]}')
+        for calls, text in self.each_way('[TOOL_CALLS]todo[ARGS]{"phases":[{"items":[{"x":1}},{"items":[]}]}'):
+            self.assertEqual((calls, text), ([fixed], ""))
+
     def test_a_broken_call_is_not_guessed_and_takes_nothing_with_it(self):
         read = nemochonk_dialect.call_text("read", '{"path": "x"}')
         for raw in ('{"list": ["a", "b"}, "op": "init"}',                    # a `}` for the `]`: must not run without "op"
                     '{"list": [[1, 2]}',                                     # [[1, 2]] or [[1], 2]
                     '{"list": ["a", {"b": 1',                                # never closed
+                    '{"list": [{"a": 1}}, {"b": 2}',                         # an extra brace, but never closed
+                    '{"list": [{"a": 1}}, {"b": 2}}, {"c": 3}]}',            # more than one extra brace
+                    '{"list": [{"a": 1}}, {"b": }]}',                        # no JSON without the brace either
                     '{"list": ["a"}, "text": "[TOOL_CALLS]rm[ARGS]{}"]',     # a call in one of its strings is no call
                     '{"op": "init"]\nNow the 5" case. '):                    # the text after it is not part of it
             for calls, text in self.each_way("[TOOL_CALLS]todo[ARGS]" + raw + '[TOOL_CALLS]read[ARGS]{"path": "x"} done [1]'):
